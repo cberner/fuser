@@ -164,19 +164,20 @@ impl<'a> RequestWithSender<'a> {
                 return Err(Errno::EIO);
             }
 
-            ll::Operation::Interrupt(_) => {
-                // TODO: handle FUSE_INTERRUPT
-                // ENOSYS tells the kernel to stop sending interrupts. It accepts a reply to an
-                // interrupt only on the device that read the interrupted request, and only while
-                // that request is unanswered, so ENOENT here is expected: with clone_fd another
-                // worker may have read the request, or it may already have been answered
-                let reply = self.reply::<ReplyRaw>();
-                match reply.try_send_ll(&ResponseErrno(Errno::ENOSYS)) {
-                    Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
-                        debug!("Interrupt reply not accepted by the kernel: {err}");
+            ll::Operation::Interrupt(x) => {
+                // Success takes no reply. The kernel accepts a reply to an interrupt only on the
+                // device that read the interrupted request, and only while that request is
+                // unanswered, so ENOENT here is expected: with clone_fd another worker may have
+                // read the request, or it may already have been answered
+                if let Err(errno) = filesystem.interrupt(self.request_header(), x.unique()) {
+                    let reply = self.reply::<ReplyRaw>();
+                    match reply.try_send_ll(&ResponseErrno(errno)) {
+                        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+                            debug!("Interrupt reply not accepted by the kernel: {err}");
+                        }
+                        Err(err) => error!("Failed to send FUSE reply: {err}"),
+                        Ok(()) => {}
                     }
-                    Err(err) => error!("Failed to send FUSE reply: {err}"),
-                    Ok(()) => {}
                 }
                 return Ok(None);
             }

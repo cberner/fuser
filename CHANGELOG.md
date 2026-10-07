@@ -36,8 +36,9 @@ New features:
   the caller's uid and gid, and opens and byte-range locks reach the filesystem; supplementary
   groups and extended attributes are not supported, and notifications only invalidate what the
   client cached, within a second. A call the client gives up on asks no more of the
-  filesystem, but what it has asked runs on: `FUSE_INTERRUPT` is not passed on to a
-  `Filesystem` yet. Linux still uses FUSE
+  filesystem, and the request it waits for is interrupted. Linux still uses FUSE
+* Add `Filesystem::interrupt()`, called with `FUSE_INTERRUPT` when the process waiting on a
+  request was signalled. The default answers `ENOSYS`, after which the kernel sends no more
 * Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()` to reply with
   distinct entry and attribute TTLs, as `ReplyEntry::entry_with_ttls()` does
 * Add `ReplyData::data_vectored()` to reply with data from several buffers without first copying
