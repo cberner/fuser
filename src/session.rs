@@ -1742,6 +1742,133 @@ mod test {
         );
     }
 
+    /// A request blocked in the filesystem is interrupted by a signal, which the kernel
+    /// reports as FUSE_INTERRUPT. It is sent with uid 0 and so has to pass the access check
+    /// of a session that only allows its owner. The first interrupt is answered with
+    /// `EAGAIN`, which makes the kernel send it again; the second one is acted on by
+    /// replying `EINTR` to the blocked request, the interrupt itself getting no reply.
+    #[test]
+    fn interrupt_reaches_the_filesystem() {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::ReplyAttr;
+        use crate::RequestId;
+
+        struct InterruptFs {
+            /// Replies of requests that were left unanswered
+            pending: Arc<Mutex<HashMap<RequestId, ReplyAttr>>>,
+            calls: Arc<AtomicUsize>,
+            /// Thread id of the process making the request that is held
+            caller: Arc<AtomicU32>,
+        }
+        impl Filesystem for InterruptFs {
+            fn getattr(
+                &self,
+                req: &Request,
+                _ino: crate::INodeNo,
+                _fh: Option<crate::FileHandle>,
+                reply: ReplyAttr,
+            ) {
+                // Only the thread the test signals is held; the mount's own lookups are not
+                if req.pid() == self.caller.load(Ordering::SeqCst) {
+                    self.pending.lock().insert(req.unique(), reply);
+                } else {
+                    reply.error(Errno::EIO);
+                }
+            }
+
+            fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(Errno::EAGAIN);
+                }
+                let Some(reply) = self.pending.lock().remove(&unique) else {
+                    return Err(Errno::EAGAIN);
+                };
+                reply.error(Errno::EINTR);
+                Ok(())
+            }
+        }
+
+        extern "C" fn on_signal(_: libc::c_int) {}
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let caller_tid = Arc::new(AtomicU32::new(0));
+        let bg = Session::new(
+            InterruptFs {
+                pending: pending.clone(),
+                calls: calls.clone(),
+                caller: caller_tid.clone(),
+            },
+            &mountpoint,
+            &Config::default(),
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
+
+        // A handled signal without SA_RESTART interrupts the wait for the reply
+        // SAFETY: the handler does nothing, so it is async-signal-safe
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+
+        let path = mountpoint.clone();
+        let tid_slot = caller_tid.clone();
+        let caller = std::thread::spawn(move || {
+            // The test runner may have inherited the signal blocked
+            // SAFETY: only changes this thread's signal mask
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR1);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            }
+            tid_slot.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
+            std::fs::metadata(&path)
+        });
+        while pending.lock().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: plain syscall, signalling a thread of this process
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                libc::getpid(),
+                caller_tid.load(Ordering::SeqCst),
+                libc::SIGUSR1,
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let result = caller.join().unwrap();
+        let calls = calls.load(Ordering::SeqCst);
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        assert_eq!(
+            result
+                .expect_err("the request was interrupted")
+                .raw_os_error(),
+            Some(libc::EINTR)
+        );
+        assert!(
+            calls >= 2,
+            "EAGAIN must make the kernel resend the interrupt"
+        );
+    }
+
     /// Dropping a BackgroundSession must unmount the filesystem and wait for the
     /// session to end, so that Filesystem::destroy has run when drop returns.
     #[test]

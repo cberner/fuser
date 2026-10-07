@@ -699,6 +699,24 @@ pub trait Filesystem: Send + Sync + 'static {
     /// once the session has let go of it.
     fn destroy(&self) {}
 
+    /// Interrupt a request that is in progress.
+    ///
+    /// The kernel sends this when the process waiting on request `unique` was signalled.
+    /// The implementation should abort that request and reply to it, normally with `EINTR`;
+    /// the request still needs exactly one reply. `Ok(())` sends no reply to the interrupt.
+    /// `Err(EAGAIN)` has the kernel send the interrupt again, as for a request that another
+    /// thread has read but not yet passed to the filesystem. `Err(ENOSYS)` has the kernel stop
+    /// sending interrupts. With [`Config::clone_fd`](crate::Config::clone_fd), the kernel
+    /// ignores an error from a thread other than the one that read the interrupted request.
+    ///
+    /// Note: A handler blocked on the only session thread cannot see the interrupt; run slow
+    /// handlers on another thread or set [`Config::n_threads`](crate::Config::n_threads)
+    /// above 1.
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+        warn!("[Not Implemented] interrupt(unique: {unique:?})");
+        Err(Errno::ENOSYS)
+    }
+
     /// Look up a directory entry by name and get its attributes.
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         warn!("[Not Implemented] lookup(parent: {parent:#x?}, name {name:?})");
