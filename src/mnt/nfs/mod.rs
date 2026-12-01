@@ -2,9 +2,10 @@
 //! always does, but over an in-process [`transport`]. On the other side of it is [`fuse`],
 //! which sends FUSE requests as the kernel module would, for a server in the process to answer
 //! the client's calls with. [`rpc`] takes those calls, over ONC RPC on TCP, encoded with
-//! [`xdr`].
+//! [`xdr`], and [`nfs4`] answers them with FUSE requests.
 
 pub(crate) mod fuse;
+pub(crate) mod nfs4;
 pub(crate) mod rpc;
 pub(crate) mod transport;
 mod xdr;
