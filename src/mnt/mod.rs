@@ -16,6 +16,8 @@ mod fuse_pure;
 #[cfg(fuser_macfuse_fskit)]
 pub(crate) mod mfmount;
 pub(crate) mod mount_options;
+#[cfg(any(fuser_mount_impl = "nfs", test))]
+pub(crate) mod nfs;
 
 use std::io;
 
