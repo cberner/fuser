@@ -268,7 +268,21 @@ impl<FS: Filesystem> Session<FS> {
         acl: SessionACL,
         config: Config,
     ) -> io::Result<Self> {
-        let ch = Channel::new(Arc::new(DevFuse::new(File::from(fd))));
+        Self::from_channel(
+            filesystem,
+            Channel::new(Arc::new(DevFuse::new(File::from(fd)))),
+            acl,
+            config,
+        )
+    }
+
+    /// A session over a connection that is not mounted here
+    pub(crate) fn from_channel(
+        filesystem: FS,
+        ch: Channel,
+        acl: SessionACL,
+        config: Config,
+    ) -> io::Result<Self> {
         let mut session = Session {
             filesystem: FilesystemHolder::new(filesystem),
             ch,
