@@ -1178,3 +1178,270 @@ fn rpc_errors() {
     assert_eq!(stat, 4);
     h.finish();
 }
+
+// Opens and locks
+
+const OP_CLOSE: u32 = 4;
+const OP_LOCK: u32 = 12;
+const OP_LOCKT: u32 = 13;
+const OP_LOCKU: u32 = 14;
+const OP_FREE_STATEID: u32 = 45;
+const OP_TEST_STATEID: u32 = 55;
+
+/// The current stateid, which stands for the one the last operation left
+const CURRENT_STATEID: [u8; 16] = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// OPEN's arguments: by `owner`, for `access`, creating with a createmode4 and mode if asked,
+/// the file `name` in the current directory (CLAIM_NULL), or the current file (CLAIM_FH)
+fn open_args(
+    clientid: u64,
+    owner: &[u8],
+    access: u32,
+    create: Option<(u32, u32)>,
+    name: Option<&[u8]>,
+) -> Vec<u8> {
+    args(|a| {
+        // seqid, share_access, share_deny, open_owner4
+        a.put_u32(0);
+        a.put_u32(access);
+        a.put_u32(0);
+        a.put_u64(clientid);
+        a.put_opaque(owner);
+        a.put_u32(u32::from(create.is_some()));
+        if let Some((how, mode)) = create {
+            a.put_u32(how);
+            a.extend_from_slice(&mode4(Some(mode)));
+        }
+        match name {
+            Some(name) => {
+                a.put_u32(0);
+                a.put_opaque(name);
+            }
+            None => a.put_u32(4),
+        }
+    })
+}
+
+fn close4(stateid: &[u8]) -> Vec<u8> {
+    args(|a| {
+        a.put_u32(0);
+        a.put_fixed(stateid);
+    })
+}
+
+/// A LOCKT of bytes 50..51 by `owner`
+fn lockt4(file: &[u8], clientid: u64, owner: &[u8]) -> Ops {
+    let mut a = Vec::new();
+    // WRITE_LT
+    a.put_u32(2);
+    a.put_u64(50);
+    a.put_u64(1);
+    a.put_u64(clientid);
+    a.put_opaque(owner);
+    vec![(OP_PUTFH, opaque4(file)), (OP_LOCKT, a)]
+}
+
+/// LOCK's arguments: a write lock on `offset` for `length`, by a new lock-owner `owner` of the
+/// open `stateid`
+fn lock4(stateid: &[u8], clientid: u64, owner: &[u8], offset: u64, length: u64) -> Vec<u8> {
+    args(|a| {
+        // WRITE_LT, not a reclaim
+        a.put_u32(2);
+        a.put_bool(false);
+        a.put_u64(offset);
+        a.put_u64(length);
+        // open_to_lock_owner4
+        a.put_bool(true);
+        a.put_u32(0);
+        a.put_fixed(stateid);
+        a.put_u32(0);
+        a.put_u64(clientid);
+        a.put_opaque(owner);
+    })
+}
+
+impl Harness {
+    /// Opens a file, returning the status and the open's stateid
+    fn open4(&mut self, dir: &[u8], open: Vec<u8>) -> (u32, Vec<u8>) {
+        let (status, body) = self.compound(&[(OP_PUTFH, opaque4(dir)), (OP_OPEN, open)]);
+        (status, body.get(..16).unwrap_or_default().to_vec())
+    }
+}
+
+#[test]
+fn opens_and_locks() {
+    let mut h = start(false);
+    let clientid = h.session4();
+    let root = fh(ROOT);
+    // An open that creates, written and read through its stateid, then closed. Only POSIX
+    // locks are promised: no confirmation, as in NFSv4.0
+    let open = open_args(clientid, b"owner", 3, Some((0, 0o640)), Some(b"file"));
+    let (status, body) = h.compound(&[(OP_PUTFH, opaque4(&root)), (OP_OPEN, open)]);
+    assert_eq!(status, 0);
+    let stateid = body[..16].to_vec();
+    // rflags, after the change_info4
+    assert_eq!(body[36..40], 4u32.to_be_bytes());
+    let file = h.lookup4(&root, "file");
+    let data: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+    let write = io4(&stateid, 0, |a| {
+        // UNSTABLE4
+        a.put_u32(0);
+        a.put_opaque(&data);
+    });
+    let body = h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_WRITE, write)]);
+    assert_eq!(&body[..8], [0, 0, 0x27, 0x10, 0, 0, 0, 0]);
+    let read = io4(&stateid, 9000, |a| a.put_u32(5000));
+    let body = h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_READ, read)]);
+    let mut r = Reader::new(&body);
+    assert_eq!((r.bool(), r.opaque()), (Ok(true), Ok(&data[9000..])));
+    let mode = h.attrs4(&file, &[A_MODE]);
+    assert_eq!(mode, 0o640u32.to_be_bytes());
+    // A size set through the open is an ftruncate, which carries the open's handle
+    let mut a = Vec::new();
+    a.put_fixed(&stateid);
+    a.extend_from_slice(&bits4(&[A_SIZE]));
+    a.put_opaque(&10_000u64.to_be_bytes());
+    h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_SETATTR, a)]);
+    assert_eq!(h.counters.truncates_with_handle.load(Ordering::SeqCst), 1);
+
+    // Byte-range locks, kept here as the filesystem has none
+    let lock = lock4(&stateid, clientid, b"locker", 0, 100);
+    let body = h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_LOCK, lock)]);
+    let lock = body[..16].to_vec();
+    // NFS4ERR_DENIED for another owner, not for the one holding it
+    assert_eq!(h.status(&lockt4(&file, clientid, b"other")), 10010);
+    assert_eq!(h.status(&lockt4(&file, clientid, b"locker")), 0);
+    let mut a = Vec::new();
+    a.put_u32(2);
+    a.put_u32(0);
+    a.put_fixed(&lock);
+    a.put_u64(0);
+    a.put_u64(u64::MAX);
+    h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_LOCKU, a)]);
+    assert_eq!(h.status(&lockt4(&file, clientid, b"other")), 0);
+    // Lock offsets beyond FUSE's: NFS4ERR_BAD_RANGE
+    let lock = lock4(&stateid, clientid, b"locker", u64::MAX - 1, 1);
+    assert_eq!(
+        h.status(&[(OP_PUTFH, opaque4(&file)), (OP_LOCK, lock)]),
+        10042
+    );
+
+    h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_CLOSE, close4(&stateid))]);
+    // NFS4ERR_BAD_STATEID once closed
+    let read = io4(&stateid, 0, |a| a.put_u32(1));
+    assert_eq!(
+        h.status(&[(OP_PUTFH, opaque4(&file)), (OP_READ, read)]),
+        BAD_STATEID
+    );
+    // An open of the current file (CLAIM_FH), read and closed through the current stateid
+    let open = open_args(clientid, b"owner", 1, None, None);
+    let read = io4(&CURRENT_STATEID, 0, |a| a.put_u32(3));
+    let body = h.ok(&[
+        (OP_PUTFH, opaque4(&file)),
+        (OP_OPEN, open.clone()),
+        (OP_READ, read),
+        (OP_CLOSE, close4(&CURRENT_STATEID)),
+    ]);
+    // The invalid stateid once closed
+    assert_eq!(body, [&u32::MAX.to_be_bytes()[..], &[0; 12]].concat());
+    // Without an operation before it to set one, the current stateid is NFS4ERR_BAD_STATEID
+    let ops = [
+        (OP_PUTFH, opaque4(&file)),
+        (OP_CLOSE, close4(&CURRENT_STATEID)),
+    ];
+    assert_eq!(h.status(&ops), BAD_STATEID);
+    // TEST_STATEID knows an open's stateid, and FREE_STATEID leaves it to CLOSE
+    let (status, stateid) = h.open4(&file, open);
+    assert_eq!(status, 0);
+    let mut test = Vec::new();
+    test.put_u32(2);
+    test.put_fixed(&stateid);
+    test.put_fixed(&[9; 16]);
+    let body = h.ok(&[(OP_TEST_STATEID, test)]);
+    assert_eq!(body, [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0x27, 0x29]);
+    assert_eq!(h.status(&[(OP_FREE_STATEID, stateid.clone())]), 10037);
+    h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_CLOSE, close4(&stateid))]);
+    let open = open_args(clientid, b"owner", 1, None, Some(b"missing"));
+    assert_eq!(h.open4(&root, open).0, NOENT);
+    h.finish();
+}
+
+#[test]
+fn opens_and_their_handles() {
+    let mut h = start(false);
+    let clientid = h.session4();
+    let root = fh(ROOT);
+    // A file created without write permission can still be written through the open that
+    // created it, as a local open(O_CREAT) followed by write(2) can
+    let create = open_args(clientid, b"owner", 2, Some((1, 0o444)), Some(b"file"));
+    let (status, stateid) = h.open4(&root, create.clone());
+    assert_eq!(status, 0);
+    assert_eq!(h.open4(&root, create).0, EXIST);
+    let file = h.lookup4(&root, "file");
+    let write = io4(&stateid, 0, |a| {
+        a.put_u32(2);
+        a.put_opaque(&[7; 10]);
+    });
+    h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_WRITE, write)]);
+    // Through the handle written through
+    assert_eq!(h.counters.fsyncs.load(Ordering::SeqCst), 1);
+    // Others are refused by the filesystem, which owns the mode
+    let open = open_args(clientid, b"other", 2, None, Some(b"file"));
+    assert_eq!(h.open4(&root, open).0, ACCESS);
+    // A stateid is for the file it was opened for
+    let read = io4(&stateid, 0, |a| a.put_u32(1));
+    assert_eq!(
+        h.status(&[(OP_PUTFH, opaque4(&root)), (OP_READ, read)]),
+        BAD_STATEID
+    );
+    assert_eq!(
+        h.status(&[
+            (OP_PUTFH, opaque4(&root)),
+            (
+                OP_OPEN,
+                open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"a/b"))
+            ),
+        ]),
+        BADNAME
+    );
+    h.ok(&[(OP_PUTFH, opaque4(&file)), (OP_CLOSE, close4(&stateid))]);
+
+    // An open upgraded from reading to both: the old handle is released with the open, as a
+    // READ may still be using it
+    let file = h.make_file("shared", 0o644);
+    let read = open_args(clientid, b"owner", 1, None, Some(b"shared"));
+    let (status, stateid) = h.open4(&root, read);
+    assert_eq!(status, 0);
+    let both = open_args(clientid, b"owner", 3, None, Some(b"shared"));
+    let (status, upgraded) = h.open4(&root, both);
+    // The same open, a later seqid
+    assert_eq!((status, &upgraded[4..]), (0, &stateid[4..]));
+    h.attrs4(&file, &[A_TYPE]);
+    assert_eq!(h.counters.open.load(Ordering::SeqCst), 2);
+
+    // The client cannot go while its session is there; after DESTROY_SESSION it can, and the
+    // open it held is released
+    let destroy = (OP_DESTROY_CLIENTID, args(|a| a.put_u64(clientid)));
+    let session = h.session.take().unwrap();
+    h.ok(&[(OP_DESTROY_SESSION, session.to_vec())]);
+    h.ok(&[destroy]);
+    // The releases are posted: answered before this later request is
+    h.fuse.getattr(ROOT).unwrap();
+    assert_eq!(h.counters.open.load(Ordering::SeqCst), 0);
+    h.finish();
+}
+
+#[test]
+fn read_only_refuses_opens_that_change() {
+    let mut h = start(true);
+    let clientid = h.session4();
+    let root = fh(ROOT);
+    let create = open_args(clientid, b"owner", 1, Some((0, 0o644)), Some(b"file"));
+    assert_eq!(h.open4(&root, create).0, ROFS);
+    let write = open_args(clientid, b"owner", 2, None, Some(b"file"));
+    assert_eq!(h.open4(&root, write).0, ROFS);
+    // Reading is not a change
+    let read = open_args(clientid, b"owner", 1, None, Some(b"file"));
+    assert_eq!(h.open4(&root, read).0, NOENT);
+    h.finish();
+}

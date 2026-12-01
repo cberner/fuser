@@ -183,25 +183,29 @@ impl Nfs4 {
     /// to look the export up. Every other client is dropped
     pub(super) fn bind(&self, clientid: Option<u64>) -> Result {
         let clientid = clientid.ok_or(Error::Status(NFS4ERR_NOENT))?;
-        let mut state = self.state.lock();
-        match state.bound {
-            Some(bound) if bound == clientid => return Ok(()),
-            Some(_) => return Err(Error::Status(NFS4ERR_NOENT)),
-            None if self.sealed.load(Ordering::SeqCst) => {
-                return Err(Error::Status(NFS4ERR_NOENT));
+        let released = {
+            let mut state = self.state.lock();
+            match state.bound {
+                Some(bound) if bound == clientid => return Ok(()),
+                Some(_) => return Err(Error::Status(NFS4ERR_NOENT)),
+                None if self.sealed.load(Ordering::SeqCst) => {
+                    return Err(Error::Status(NFS4ERR_NOENT));
+                }
+                None => {}
             }
-            None => {}
-        }
-        state.bound = Some(clientid);
-        let others: Vec<u64> = state
-            .clients
-            .keys()
-            .copied()
-            .filter(|id| *id != clientid)
-            .collect();
-        for id in others {
-            state.drop_client(id);
-        }
+            state.bound = Some(clientid);
+            let others: Vec<u64> = state
+                .clients
+                .keys()
+                .copied()
+                .filter(|id| *id != clientid)
+                .collect();
+            others
+                .into_iter()
+                .flat_map(|id| state.drop_client(id))
+                .collect()
+        };
+        self.release(released);
         Ok(())
     }
 
@@ -325,17 +329,20 @@ impl Nfs4 {
         Ok(())
     }
 
-    /// DESTROY_CLIENTID
+    /// DESTROY_CLIENTID: what the client holds is released
     pub(super) fn destroy_clientid(&self, a: &mut Reader<'_>) -> Result {
         let clientid = a.u64()?;
-        let mut state = self.state.lock();
-        if !state.clients.contains_key(&clientid) {
-            return Err(Error::Status(NFS4ERR_STALE_CLIENTID));
-        }
-        if state.sessions.values().any(|s| s.clientid == clientid) {
-            return Err(Error::Status(NFS4ERR_CLIENTID_BUSY));
-        }
-        state.drop_client(clientid);
+        let opens = {
+            let mut state = self.state.lock();
+            if !state.clients.contains_key(&clientid) {
+                return Err(Error::Status(NFS4ERR_STALE_CLIENTID));
+            }
+            if state.sessions.values().any(|s| s.clientid == clientid) {
+                return Err(Error::Status(NFS4ERR_CLIENTID_BUSY));
+            }
+            state.drop_client(clientid)
+        };
+        self.release(opens);
         Ok(())
     }
 
@@ -365,7 +372,7 @@ impl Nfs4 {
             _ => return Err(Error::Garbage),
         }
         let update = flags & EXCHGID4_FLAG_UPD_CONFIRMED_REC_A != 0;
-        let clientid = {
+        let (clientid, released) = {
             let mut state = self.state.lock();
             let known = state
                 .clients
@@ -373,7 +380,7 @@ impl Nfs4 {
                 .find(|(_, client)| client.owner == owner)
                 .map(|(id, client)| (*id, client.verifier == verifier));
             match known {
-                Some((id, true)) => id,
+                Some((id, true)) => (id, Vec::new()),
                 // Once mounted, the server is the mount's: another client, or one claiming to
                 // have restarted, which would drop what it holds, may be another local user
                 _ if state.bound.is_some() || self.sealed.load(Ordering::SeqCst) => {
@@ -386,9 +393,7 @@ impl Nfs4 {
                 }
                 known => {
                     // A new client, or one that has restarted and so holds nothing any more
-                    if let Some((id, _)) = known {
-                        state.drop_client(id);
-                    }
+                    let released = known.map_or_else(Vec::new, |(id, _)| state.drop_client(id));
                     // Random, as CREATE_SESSION answers whoever names it
                     let id = u64::from_be_bytes(random()).max(1);
                     state.clients.insert(
@@ -401,10 +406,11 @@ impl Nfs4 {
                             created: None,
                         },
                     );
-                    id
+                    (id, released)
                 }
             }
         };
+        self.release(released);
         let state = self.state.lock();
         let client = state
             .clients
