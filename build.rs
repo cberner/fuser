@@ -1,10 +1,12 @@
 fn main() {
     // Register rustc cfg for switching between mount implementations.
     println!(
-        "cargo::rustc-check-cfg=cfg(fuser_mount_impl, values(\"pure-rust\", \"libfuse2\", \"libfuse3\", \"macos-no-mount\"))"
+        "cargo::rustc-check-cfg=cfg(fuser_mount_impl, values(\"pure-rust\", \"libfuse2\", \"libfuse3\", \"macos-no-mount\", \"nfs\"))"
     );
     // macFUSE's FSKit backend, mounted through its MFMount framework
     println!("cargo::rustc-check-cfg=cfg(fuser_macfuse_fskit)");
+    // For tests with other NFS clients: the NFS backend's server on any OS, which mounts nothing
+    println!("cargo::rustc-check-cfg=cfg(fuser_nfs_serve_only)");
 
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS should be set");
