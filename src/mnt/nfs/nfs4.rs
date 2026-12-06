@@ -4,8 +4,8 @@
 //! Each COMPOUND but those setting up a session starts with SEQUENCE, whose slot remembers the
 //! last reply, so that a retransmitted request is answered again rather than run twice. Other
 //! state is kept in its simplest form: client ids never expire, and there are no delegations,
-//! callbacks or pNFS. There are no opens yet: READ, WRITE and SETATTR take the special
-//! stateids, and use a handle kept by [`Fuse`].
+//! callbacks or pNFS. OPEN and CLOSE map onto FUSE open and release. Byte-range locks go to
+//! the filesystem's getlk and setlk, or to a table kept here when it has none.
 //!
 //! Other local users can connect too. The root is a pseudo-filesystem whose one entry, the
 //! export, has a name made up for the server, and the first client to look it up is the
@@ -17,8 +17,7 @@
 //! and looks it up first makes the mount fail, rather than share it.
 //!
 //! This module has COMPOUND and the operations on names and data; [`session`] has clients,
-//! sessions and their reply cache, [`attr`] file attributes, and [`state`] what the server
-//! keeps of them.
+//! sessions and their reply cache, [`attr`] file attributes, and [`state`] opens and locks.
 
 mod attr;
 mod session;
@@ -87,14 +86,20 @@ const ACCESS4_EXECUTE: u32 = 0x20;
 
 // Operations: those answered, by number
 const OP_ACCESS: u32 = 3;
+const OP_CLOSE: u32 = 4;
 const OP_COMMIT: u32 = 5;
 const OP_CREATE: u32 = 6;
 const OP_DELEGRETURN: u32 = 8;
 const OP_GETATTR: u32 = 9;
 const OP_GETFH: u32 = 10;
 const OP_LINK: u32 = 11;
+const OP_LOCK: u32 = 12;
+const OP_LOCKT: u32 = 13;
+const OP_LOCKU: u32 = 14;
 const OP_LOOKUP: u32 = 15;
 const OP_LOOKUPP: u32 = 16;
+const OP_OPEN: u32 = 18;
+const OP_OPEN_DOWNGRADE: u32 = 21;
 const OP_PUTFH: u32 = 22;
 const OP_PUTPUBFH: u32 = 23;
 const OP_PUTROOTFH: u32 = 24;
@@ -113,8 +118,10 @@ const OP_BIND_CONN_TO_SESSION: u32 = 41;
 const OP_EXCHANGE_ID: u32 = 42;
 const OP_CREATE_SESSION: u32 = 43;
 const OP_DESTROY_SESSION: u32 = 44;
+const OP_FREE_STATEID: u32 = 45;
 const OP_SECINFO_NO_NAME: u32 = 52;
 const OP_SEQUENCE: u32 = 53;
+const OP_TEST_STATEID: u32 = 55;
 const OP_DESTROY_CLIENTID: u32 = 57;
 const OP_RECLAIM_COMPLETE: u32 = 58;
 const OP_ILLEGAL: u32 = 10044;
@@ -145,6 +152,7 @@ const NFS4ERR_NOTSUPP: u32 = 10004;
 const NFS4ERR_TOOSMALL: u32 = 10005;
 const NFS4ERR_BADTYPE: u32 = 10007;
 const NFS4ERR_DELAY: u32 = 10008;
+const NFS4ERR_DENIED: u32 = 10010;
 const NFS4ERR_NOFILEHANDLE: u32 = 10020;
 const NFS4ERR_MINOR_VERS_MISMATCH: u32 = 10021;
 const NFS4ERR_STALE_CLIENTID: u32 = 10022;
@@ -153,9 +161,12 @@ const NFS4ERR_NOT_SAME: u32 = 10027;
 const NFS4ERR_SYMLINK: u32 = 10029;
 const NFS4ERR_RESTOREFH: u32 = 10030;
 const NFS4ERR_ATTRNOTSUPP: u32 = 10032;
+const NFS4ERR_NO_GRACE: u32 = 10033;
 const NFS4ERR_BADXDR: u32 = 10036;
+const NFS4ERR_LOCKS_HELD: u32 = 10037;
 const NFS4ERR_BADOWNER: u32 = 10039;
 const NFS4ERR_BADNAME: u32 = 10041;
+const NFS4ERR_BAD_RANGE: u32 = 10042;
 const NFS4ERR_OP_ILLEGAL: u32 = 10044;
 const NFS4ERR_BADSESSION: u32 = 10052;
 const NFS4ERR_BADSLOT: u32 = 10053;
@@ -175,6 +186,8 @@ enum Error {
     Garbage,
     Errno(i32),
     Status(u32),
+    /// NFS4ERR_DENIED, with the LOCK4denied that says by what
+    Denied(Vec<u8>),
 }
 
 impl From<xdr::Garbage> for Error {
@@ -222,6 +235,11 @@ impl Ctx {
         }
     }
 
+    /// The client of the session, or the one an operation names outside of one
+    fn client(&self, named: u64) -> u64 {
+        self.clientid.unwrap_or(named)
+    }
+
     /// Decodes a stateid: None for the anonymous and read-bypass ones. Of the other special
     /// stateids, the current one stands for the one the last operation left, and the invalid
     /// one, as any other, is NFS4ERR_BAD_STATEID
@@ -257,6 +275,8 @@ pub(crate) struct Nfs4 {
     export: Vec<u8>,
     /// No client can become the mount's any more: the mount has been made
     sealed: AtomicBool,
+    /// The filesystem answered getlk or setlk with ENOSYS, so locks are kept here
+    local_locks: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -318,6 +338,7 @@ impl Nfs4 {
             verifier: random(),
             export: export.into_bytes(),
             sealed: AtomicBool::new(false),
+            local_locks: AtomicBool::new(false),
             state: Mutex::default(),
         }
     }
@@ -421,6 +442,7 @@ impl Nfs4 {
                     Error::Garbage => (NFS4ERR_BADXDR, Vec::new()),
                     Error::Errno(errno) => (errno_status(errno), Vec::new()),
                     Error::Status(code) => (code, Vec::new()),
+                    Error::Denied(denied) => (NFS4ERR_DENIED, denied),
                 };
                 results.truncate(start + 4);
                 results.put_u32(code);
@@ -607,6 +629,14 @@ impl Nfs4 {
             OP_RECLAIM_COMPLETE => {
                 a.bool()?;
             }
+            OP_TEST_STATEID => self.test_stateid(a, out)?,
+            OP_FREE_STATEID => self.free_stateid(a, c)?,
+            OP_OPEN => self.open(a, out, c)?,
+            OP_OPEN_DOWNGRADE => self.open_downgrade(a, out, c)?,
+            OP_CLOSE => self.close(a, out, c)?,
+            OP_LOCK => self.lock(a, out, c)?,
+            OP_LOCKT => self.lockt(a, c)?,
+            OP_LOCKU => self.locku(a, out, c)?,
             OP_DELEGRETURN => {
                 // There are no delegations to return
                 c.stateid(a)?;
@@ -930,6 +960,11 @@ fn random<const N: usize>() -> [u8; N] {
     let filled = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), N) } == 0;
     assert!(filled, "the system's random source failed");
     bytes
+}
+
+fn put_stateid(out: &mut Vec<u8>, seqid: u32, id: u64) {
+    out.put_u32(seqid);
+    out.put_fixed(&[&id.to_be_bytes()[..], &[0; 4]].concat());
 }
 
 /// change_info4 that says nothing: not atomic, so the client looks again
