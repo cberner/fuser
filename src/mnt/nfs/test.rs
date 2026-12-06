@@ -38,6 +38,7 @@ use crate::Generation;
 use crate::INodeNo;
 use crate::KernelConfig;
 use crate::LockOwner;
+use crate::MountOption;
 use crate::OpenFlags;
 use crate::Owner;
 use crate::RenameFlags;
@@ -831,4 +832,55 @@ fn requests_carry_the_caller() {
         libc::ENOSYS
     );
     m.finish();
+}
+
+#[test]
+fn mount_options_map_to_mount_nfs() {
+    let opts = super::mount_nfs_options(
+        &[
+            MountOption::RO,
+            MountOption::NoSuid,
+            MountOption::FSName("hello".to_string()),
+            MountOption::CUSTOM("rsize=4096".to_string()),
+            MountOption::CUSTOM("vers=3".to_string()),
+            MountOption::DefaultPermissions,
+        ],
+        1234,
+    );
+    assert_eq!(&opts[..3], ["vers=4.1", "tcp", "port=1234"]);
+    for expected in [
+        "rdonly",
+        // Soft read-only mounts would get locallocks, which NFSv4 refuses
+        "nolocallocks",
+        "nosuid",
+        "rsize=1048576",
+        "wsize=1048576",
+        "rsize=4096",
+    ] {
+        assert!(opts.iter().any(|o| o == expected), "{expected} in {opts:?}");
+    }
+    // The server answers NFSv4.1 only: other versions are dropped
+    assert_eq!(opts.iter().filter(|o| o.starts_with("vers=")).count(), 1);
+    let plain = super::mount_nfs_options(&[], 1);
+    assert!(!plain.iter().any(|o| o == "rdonly" || o == "nolocallocks"));
+    // Attributes are cached for a second, unless the options say otherwise: mount_nfs takes
+    // the last of each
+    let opts = super::mount_nfs_options(&[MountOption::CUSTOM("actimeo=0".to_string())], 1);
+    let actimeo: Vec<_> = opts.iter().filter(|o| o.starts_with("actimeo=")).collect();
+    assert_eq!(actimeo, ["actimeo=1", "actimeo=0"]);
+
+    assert_eq!(
+        super::export_name(&[MountOption::FSName("hello".to_string())]),
+        "hello"
+    );
+    // Names the mount table would need quoted for are left out
+    assert_eq!(
+        super::export_name(&[MountOption::FSName("a b".to_string())]),
+        ""
+    );
+    assert_eq!(super::export_name(&[]), "");
+    // Nothing checks modes for other users
+    let options = [MountOption::DefaultPermissions];
+    assert!(super::check_options(&options, crate::SessionACL::All).is_err());
+    assert!(super::check_options(&options, crate::SessionACL::Owner).is_ok());
 }
