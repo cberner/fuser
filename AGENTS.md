@@ -9,8 +9,9 @@ the XFS test suite. Only run the full XFS test suite to verify your work at the 
   commit.
 
 ## Git commits
-Make one commit per feature / bug fix when opening a PR. Multiple commits or "fixup" commits are
-should not be merged to master.
+Make one commit per feature / bug fix when opening a PR. Multiple commits or "fixup"
+commits should not be merged to master.
+Merge commits are not allowed. Always rebase.
 
 ## Release notes
 
