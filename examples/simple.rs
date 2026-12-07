@@ -111,7 +111,7 @@ struct Args {
     #[clap(long, default_value_t = 1)]
     n_threads: usize,
 
-    /// Extra mount option passed through verbatim, e.g. `-o backend=fskit` for macFUSE
+    /// Extra mount option passed through verbatim, e.g. `-o noatime`
     #[clap(short = 'o', long = "option")]
     options: Vec<String>,
 

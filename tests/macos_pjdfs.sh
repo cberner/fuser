@@ -58,11 +58,10 @@ mount | grep " on $DIR ("
 # PATH_MAX, so the tests that probe those limits cannot pass there. macOS's NFS client reports
 # no PATH_MAX either, which NFS has no way to carry
 LIMIT_TESTS='/(chmod|ftruncate|link|mkdir|open|rmdir|symlink|truncate|unlink)'
-LIMIT_SKIP='^$'
-if [ "${FUSER_MOUNT_OPTION:-}" = "backend=fskit" ]; then
-  LIMIT_SKIP="$LIMIT_TESTS/0[23]\.t$"
-elif [ "${FUSER_FEATURES:-}" = "experimental-macos-nfs" ]; then
+if [ "${FUSER_FEATURES:-}" = "experimental-macos-nfs" ]; then
   LIMIT_SKIP="$LIMIT_TESTS/03\.t$"
+else
+  LIMIT_SKIP="$LIMIT_TESTS/0[23]\.t$"
 fi
 
 set +e

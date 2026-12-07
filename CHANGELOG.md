@@ -16,6 +16,10 @@ Breaking changes:
   node. `FUSE_ACCESS_EXTENDED` and `FUSE_NODE_RWLOCK` are added. `FUSE_MAX_PAGES` (macFUSE's
   `FUSE_PAYLOAD_BUF`) and `FUSE_INIT_EXT` (macFUSE's `FUSE_VOL_RENAME`) are no longer requested
   on macOS, and `KernelConfig::set_request_timeout()` is Linux-only
+* macOS: macFUSE's kernel extension is no longer supported, and fuser always mounts with
+  macFUSE's FSKit backend. A `backend=` mount option other than `backend=fskit` is refused.
+  fuser could not mount the kernel extension with macFUSE 5.3 and later anyway (#752). libfuse
+  is no longer linked on macOS, so building needs neither macFUSE nor `pkg-config`
 
 New features:
 * Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE, through
@@ -36,8 +40,8 @@ New features:
 * Add `Filesystem::flock()` for BSD `flock(2)` locks, sent once `InitFlags::FUSE_FLOCK_LOCKS` is
   negotiated. They previously reached `setlk()` indistinguishable from POSIX locks, which the
   default implementation still forwards them to
-* Support mounting with macFUSE's FSKit backend, which needs no kernel extension, with the
-  `backend=fskit` mount option (macFUSE 5.3.3 or later)
+* macOS: mount with macFUSE's FSKit backend, which needs no kernel extension (macFUSE 5.3.3 or
+  later)
 
 Bug fixes:
 * macOS: with macFUSE's FSKit backend, `spawn_mount()` and `Session::spawn()` return once the
@@ -68,6 +72,7 @@ Bug fixes:
   peer's alone, and RENAME is parsed with macFUSE's extended layout only when `FUSE_RENAME_SWAP`
   was negotiated, as macFUSE's libfuse does
 * Document that FUSE-T is not supported on macOS
+* Document that only the latest macFUSE release is supported
 
 ## 0.19.0 - 2026-11-20
 

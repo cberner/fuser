@@ -4,7 +4,12 @@
 
 #[cfg(fuser_mount_impl = "libfuse2")]
 mod fuse2;
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+// libfuse is not called on macOS, where only macFUSE's FSKit backend is supported
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 mod fuse2_sys;
 #[cfg(fuser_mount_impl = "libfuse3")]
 mod fuse3;
@@ -21,7 +26,11 @@ pub(crate) mod nfs;
 
 use std::io;
 
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 use fuse2_sys::fuse_args;
 use log::error;
 use log::info;
@@ -33,7 +42,11 @@ use crate::dev_fuse::DevFuse;
 
 /// Helper function to provide options as a `fuse_args` struct
 /// (which contains an argc count and an argv pointer)
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 fn with_fuse_args<T, F: FnOnce(&fuse_args) -> T>(
     options: &[MountOption],
     acl: SessionACL,
@@ -57,7 +70,7 @@ fn with_fuse_args<T, F: FnOnce(&fuse_args) -> T>(
     })
 }
 
-/// The `-o` values libfuse is given for `options`
+/// The `-o` values libfuse is given for `options`, as is MFMount()
 #[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
 fn fuse_args_options(options: &[MountOption], acl: SessionACL) -> Vec<String> {
     let mut args: Vec<String> = options
@@ -101,7 +114,11 @@ pub(crate) fn with_message(err: io::Error, message: String) -> io::Error {
 /// "Success (os error 0)". Clearing errno first makes what remains attributable - anything
 /// non-zero was set during the call, and is worth passing on. When nothing was set, the
 /// only thing to report is which call failed; libfuse writes its own diagnostic to stderr.
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)),
+    fuser_mount_impl = "libfuse3"
+))]
 fn libfuse_call<T>(
     function: &str,
     call: impl FnOnce() -> T,

@@ -1,6 +1,8 @@
 use std::ffi::CString;
+#[cfg(not(fuser_macfuse_fskit))]
 use std::fs::File;
 use std::io;
+#[cfg(not(fuser_macfuse_fskit))]
 use std::os::unix::prelude::FromRawFd;
 use std::os::unix::prelude::OsStrExt;
 use std::path::Path;
@@ -9,16 +11,19 @@ use std::sync::Arc;
 use crate::SessionACL;
 use crate::dev_fuse::DevFuse;
 use crate::mnt::MountOption;
+#[cfg(not(fuser_macfuse_fskit))]
 use crate::mnt::fuse2_sys::*;
+#[cfg(not(fuser_macfuse_fskit))]
 use crate::mnt::libfuse_call;
+#[cfg(not(fuser_macfuse_fskit))]
 use crate::mnt::with_fuse_args;
 
 #[derive(Debug)]
 pub(crate) struct MountImpl {
     mountpoint: CString,
-    /// Mounted with macFUSE's FSKit backend, whose mount completes once the session runs
+    /// macFUSE's FSKit backend, whose mount completes once the session runs
     #[cfg(fuser_macfuse_fskit)]
-    fskit: Option<crate::mnt::mfmount::PendingMount>,
+    fskit: crate::mnt::mfmount::PendingMount,
 }
 impl MountImpl {
     pub(crate) fn new(
@@ -27,20 +32,21 @@ impl MountImpl {
         acl: SessionACL,
     ) -> io::Result<(Arc<DevFuse>, MountImpl)> {
         let mountpoint = CString::new(mountpoint.as_os_str().as_bytes()).unwrap();
-        // libfuse's fuse_mount_compat25() cannot mount with the FSKit backend, which has no
-        // device fd to return
+        // On macOS, only macFUSE's FSKit backend is supported, not its kernel extension. FSKit
+        // volumes have no device fd, which is all libfuse's fuse_mount_compat25() can return
         #[cfg(fuser_macfuse_fskit)]
-        if crate::mnt::mfmount::wants_fskit(options) {
-            let options = crate::mnt::fuse_args_options(options, acl).join(",");
+        {
+            let options = crate::mnt::mfmount::fskit_options(options, acl)?;
             let (channel, pending) = crate::mnt::mfmount::MfChannel::mount(&mountpoint, &options)?;
-            return Ok((
+            Ok((
                 Arc::new(DevFuse::from_mf_channel(channel)?),
                 MountImpl {
                     mountpoint,
-                    fskit: Some(pending),
+                    fskit: pending,
                 },
-            ));
+            ))
         }
+        #[cfg(not(fuser_macfuse_fskit))]
         with_fuse_args(options, acl, |args| {
             let fd = libfuse_call(
                 "fuse_mount_compat25",
@@ -48,27 +54,17 @@ impl MountImpl {
                 |fd| *fd >= 0,
             )?;
             let file = unsafe { File::from_raw_fd(fd) };
-            Ok((
-                Arc::new(DevFuse::new(file)),
-                MountImpl {
-                    mountpoint,
-                    #[cfg(fuser_macfuse_fskit)]
-                    fskit: None,
-                },
-            ))
+            Ok((Arc::new(DevFuse::new(file)), MountImpl { mountpoint }))
         })
     }
 
-    /// Waits for an FSKit mount to complete, which needs the session to be running. Other
-    /// mounts are complete once `new` returns
+    /// Waits for the FSKit mount to complete, which needs the session to be running
     #[cfg(fuser_macfuse_fskit)]
     pub(crate) fn wait_mounted(&self) -> io::Result<()> {
         /// As long as `mount_nfs` is given in the NFS backend: macFUSE may have to start its
         /// file system extension first
         const MOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-        self.fskit
-            .as_ref()
-            .map_or(Ok(()), |pending| pending.wait(MOUNT_WAIT))
+        self.fskit.wait(MOUNT_WAIT)
     }
 
     pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
@@ -83,11 +79,9 @@ impl MountImpl {
             // session that this unmount is tearing down. Or it is not mounted yet, as when
             // wait_mounted() timed out: closing the channel ends the mount and the session
             #[cfg(fuser_macfuse_fskit)]
-            if let Some(pending) = &self.fskit {
-                if err == nix::errno::Errno::EINVAL {
-                    pending.cancel();
-                    return Ok(());
-                }
+            if err == nix::errno::Errno::EINVAL {
+                self.fskit.cancel();
+                return Ok(());
             }
             // Linux always returns EPERM for non-root users.  We have to go
             // through the setuid-root "fusermount -u" to unmount.

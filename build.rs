@@ -22,11 +22,9 @@ fn main() {
         } else if cfg!(feature = "macos-no-mount") {
             println!("cargo::rustc-cfg=fuser_mount_impl=\"macos-no-mount\"");
         } else {
-            pkg_config::Config::new()
-                .atleast_version("2.6.0")
-                .probe("fuse") // for macFUSE 4.x
-                .map_err(|e| eprintln!("{e}"))
-                .unwrap();
+            // Mounts with macFUSE's FSKit backend, through its MFMount framework, which is
+            // loaded when mounting: nothing to link. The libfuse2 mount implementation is
+            // shared with other platforms, but does not call libfuse on macOS
             println!("cargo::rustc-cfg=fuser_mount_impl=\"libfuse2\"");
             println!("cargo::rustc-cfg=fuser_macfuse_fskit");
         }
