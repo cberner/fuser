@@ -10,8 +10,8 @@ Breaking changes:
   being dispatched. Cleanup that needs `&mut self` belongs in `Drop`
 
 New features:
-* Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE or FUSE-T,
-  through macOS's own NFSv4.1 client (macOS 26 or later). fuser serves NFSv4.1 from within the
+* Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE, through
+  macOS's own NFSv4.1 client (macOS 26 or later). fuser serves NFSv4.1 from within the
   process, on a Unix-domain socket that only the user running the filesystem can reach, and
   translates each call into FUSE requests for the unchanged session, so `mount()`, `spawn_mount()`
   and `Session` work as before. The NFS server is fuser's own, with no dependencies. Requests carry
@@ -49,9 +49,10 @@ Bug fixes:
 * Allow `MountOption::AutoUnmount` with `SessionACL::Owner` when running as root, or with
   fusermount3 3.15 or later. It is still refused with older helpers for other users, since they
   leave the mount in place
-* macOS: fix two incompatibilities with FUSE-T. The INIT reply is sized for the protocol version
-  both sides speak, rather than the newer one FUSE-T offers, and RENAME is parsed with macFUSE's
-  extended layout only when `FUSE_RENAME_SWAP` was negotiated, as macFUSE's libfuse does
+* macOS: the INIT reply is sized for the protocol version both sides speak, rather than the
+  peer's alone, and RENAME is parsed with macFUSE's extended layout only when `FUSE_RENAME_SWAP`
+  was negotiated, as macFUSE's libfuse does
+* Document that FUSE-T is not supported on macOS
 
 ## 0.19.0 - 2026-11-20
 

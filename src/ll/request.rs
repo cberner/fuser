@@ -1039,9 +1039,9 @@ mod op {
     }
 
     /// How much of `fuse_init_out` to send. The layout follows the protocol version both sides
-    /// speak, the lower of the two minors, not the peer's alone: a peer newer than fuser, such
-    /// as FUSE-T offering 7.23 to fuser's 7.19 on macOS, picks its protocol from the size of
-    /// the reply and would otherwise expect layouts fuser does not send.
+    /// speak, the lower of the two minors, not the peer's alone: a peer newer than fuser may
+    /// pick its protocol from the size of the reply, and would otherwise expect layouts fuser
+    /// does not send.
     pub(crate) fn init_out_size(peer_minor: u32, our_minor: u32) -> usize {
         let minor = peer_minor.min(our_minor);
         if minor < 5 {
@@ -1836,7 +1836,7 @@ mod op {
                 arg: data.fetch()?,
                 // macFUSE adds the renamex_np flags only when it offers FUSE_RENAME_SWAP, which
                 // fuser always requests: as in its libfuse, the layout follows that capability.
-                // FUSE-T, which does not offer it, sends the plain layout
+                // The NFS backend, which does not offer it, sends the plain layout
                 #[cfg(target_os = "macos")]
                 flags: if negotiated.contains(InitFlags::FUSE_RENAME_SWAP) {
                     let ext: &fuse_rename_in_macos_ext = data.fetch()?;
@@ -2584,8 +2584,8 @@ mod tests {
         }
     }
 
-    /// The plain layout: Linux, and macOS FUSE implementations that do not offer
-    /// FUSE_RENAME_SWAP, such as FUSE-T
+    /// The plain layout: Linux, and macOS peers that do not offer FUSE_RENAME_SWAP, such as
+    /// the NFS backend
     #[test]
     fn rename() {
         let req = AnyRequest::try_from(&RENAME_REQUEST[..]).unwrap();
@@ -2621,12 +2621,12 @@ mod tests {
     }
 
     /// The INIT reply is sized for the protocol both sides speak, so a peer newer than
-    /// fuser gets the layout of fuser's own minor (#761)
+    /// fuser gets the layout of fuser's own minor
     #[test]
     fn init_reply_size_follows_the_lower_minor() {
         use crate::ll::fuse_abi::fuse_init_out;
         let full = size_of::<fuse_init_out>();
-        // FUSE-T offers 7.23 to fuser's 7.19 on macOS: a 7.19 reply, not the 7.23 one
+        // A peer offering 7.23 to fuser's 7.19 on macOS gets a 7.19 reply, not the 7.23 one
         assert_eq!(op::init_out_size(23, 19), 24);
         assert_eq!(op::init_out_size(19, 19), 24);
         assert_eq!(op::init_out_size(19, 44), 24);
