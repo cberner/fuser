@@ -169,6 +169,38 @@ jobs:
       - name: pjdfs tests (FSKit)
         run: FUSER_MOUNT_OPTION=backend=fskit ./tests/macos_pjdfs.sh
 
+      # Experimental: mount through macOS's own NFSv4.1 client, without macFUSE
+      - name: Build (NFS)
+        run: |
+          cargo build --all --all-targets --features experimental-macos-nfs
+          cargo clippy --all-targets --features experimental-macos-nfs
+          cargo test --lib --features experimental-macos-nfs -- --skip mnt::test
+
+      - name: Mount tests (NFS)
+        timeout-minutes: 10
+        run: FUSER_FEATURES=experimental-macos-nfs cargo run -p fuser-tests -- macos-mount
+
+      - name: pjdfs tests (NFS)
+        timeout-minutes: 30
+        run: FUSER_FEATURES=experimental-macos-nfs ./tests/macos_pjdfs.sh
+
+      # Experimental, last as they leave /etc/fuse.conf allowing other users: the pjdfstest
+      # cases the runs above exclude, as root, as most switch users. The job summary lists
+      # which pass on each backend
+      - name: pjdfs excluded tests, as root (FSKit)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: FUSER_MOUNT_OPTION=backend=fskit PJDFS_EXCLUDED=1 ./tests/macos_pjdfs.sh
+
+      # macOS's NFSv4 client cannot chown to root through its identity service, which fails
+      # before any request reaches the server: mapping ids itself, it can
+      - name: pjdfs excluded tests, as root (NFS)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          sudo sysctl -w vfs.generic.nfs.client.idmap_ctrl=0
+          FUSER_FEATURES=experimental-macos-nfs PJDFS_EXCLUDED=1 ./tests/macos_pjdfs.sh
+
   freebsd-ci:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

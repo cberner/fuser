@@ -5,13 +5,18 @@ use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
 
-/// The kernel connection of a mount: the `/dev/fuse` device, or on macOS an MFMount channel.
+/// The kernel connection of a mount: the `/dev/fuse` device, or on macOS an MFMount channel
+/// or the in-process connection to the NFS backend.
+// TODO: refactor this to separate the three transports. The two that are not `/dev/fuse` have
+// no device, and carry a placeholder `file` in its place
 #[derive(Debug)]
 pub(crate) struct DevFuse {
-    /// For an MFMount channel, which has no fd, a placeholder that is not connected to it
+    /// For a connection without an fd, a placeholder that is not connected to it
     file: File,
     #[cfg(fuser_macfuse_fskit)]
     pub(crate) mf_channel: Option<crate::mnt::mfmount::MfChannel>,
+    #[cfg(any(fuser_mount_impl = "nfs", test))]
+    pub(crate) transport: Option<std::sync::Arc<crate::mnt::nfs::transport::Transport>>,
 }
 
 impl AsRawFd for DevFuse {
@@ -26,13 +31,36 @@ impl AsFd for DevFuse {
     }
 }
 
+/// A session that ends without `Fuse::shutdown` closes the in-process connection, so that the
+/// server's requests fail rather than wait for replies that never come
+#[cfg(any(fuser_mount_impl = "nfs", test))]
+impl Drop for DevFuse {
+    fn drop(&mut self) {
+        if let Some(transport) = &self.transport {
+            transport.close();
+        }
+    }
+}
+
 impl DevFuse {
     pub(crate) fn new(file: File) -> Self {
         Self {
             file,
             #[cfg(fuser_macfuse_fskit)]
             mf_channel: None,
+            #[cfg(any(fuser_mount_impl = "nfs", test))]
+            transport: None,
         }
+    }
+
+    /// A connection within the process, to the NFS backend's server
+    #[cfg(any(fuser_mount_impl = "nfs", test))]
+    pub(crate) fn from_transport(
+        transport: std::sync::Arc<crate::mnt::nfs::transport::Transport>,
+    ) -> io::Result<Self> {
+        let mut device = Self::new(File::open("/dev/null")?);
+        device.transport = Some(transport);
+        Ok(device)
     }
 
     #[cfg(all(test, fuser_mount_impl = "pure-rust"))]
@@ -43,10 +71,9 @@ impl DevFuse {
     /// A connection over macFUSE's FSKit backend
     #[cfg(fuser_macfuse_fskit)]
     pub(crate) fn from_mf_channel(channel: crate::mnt::mfmount::MfChannel) -> io::Result<Self> {
-        Ok(Self {
-            file: File::open("/dev/null")?,
-            mf_channel: Some(channel),
-        })
+        let mut device = Self::new(File::open("/dev/null")?);
+        device.mf_channel = Some(channel);
+        Ok(device)
     }
 
     pub(crate) const PATH: &'static str = "/dev/fuse";

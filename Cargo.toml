@@ -54,6 +54,9 @@ pkg-config = "0.3.34"
 [features]
 default = []
 experimental = ["async-trait", "tokio"]
+# Experimental, macOS only: mount through macOS's own NFS client instead of macFUSE, by serving
+# NFSv4.1 on a Unix-domain socket from within the process. Elsewhere it does nothing
+experimental-macos-nfs = []
 libfuse = []
 libfuse2 = ["libfuse"]
 libfuse3 = ["libfuse"]
