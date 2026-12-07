@@ -12,7 +12,12 @@ use std::ffi::c_void;
 use std::io;
 use std::io::IoSlice;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use nix::errno::Errno;
 
@@ -105,37 +110,76 @@ fn dl_error() -> String {
     }
 }
 
-/// A mounted volume's channel. It must outlive the mount, and is closed on drop.
+/// A reference to a channel, shared by the session and its pending mount. The channel is
+/// closed once, by whichever of them first asks, and released once both are done with it
 #[derive(Debug)]
-pub(crate) struct MfChannel {
+struct ChannelRef {
     channel: NonNull<c_void>,
+    closed: AtomicBool,
 }
 
 // SAFETY: MFMount channels may be used from several threads at once (MFMount.h)
-unsafe impl Send for MfChannel {}
-unsafe impl Sync for MfChannel {}
+unsafe impl Send for ChannelRef {}
+unsafe impl Sync for ChannelRef {}
+
+impl ChannelRef {
+    fn as_ptr(&self) -> MFTypeRef {
+        self.channel.as_ptr()
+    }
+
+    /// Ends the connection: a session waiting for a message wakes with an error
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(api) = api() {
+            // SAFETY: the channel is valid, and closed only here
+            unsafe { (api.channel_close)(self.as_ptr()) };
+        }
+    }
+}
+
+impl Drop for ChannelRef {
+    fn drop(&mut self) {
+        if let Ok(api) = api() {
+            // SAFETY: the channel is valid, and released only here
+            unsafe { (api.release)(self.as_ptr()) };
+        }
+    }
+}
+
+/// A mounted volume's channel. It must outlive the mount, and is closed on drop.
+#[derive(Debug)]
+pub(crate) struct MfChannel {
+    channel: Arc<ChannelRef>,
+}
 
 impl MfChannel {
     /// Mount a volume at `mountpoint` using the FSKit backend.
     ///
-    /// MFMount() does not return until the volume has answered FUSE_INIT, so it runs on a
-    /// thread of its own. This returns once the first request has arrived, or with the
-    /// error if the mount failed before then.
-    pub(crate) fn mount(mountpoint: &CStr, options: &str) -> io::Result<MfChannel> {
+    /// MFMount() does not return until the volume has answered its first requests, so it
+    /// runs on a thread of its own. This returns once the first request has arrived, or with
+    /// the error if the mount failed before then; `PendingMount::wait` waits for the rest.
+    pub(crate) fn mount(mountpoint: &CStr, options: &str) -> io::Result<(MfChannel, PendingMount)> {
         let api = api()?;
         let options = CString::new(options)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in mount options"))?;
         // SAFETY: MFChannelCreate has no preconditions
         let channel = NonNull::new(unsafe { (api.channel_create)() })
             .ok_or_else(|| io::Error::other("MFChannelCreate() failed"))?;
-        let channel = MfChannel { channel };
+        let channel = MfChannel {
+            channel: Arc::new(ChannelRef {
+                channel,
+                closed: AtomicBool::new(false),
+            }),
+        };
 
         // The mount thread holds its own reference, as the session may end before MFMount()
         // returns
         // SAFETY: the channel is valid
         let retained = SendPtr(unsafe { (api.retain)(channel.channel.as_ptr()) });
         let mountpoint = mountpoint.to_owned();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("fuser-mfmount".to_owned())
             .spawn(move || {
@@ -161,17 +205,23 @@ impl MfChannel {
 
         loop {
             match rx.try_recv() {
-                Ok(result) => return result.map(|()| channel),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Ok(result) => {
+                    return result.map(|()| {
+                        let pending = PendingMount::new(&channel, None);
+                        (channel, pending)
+                    });
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
                     return Err(io::Error::other("MFMount() thread exited"));
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => {}
             }
             // SAFETY: the channel is valid
             let ready =
                 unsafe { (api.channel_wait_for_next_message)(channel.channel.as_ptr(), 100) };
             if ready > 0 {
-                return Ok(channel);
+                let pending = PendingMount::new(&channel, Some(rx));
+                return Ok((channel, pending));
             }
             if ready < 0 && Errno::last() != Errno::EINTR {
                 return Err(io::Error::last_os_error());
@@ -238,6 +288,53 @@ struct SendPtr(MFTypeRef);
 // SAFETY: MFMount objects may be used from any thread
 unsafe impl Send for SendPtr {}
 
+/// MFMount()'s result, which comes once the session has answered the volume's first requests
+#[derive(Debug)]
+pub(crate) struct PendingMount {
+    /// None once MFMount() has returned
+    result: parking_lot::Mutex<Option<mpsc::Receiver<io::Result<()>>>>,
+    channel: Arc<ChannelRef>,
+}
+
+impl PendingMount {
+    fn new(channel: &MfChannel, result: Option<mpsc::Receiver<io::Result<()>>>) -> Self {
+        PendingMount {
+            result: parking_lot::Mutex::new(result),
+            channel: Arc::clone(&channel.channel),
+        }
+    }
+
+    /// Closes the channel, which ends the session, and a mount not yet complete with it:
+    /// unmount(2) cannot, with nothing mounted yet
+    pub(crate) fn cancel(&self) {
+        self.channel.close();
+    }
+
+    /// Waits, for at most `timeout`, for MFMount() to return: the volume is then reachable at
+    /// the mount point, or failed to mount. The session must be running meanwhile. Once it
+    /// has returned, this returns `Ok` at once
+    pub(crate) fn wait(&self, timeout: Duration) -> io::Result<()> {
+        let mut receiver = self.result.lock();
+        let Some(pending) = receiver.as_ref() else {
+            return Ok(());
+        };
+        let result = match pending.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "MFMount() did not return",
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("MFMount() thread exited"))
+            }
+        };
+        *receiver = None;
+        result
+    }
+}
+
 fn mount_result(result: i32) -> io::Result<()> {
     let message = match result {
         0 => return Ok(()),
@@ -262,13 +359,7 @@ fn mount_result(result: i32) -> io::Result<()> {
 
 impl Drop for MfChannel {
     fn drop(&mut self) {
-        if let Ok(api) = api() {
-            // SAFETY: the channel is valid, closed once and released once
-            unsafe {
-                (api.channel_close)(self.channel.as_ptr());
-                (api.release)(self.channel.as_ptr());
-            }
-        }
+        self.channel.close();
     }
 }
 

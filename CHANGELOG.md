@@ -40,6 +40,11 @@ New features:
   `backend=fskit` mount option (macFUSE 5.3.3 or later)
 
 Bug fixes:
+* macOS: with macFUSE's FSKit backend, `spawn_mount()` and `Session::spawn()` return once the
+  filesystem is reachable at the mount point, and fail if the mount does. They returned once
+  the first request arrived, while the mount point could still show the directory beneath it,
+  and a mount that failed later was only logged. Dropping a session whose mount had not yet
+  completed hung, as nothing ended the connection: it is now closed
 * Fix a read of uninitialized memory when mounting through `fusermount`, reported by
   MemorySanitizer
 * Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`
