@@ -3,6 +3,11 @@
 Most tests are run as integration tests. See the Makefile for various targets. PJDFS tests are much faster than
 the XFS test suite. Only run the full XFS test suite to verify your work at the end.
 
+macOS code can be checked from Linux, as nothing is linked for macOS:
+`rustup target add x86_64-apple-darwin`, then
+`cargo clippy --target x86_64-apple-darwin --all-targets`, also with
+`--features experimental-macos-nfs`.
+
 ## Style guide
 - Comments should be brief and focus on important invariants, architectural details, or other
   long-term relevant information. They should not contain minor implementation details of the current

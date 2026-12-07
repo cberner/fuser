@@ -175,8 +175,6 @@ pub(crate) fn check_auto_unmount(options: &[MountOption], acl: SessionACL) -> io
         .to_string();
     #[cfg(fuser_mount_impl = "libfuse2")]
     let helper = "fusermount".to_string();
-    #[cfg(fuser_mount_impl = "macos-no-mount")]
-    let helper = "fusermount".to_string();
 
     let version = std::process::Command::new(&helper)
         .arg("-V")
@@ -241,9 +239,6 @@ impl MountImpl {
             MountImpl::Fuse3(mount) => mount.umount_impl(),
             #[cfg(fuser_mount_impl = "nfs")]
             MountImpl::Nfs(mount) => mount.umount_impl(),
-            // This branch is needed because Rust does not consider & empty enum non-empty.
-            #[cfg(fuser_mount_impl = "macos-no-mount")]
-            _ => Ok(()),
         }
     }
 }
@@ -296,24 +291,14 @@ impl Mount {
             let (dev_fuse, mount) = nfs::MountImpl::new(mountpoint, options, acl)?;
             (dev_fuse, MountImpl::Nfs(mount))
         };
-        #[cfg(fuser_mount_impl = "macos-no-mount")]
-        {
-            let _ = (mountpoint, options, acl);
-            Err(io::Error::other(
-                "Mount is not enabled; this is test-only configuration",
-            ))
-        }
-        #[cfg(not(fuser_mount_impl = "macos-no-mount"))]
-        {
-            Ok((
-                dev_fuse.clone(),
-                Mount {
-                    mount_impl: Some(mount_impl),
-                    mount_point: mountpoint.to_path_buf(),
-                    fuse_device: dev_fuse,
-                },
-            ))
-        }
+        Ok((
+            dev_fuse.clone(),
+            Mount {
+                mount_impl: Some(mount_impl),
+                mount_point: mountpoint.to_path_buf(),
+                fuse_device: dev_fuse,
+            },
+        ))
     }
 
     /// Waits until the filesystem is reachable at the mount point. The NFS backend and
@@ -391,7 +376,6 @@ impl Drop for Mount {
     }
 }
 
-#[cfg_attr(fuser_mount_impl = "macos-no-mount", expect(dead_code))]
 fn libc_umount(mnt: &CStr) -> nix::Result<()> {
     #[cfg(any(
         target_os = "macos",
