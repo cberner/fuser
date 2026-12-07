@@ -24,7 +24,7 @@ pub(crate) async fn run_macos_mount_tests() -> anyhow::Result<()> {
     let hello_exe = cargo_build_example("hello", &features).await?;
 
     eprintln!("Starting hello filesystem...");
-    // e.g. "backend=fskit" to test macFUSE's FSKit backend
+    // Passed to the filesystem with -o, if set
     let extra_option = std::env::var("FUSER_MOUNT_OPTION").ok();
     let mut fuse_process = Command::new(&hello_exe)
         .args(extra_option.iter().flat_map(|o| ["-o", o.as_str()]))

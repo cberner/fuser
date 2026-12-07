@@ -110,7 +110,6 @@ jobs:
     env:
       RUSTFLAGS: --deny warnings
       RUSTDOCFLAGS: --deny warnings
-      PKG_CONFIG_PATH: /usr/local/lib/pkgconfig:$PKG_CONFIG_PATH
     steps:
       - uses: actions/checkout@v4
 
@@ -155,21 +154,20 @@ jobs:
       - name: Lint
         run: INTERACTIVE="" make pre
 
-      # The mount tests need macFUSE's kernel extension, which cannot be loaded here
       - name: Unit tests
-        run: cargo test --lib -- --skip mnt::test
+        run: cargo test --lib
 
-      # The kernel extension cannot be loaded on GitHub's runners, so mount through FSKit
+      # fuser mounts with macFUSE's FSKit backend, whose extensions must be enabled
       - name: Enable macFUSE FSKit extensions
         run: ./tests/macos_enable_fskit.sh
 
       - name: Mount tests (FSKit)
         run: |
-          FUSER_MOUNT_OPTION=backend=fskit cargo run -p fuser-tests -- macos-mount
+          cargo run -p fuser-tests -- macos-mount
           cargo test --test macos_mount_ready
 
       - name: pjdfs tests (FSKit)
-        run: FUSER_MOUNT_OPTION=backend=fskit ./tests/macos_pjdfs.sh
+        run: ./tests/macos_pjdfs.sh
 
       # Experimental: mount through macOS's own NFSv4.1 client, without macFUSE
       - name: Build (NFS)
@@ -194,7 +192,7 @@ jobs:
       - name: pjdfs excluded tests, as root (FSKit)
         continue-on-error: true
         timeout-minutes: 30
-        run: FUSER_MOUNT_OPTION=backend=fskit PJDFS_EXCLUDED=1 ./tests/macos_pjdfs.sh
+        run: PJDFS_EXCLUDED=1 ./tests/macos_pjdfs.sh
 
       # macOS's NFSv4 client cannot chown to root through its identity service, which fails
       # before any request reaches the server: mapping ids itself, it can

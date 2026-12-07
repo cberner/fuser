@@ -24,7 +24,7 @@ use nix::errno::Errno;
 const FRAMEWORK_PATH: &CStr =
     c"/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/MFMount";
 
-/// The mount option that selects macFUSE's FSKit backend
+/// The mount option that selects macFUSE's FSKit backend, which fuser always mounts with
 pub(crate) const FSKIT_BACKEND_OPTION: &str = "backend=fskit";
 
 type MFTypeRef = *mut c_void;
@@ -363,9 +363,49 @@ impl Drop for MfChannel {
     }
 }
 
-/// Whether `options` select the FSKit backend
-pub(crate) fn wants_fskit(options: &[crate::MountOption]) -> bool {
-    options
+/// The mount options for MFMount(): `options` and the session's ACL, selecting the FSKit
+/// backend. A backend other than FSKit is refused: macFUSE's kernel extension is not supported
+pub(crate) fn fskit_options(
+    options: &[crate::MountOption],
+    acl: crate::SessionACL,
+) -> io::Result<String> {
+    let mut args = crate::mnt::fuse_args_options(options, acl);
+    if let Some(other) = args
         .iter()
-        .any(|o| matches!(o, crate::MountOption::CUSTOM(s) if s == FSKIT_BACKEND_OPTION))
+        .find(|arg| arg.starts_with("backend=") && *arg != FSKIT_BACKEND_OPTION)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{other}: fuser only supports macFUSE's FSKit backend"),
+        ));
+    }
+    if !args.iter().any(|arg| arg == FSKIT_BACKEND_OPTION) {
+        args.push(FSKIT_BACKEND_OPTION.to_owned());
+    }
+    Ok(args.join(","))
+}
+
+#[cfg(test)]
+mod test {
+    use super::fskit_options;
+    use crate::MountOption;
+    use crate::SessionACL;
+
+    #[test]
+    fn fskit_is_selected_whether_asked_for_or_not() {
+        let options = fskit_options(&[MountOption::RO], SessionACL::Owner).unwrap();
+        assert_eq!(options, "ro,backend=fskit");
+        let asked = [MountOption::CUSTOM("backend=fskit".to_owned())];
+        assert_eq!(
+            fskit_options(&asked, SessionACL::All).unwrap(),
+            "backend=fskit,allow_other"
+        );
+    }
+
+    #[test]
+    fn another_backend_is_refused() {
+        let kernel = [MountOption::CUSTOM("backend=vfs".to_owned())];
+        let err = fskit_options(&kernel, SessionACL::Owner).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
 }

@@ -26,7 +26,7 @@ pub struct CommonArgs {
     #[clap(long)]
     pub clone_fd: bool,
 
-    /// Extra mount option passed through verbatim, e.g. `-o backend=fskit` for macFUSE
+    /// Extra mount option passed through verbatim, e.g. `-o noatime`
     #[clap(short = 'o', long = "option")]
     pub options: Vec<String>,
 }

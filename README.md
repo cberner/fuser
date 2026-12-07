@@ -37,13 +37,13 @@ A working FUSE filesystem consists of three parts:
 
 The kernel driver is provided by the FUSE project, the userspace implementation needs to be provided by the developer. FUSE-Rust provides a replacement for the libfuse userspace library between these two. This way, a developer can fully take advantage of the Rust type interface and runtime features when building a FUSE filesystem in Rust.
 
-Except for a single setup (mount) function call and a final teardown (umount) function call to libfuse, everything runs in Rust, and on Linux these calls to libfuse are optional. They can be removed by building without the "libfuse" feature flag.
+Except for a single setup (mount) function call and a final teardown (umount) function call to libfuse, everything runs in Rust, and on Linux these calls to libfuse are optional. They can be removed by building without the "libfuse" feature flag. On macOS, libfuse is not used.
 
 ## Dependencies
 
 FUSE must be installed to build or run programs that use FUSE-Rust (i.e. kernel driver and libraries. Some platforms may also require userland utils like `fusermount`). A default installation of FUSE is usually sufficient.
 
-To build FUSE-Rust or any program that depends on it, `pkg-config` needs to be installed as well.
+To build FUSE-Rust or any program that depends on it, `pkg-config` needs to be installed as well, except on macOS.
 
 ### Linux
 
@@ -69,16 +69,21 @@ sudo apt-get install libfuse-dev pkg-config
 sudo yum install fuse-devel pkgconfig
 ```
 
-### macOS (untested)
+### macOS
 
-Install [FUSE for macOS], which can be obtained from their website or installed using the Homebrew or Nix package managers. macOS version 10.9 or later is required. If you are using a Mac with Apple Silicon, you must also [enable support for third party kernel extensions][enable kext].
+Install [FUSE for macOS], which can be obtained from their website or installed using Homebrew.
+Building does not need it, nor `pkg-config`: fuser loads macFUSE's MFMount framework when it
+mounts. Only the latest macFUSE release is supported, and fuser mounts with its
+FSKit backend, which needs no kernel extension. macFUSE's file system extensions must be enabled in
+System Settings > General > Login Items & Extensions > File System Extensions. fuser's macOS CI
+tests this backend.
 
-With macFUSE 5.3.3 or later, a filesystem can instead be mounted through Apple's FSKit, which needs no
-kernel extension, by passing `MountOption::CUSTOM("backend=fskit".to_string())`. macFUSE's file
-system extensions must be enabled in System Settings > General > Login Items & Extensions > File
-System Extensions. FSKit does not tell the filesystem who made a request: `Request::uid()`,
-`gid()` and `pid()` are 0, and `SessionACL` is not enforced by fuser. macFUSE's FSKit backend also
-does not support the notification API yet. fuser's macOS CI tests use this backend.
+FSKit does not tell the filesystem who made a request: `Request::uid()`, `gid()` and `pid()` are
+0, and `SessionACL` is not enforced by fuser. macFUSE's FSKit backend also does not support the
+notification API yet.
+
+macFUSE's kernel extension is not supported, and fuser refuses a `backend=` mount option other
+than `backend=fskit`.
 
 [FUSE-T] is not supported: fuser is not tested with it, and does not speak its socket protocol.
 
@@ -97,19 +102,7 @@ for the details.
 #### To install using Homebrew
 
 ```sh
-brew install macfuse pkgconf
-```
-
-#### To install using Nix
-
-``` sh
-nix-env -iA nixos.macfuse-stubs nixos.pkg-config
-```
-
-When using `nix` it is required that you specify `PKG_CONFIG_PATH` environment variable to point at where `macfuse` is installed:
-
-``` sh
-export PKG_CONFIG_PATH=${HOME}/.nix-profile/lib/pkgconfig
+brew install --cask macfuse
 ```
 
 ### FreeBSD
@@ -163,6 +156,5 @@ Fork, hack, ~~submit pull request~~. Make sure to make it useful for the target 
 
 [FUSE for Linux]: https://github.com/libfuse/libfuse/
 [FUSE for macOS]: https://macfuse.github.io
-[enable kext]: https://github.com/macfuse/macfuse/wiki/Getting-Started#enabling-support-for-third-party-kernel-extensions-apple-silicon-macs
 [FUSE-T]: https://www.fuse-t.org
 [FUSE for FreeBSD]: https://wiki.freebsd.org/FUSEFS

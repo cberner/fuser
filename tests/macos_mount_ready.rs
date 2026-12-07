@@ -1,6 +1,6 @@
 //! `spawn_mount` returns once the filesystem is reachable at the mount point, though the
 //! filesystem takes its time answering the requests that the mount waits on: macFUSE's FSKit
-//! backend (the default build, with `backend=fskit`) and the experimental NFS backend both
+//! backend (the default build) and the experimental NFS backend both
 //! complete their mounts in the background.
 #![cfg(target_os = "macos")]
 
@@ -94,18 +94,12 @@ fn spawn_mount_returns_once_mounted() {
     let (unmounted_sender, unmounted) = mpsc::channel();
     std::thread::spawn(move || {
         let mountpoint = tempfile::tempdir().unwrap();
-        #[cfg_attr(feature = "experimental-macos-nfs", expect(unused_mut))]
-        let mut config = Config::default();
-        #[cfg(not(feature = "experimental-macos-nfs"))]
-        config
-            .mount_options
-            .push(fuser::MountOption::CUSTOM("backend=fskit".to_string()));
         let session = fuser::spawn_mount(
             SlowStartFs {
                 ready_at: Instant::now() + SLOW_START,
             },
             mountpoint.path(),
-            &config,
+            &Config::default(),
         )
         .unwrap();
         // At once: not the empty directory mounted over
