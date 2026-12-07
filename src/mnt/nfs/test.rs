@@ -23,9 +23,11 @@ use zerocopy::FromZeros;
 
 use super::fuse::Fuse;
 use super::fuse::OpenFile;
+use super::fuse::PendingCall;
 use super::fuse::ROOT;
 use super::fuse::S_IFREG;
 use super::fuse::as_caller;
+use super::fuse::within_call;
 use super::transport::Caller;
 use super::transport::Transport;
 use crate::AccessFlags;
@@ -868,7 +870,8 @@ pub(crate) const NAME_MAX: u32 = 1000;
 pub(crate) struct TestMount {
     pub(crate) fuse: Fuse,
     pub(crate) counters: Arc<Counters>,
-    background: BackgroundSession,
+    pub(crate) background: BackgroundSession,
+    transport: Arc<Transport>,
 }
 
 /// The user running the tests, whom requests carry unless a test says otherwise
@@ -890,7 +893,7 @@ pub(crate) fn mount_with(capabilities: InitFlags, acl: SessionACL) -> TestMount 
     let fuse = Fuse::new(transport.clone(), test_user(), acl);
     let init = fuse.start_init().unwrap();
     let counters = Arc::new(Counters::default());
-    let device = Arc::new(DevFuse::from_transport(transport).unwrap());
+    let device = Arc::new(DevFuse::from_transport(transport.clone()).unwrap());
     let mut fs = MemFs::new(counters.clone());
     fs.capabilities = capabilities;
     let session = Session::from_channel(fs, Channel::new(device), acl, Config::default()).unwrap();
@@ -900,10 +903,15 @@ pub(crate) fn mount_with(capabilities: InitFlags, acl: SessionACL) -> TestMount 
         fuse,
         counters,
         background,
+        transport,
     }
 }
 
 impl TestMount {
+    pub(crate) fn transport(&self) -> &Transport {
+        &self.transport
+    }
+
     fn open_handles(&self) -> u64 {
         self.counters.open.load(Ordering::SeqCst)
     }
@@ -934,6 +942,18 @@ fn requests_fail_once_the_session_has_gone() {
     // Without FUSE_DESTROY, as when the session fails
     drop(session);
     assert_eq!(fuse.getattr(ROOT).unwrap_err(), libc::ENOTCONN);
+}
+
+#[test]
+fn a_call_given_up_on_still_sends_what_it_has_to() {
+    let mounted = mount();
+    let call = Arc::new(PendingCall::default());
+    mounted.fuse.give_up(&call);
+    // Such as the undoing of a lock it took: the COMPOUND begins nothing more instead
+    within_call(call, || {
+        assert_eq!(mounted.fuse.getattr(ROOT).unwrap().ino, ROOT);
+    });
+    mounted.finish();
 }
 
 #[test]

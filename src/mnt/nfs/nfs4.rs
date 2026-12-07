@@ -37,6 +37,7 @@ mod state;
 #[cfg(test)]
 mod test;
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -47,7 +48,9 @@ use parking_lot::Mutex;
 
 use super::MAX_IO;
 use super::fuse::Fuse;
+use super::fuse::PendingCall;
 use super::fuse::as_caller;
+use super::fuse::within_call;
 use super::random;
 use super::rpc::AuthSys;
 use super::rpc::CallError;
@@ -142,6 +145,9 @@ struct Context {
     request_digest: u64,
     /// What a reply is, in bytes, besides its operations' results
     reply_overhead: usize,
+    /// The call, which SEQUENCE has its slot remember, for a later request on the slot to give
+    /// it up
+    call: Arc<PendingCall>,
 }
 
 impl Context {
@@ -237,12 +243,15 @@ impl Program for Nfs4 {
             uid: known_id(credentials.uid, NOBODY.uid),
             gid: known_id(credentials.gid, NOBODY.gid),
         });
-        as_caller(caller, || match procedure {
-            0 => Ok(Vec::new()),
-            1 => self
-                .compound(args, caller)
-                .map_err(|_| CallError::GarbageArgs),
-            _ => Err(CallError::NoProcedure),
+        let call = Arc::new(PendingCall::default());
+        as_caller(caller, || {
+            within_call(call.clone(), || match procedure {
+                0 => Ok(Vec::new()),
+                1 => self
+                    .compound(args, caller, call)
+                    .map_err(|_| CallError::GarbageArgs),
+                _ => Err(CallError::NoProcedure),
+            })
         })
     }
 }
@@ -267,7 +276,13 @@ impl Nfs4 {
     }
 
     /// COMPOUND: runs operations in order, each on what those before it left, until one fails
-    fn compound(&self, request: &[u8], caller: Caller) -> xdr::Result<Vec<u8>> {
+    fn compound(
+        &self,
+        request: &[u8],
+        caller: Caller,
+        call: Arc<PendingCall>,
+    ) -> xdr::Result<Vec<u8>> {
+        self.apply_invalidations();
         let args = &mut Reader::new(request);
         let tag = args.opaque()?;
         let minor = args.u32()?;
@@ -277,6 +292,7 @@ impl Nfs4 {
             request_digest: request_digest(caller, request),
             // The status, tag and count before the results, with room for the RPC's header
             reply_overhead: 12 + tag.len().next_multiple_of(4) + 64,
+            call,
             ..Context::default()
         };
         // Whether the session takes a reply of these results and `extra`
@@ -309,8 +325,13 @@ impl Nfs4 {
             // A change is not made unless the session takes its answer: the client could
             // not be told that it was
             let max_reply = max_mutating_reply(op);
-            let result = reply_fits(&context, &results, max_reply.unwrap_or(0))
-                .and_then(|()| self.run(op, position, count, args, &mut results, &mut context));
+            // One the client gave up on begins no more: see `Fuse::give_up`
+            let result = if context.call.is_given_up() {
+                Err(Error::Errno(libc::EINTR))
+            } else {
+                reply_fits(&context, &results, max_reply.unwrap_or(0))
+            }
+            .and_then(|()| self.run(op, position, count, args, &mut results, &mut context));
             slot.taken = context.slot;
             let failure = match result.and_then(|()| reply_fits(&context, &results, 0)) {
                 Ok(()) => {
@@ -355,6 +376,23 @@ impl Nfs4 {
         reply.extend_from_slice(&results);
         slot.finish(&reply);
         Ok(reply)
+    }
+
+    /// Has clients drop what they cached of what the filesystem's notifications invalidated,
+    /// as the kernel drops it: they are told by the change attribute, and see it within the
+    /// time they cache attributes for
+    fn apply_invalidations(&self) {
+        let invalidated = self.fuse.take_invalidated();
+        if invalidated.nodes.is_empty() && !invalidated.all {
+            return;
+        }
+        let mut state = self.state.lock();
+        if invalidated.all {
+            state.drop_all_cached_data();
+        }
+        for node in invalidated.nodes {
+            state.drop_cached_data(node);
+        }
     }
 
     /// Runs the operation at `position` of a COMPOUND of `count`. In a session, SEQUENCE comes

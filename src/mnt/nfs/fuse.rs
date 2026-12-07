@@ -15,6 +15,7 @@
 mod handles;
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
 use super::transport::Caller;
+use super::transport::Invalidated;
 use super::transport::Transport;
 use crate::SessionACL;
 use crate::ll::flags::fattr_flags::FattrFlags;
@@ -102,6 +104,34 @@ pub(crate) type FuseResult<T> = Result<T, i32>;
 thread_local! {
     /// Whom the NFS call being answered on this thread was made by
     static CALLER: Cell<Option<Caller>> = const { Cell::new(None) };
+    /// The NFS call being answered on this thread, which its client may give up on
+    static CALL: RefCell<Option<Arc<PendingCall>>> = const { RefCell::new(None) };
+}
+
+/// An NFS call being answered, which its client may give up on: see `Fuse::give_up`
+#[derive(Debug, Default)]
+pub(crate) struct PendingCall(Mutex<CallProgress>);
+
+impl PendingCall {
+    /// Whether its client gave up on it, so that it should begin nothing more
+    pub(crate) fn is_given_up(&self) -> bool {
+        self.0.lock().given_up
+    }
+}
+
+#[derive(Debug, Default)]
+struct CallProgress {
+    given_up: bool,
+    /// The FUSE request it waits for the reply to, if any
+    waiting_for: Option<u64>,
+}
+
+/// Runs `answer` with the FUSE requests it makes counted as those of `call`
+pub(crate) fn within_call<T>(call: Arc<PendingCall>, answer: impl FnOnce() -> T) -> T {
+    let previous = CALL.replace(Some(call));
+    let result = answer();
+    CALL.set(previous);
+    result
 }
 
 /// Runs `answer` with the FUSE requests it makes carrying `caller`: whom the NFS call being
@@ -288,6 +318,7 @@ impl Fuse {
         self.0
             .transport
             .submit(fuse_opcode::FUSE_INIT, 0, self.0.caller, &[arg.as_bytes()])
+            .map(|(_, reply)| reply)
             .map_err(|errno| errno as i32)
     }
 
@@ -332,16 +363,50 @@ impl Fuse {
         CALLER.get().unwrap_or(self.0.caller)
     }
 
-    /// Sends one request and waits for its reply, returning what follows `fuse_out_header`
+    /// Sends one request and waits for its reply, returning what follows `fuse_out_header`.
+    /// Within a call its client has given up on, none is sent: the call fails with EINTR, as
+    /// a system call that a signal interrupted does
     fn call(&self, opcode: fuse_opcode, nodeid: u64, args: &[&[u8]]) -> FuseResult<Vec<u8>> {
-        let receiver = self
-            .0
-            .transport
-            .submit(opcode, nodeid, self.caller(), args)
-            .map_err(|errno| errno as i32)?;
+        let submit = || {
+            self.0
+                .transport
+                .submit(opcode, nodeid, self.caller(), args)
+                .map_err(|errno| errno as i32)
+        };
+        // Sent though the call was given up on: what an operation begun must do, such as undo
+        // a lock it took, still reaches the filesystem. COMPOUND begins no more operations
+        let call = CALL.with_borrow(Clone::clone);
+        let receiver = match &call {
+            Some(call) => {
+                let mut progress = call.0.lock();
+                let (unique, receiver) = submit()?;
+                progress.waiting_for = Some(unique);
+                receiver
+            }
+            None => submit()?.1,
+        };
         // Dropped without a reply once the connection has closed
-        let reply = receiver.recv().map_err(|_| libc::EIO)?;
-        parse_reply(&reply).map(<[u8]>::to_vec)
+        let reply = receiver.recv().map_err(|_| libc::EIO);
+        if let Some(call) = &call {
+            call.0.lock().waiting_for = None;
+        }
+        parse_reply(&reply?).map(<[u8]>::to_vec)
+    }
+
+    /// Notes that the client gave up on `call`, which then begins no more operations, and has
+    /// the request it waits for interrupted, as the kernel does when the process waiting for
+    /// one is interrupted
+    pub(crate) fn give_up(&self, call: &PendingCall) {
+        let mut progress = call.0.lock();
+        progress.given_up = true;
+        if let Some(unique) = progress.waiting_for {
+            self.0.transport.interrupt(unique);
+        }
+    }
+
+    /// What notifications invalidated since this was last asked
+    pub(crate) fn take_invalidated(&self) -> Invalidated {
+        self.0.transport.take_invalidated()
     }
 
     /// Queues a request whose reply does not matter

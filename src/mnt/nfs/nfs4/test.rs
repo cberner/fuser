@@ -1,6 +1,7 @@
 //! The NFSv4.1 server, called with RPC messages as a client would send them, against a real
 //! session over the in-process transport, with an in-memory filesystem behind it.
 
+use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use super::Nfs4;
 use super::lock::ByteRange;
 use super::lock::LockType;
 use super::session::MAX_CLIENTS;
+use crate::INodeNo;
 use crate::InitFlags;
 use crate::SessionACL;
 
@@ -2028,6 +2030,69 @@ fn a_request_given_up_on_does_not_hold_its_slot() {
     harness.counters.answer_held_reads();
     assert_eq!(compound_result(&slow, &reading.join().unwrap()).0, 0);
     assert_eq!(harness.compound_raw(1, &reused), answer);
+    harness.finish();
+}
+
+#[test]
+fn a_request_given_up_on_is_interrupted_and_goes_no_further() {
+    let mut harness = start(false);
+    harness.start_session();
+    let large = large_file(&mut harness);
+    let getattrs = |harness: &Harness| harness.counters.getattr_uids.lock().len();
+    // A read that the filesystem takes its time over, and an operation after it
+    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    let mut slow = read_large_file(&mut harness, &large);
+    slow.push((OP_GETATTR, bitmap_of(&[FATTR4_SIZE])));
+    let reading = harness.send_from_thread(&slow);
+    harness.counters.wait_for_held_reads(1);
+    // The client gives up on it for the slot's next request: the read is interrupted, as the
+    // kernel interrupts the request of a process that was
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    assert_eq!(compound_result(&next, &harness.compound_raw(1, &next)).0, 0);
+    assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+    // Answered at last, it goes no further: the operation after it does not begin
+    let before = getattrs(&harness);
+    harness.counters.hold_reads.store(false, Ordering::SeqCst);
+    harness.counters.answer_held_reads();
+    let (status, _) = compound_result(&slow, &reading.join().unwrap());
+    assert_ne!(status, 0);
+    assert_eq!(getattrs(&harness), before);
+    harness.finish();
+}
+
+#[test]
+fn notifications_have_clients_drop_what_they_invalidate() {
+    let mut harness = start(false);
+    harness.start_session();
+    let dir = harness.make_dir(&handle_of(ROOT), "dir", 0o755);
+    let file = harness.make_file("file", 0o644);
+    let other = harness.make_file("other", 0o644);
+    let change = |harness: &mut Harness, node: &[u8]| harness.attrs(node, &[FATTR4_CHANGE]);
+    let (dir_change, file_change, other_change) = (
+        change(&mut harness, &dir),
+        change(&mut harness, &file),
+        change(&mut harness, &other),
+    );
+    let notifier = harness.mounted.background.notifier();
+    // A file's cached data and attributes: its change attribute changes
+    let ino = INodeNo(node_of(&file));
+    notifier.inval_inode(ino, 0, -1).unwrap();
+    let file_changed = change(&mut harness, &file);
+    assert_ne!(file_changed, file_change);
+    assert_eq!(change(&mut harness, &other), other_change);
+    // An entry: its directory's, so that the client looks its names up again
+    notifier
+        .inval_entry(INodeNo(node_of(&dir)), OsStr::new("name"))
+        .unwrap();
+    assert_ne!(change(&mut harness, &dir), dir_change);
+    assert_eq!(change(&mut harness, &file), file_changed);
+    // Everything, where the ABI agreed on has INC_EPOCH: macOS's has not
+    #[cfg(not(target_os = "macos"))]
+    {
+        notifier.inc_epoch().unwrap();
+        assert_ne!(change(&mut harness, &other), other_change);
+        assert_ne!(change(&mut harness, &file), file_changed);
+    }
     harness.finish();
 }
 

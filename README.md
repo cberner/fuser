@@ -87,8 +87,8 @@ later. It serves the filesystem over NFSv4.1 from within the process, on a
 Unix-domain socket that only the user running it can reach, and mounts it with macOS's own
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
-carry the caller's uid and gid but no supplementary groups, and there are no extended attributes or
-notifications. macOS's client cannot give a file the owner or group 0 while it maps ids through its
+carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
+notifications only invalidate what the client cached, within a second. macOS's client cannot give a file the owner or group 0 while it maps ids through its
 identity service: `chown` fails with "No space left on device".
 `sudo sysctl vfs.generic.nfs.client.idmap_ctrl=0` has it map them itself. See `src/mnt/nfs/mod.rs`
 for the details.

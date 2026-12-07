@@ -680,6 +680,7 @@ pub(crate) struct cuse_init_out {
 
 #[repr(C)]
 #[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[cfg_attr(any(fuser_mount_impl = "nfs", test), derive(IntoBytes))]
 pub(crate) struct fuse_interrupt_in {
     pub(crate) unique: u64,
 }
@@ -801,6 +802,7 @@ pub(crate) struct fuse_direntplus {
 
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[cfg_attr(any(fuser_mount_impl = "nfs", test), derive(FromBytes))]
 pub(crate) struct fuse_notify_inval_inode_out {
     pub(crate) ino: u64,
     pub(crate) off: i64,
@@ -809,6 +811,7 @@ pub(crate) struct fuse_notify_inval_inode_out {
 
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[cfg_attr(any(fuser_mount_impl = "nfs", test), derive(FromBytes))]
 pub(crate) struct fuse_notify_inval_entry_out {
     pub(crate) parent: u64,
     pub(crate) namelen: u32,
@@ -822,6 +825,7 @@ pub(crate) const FUSE_EXPIRE_ONLY: u32 = 1 << 0;
 
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[cfg_attr(any(fuser_mount_impl = "nfs", test), derive(FromBytes))]
 pub(crate) struct fuse_notify_delete_out {
     pub(crate) parent: u64,
     pub(crate) child: u64,
@@ -831,6 +835,7 @@ pub(crate) struct fuse_notify_delete_out {
 
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+#[cfg_attr(any(fuser_mount_impl = "nfs", test), derive(FromBytes))]
 pub(crate) struct fuse_notify_store_out {
     pub(crate) nodeid: u64,
     pub(crate) offset: u64,
