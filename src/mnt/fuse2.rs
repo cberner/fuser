@@ -16,9 +16,9 @@ use crate::mnt::with_fuse_args;
 #[derive(Debug)]
 pub(crate) struct MountImpl {
     mountpoint: CString,
-    /// Mounted with macFUSE's FSKit backend
+    /// Mounted with macFUSE's FSKit backend, whose mount completes once the session runs
     #[cfg(fuser_macfuse_fskit)]
-    fskit: bool,
+    fskit: Option<crate::mnt::mfmount::PendingMount>,
 }
 impl MountImpl {
     pub(crate) fn new(
@@ -32,12 +32,12 @@ impl MountImpl {
         #[cfg(fuser_macfuse_fskit)]
         if crate::mnt::mfmount::wants_fskit(options) {
             let options = crate::mnt::fuse_args_options(options, acl).join(",");
-            let channel = crate::mnt::mfmount::MfChannel::mount(&mountpoint, &options)?;
+            let (channel, pending) = crate::mnt::mfmount::MfChannel::mount(&mountpoint, &options)?;
             return Ok((
                 Arc::new(DevFuse::from_mf_channel(channel)?),
                 MountImpl {
                     mountpoint,
-                    fskit: true,
+                    fskit: Some(pending),
                 },
             ));
         }
@@ -53,10 +53,22 @@ impl MountImpl {
                 MountImpl {
                     mountpoint,
                     #[cfg(fuser_macfuse_fskit)]
-                    fskit: false,
+                    fskit: None,
                 },
             ))
         })
+    }
+
+    /// Waits for an FSKit mount to complete, which needs the session to be running. Other
+    /// mounts are complete once `new` returns
+    #[cfg(fuser_macfuse_fskit)]
+    pub(crate) fn wait_mounted(&self) -> io::Result<()> {
+        /// As long as `mount_nfs` is given in the NFS backend: macFUSE may have to start its
+        /// file system extension first
+        const MOUNT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+        self.fskit
+            .as_ref()
+            .map_or(Ok(()), |pending| pending.wait(MOUNT_WAIT))
     }
 
     pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
@@ -68,10 +80,14 @@ impl MountImpl {
         // to the real path when we first mounted.
         if let Err(err) = crate::mnt::libc_umount(&self.mountpoint) {
             // The volume is gone already, e.g. unmounted with umount(8), which ends the
-            // session that this unmount is tearing down
+            // session that this unmount is tearing down. Or it is not mounted yet, as when
+            // wait_mounted() timed out: closing the channel ends the mount and the session
             #[cfg(fuser_macfuse_fskit)]
-            if self.fskit && err == nix::errno::Errno::EINVAL {
-                return Ok(());
+            if let Some(pending) = &self.fskit {
+                if err == nix::errno::Errno::EINVAL {
+                    pending.cancel();
+                    return Ok(());
+                }
             }
             // Linux always returns EPERM for non-root users.  We have to go
             // through the setuid-root "fusermount -u" to unmount.

@@ -299,12 +299,15 @@ impl Mount {
         }
     }
 
-    /// Waits until the filesystem is reachable at the mount point. Only the NFS backend
-    /// mounts in the background, as its mount completes only once the session runs
+    /// Waits until the filesystem is reachable at the mount point. The NFS backend and
+    /// macFUSE's FSKit backend mount in the background, as their mounts complete only once
+    /// the session runs
     pub(crate) fn wait_mounted(&self) -> io::Result<()> {
         match &self.mount_impl {
             #[cfg(fuser_mount_impl = "nfs")]
             Some(MountImpl::Nfs(mount)) => mount.wait_mounted(),
+            #[cfg(fuser_macfuse_fskit)]
+            Some(MountImpl::Fuse2(mount)) => mount.wait_mounted(),
             _ => Ok(()),
         }
     }
