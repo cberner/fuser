@@ -224,7 +224,9 @@ impl MemFs {
         if requested {
             self.counters.kill_requests.fetch_add(1, Ordering::SeqCst);
         }
-        if requested || self.capabilities.contains(InitFlags::FUSE_HANDLE_KILLPRIV) {
+        #[cfg(not(target_os = "macos"))]
+        let requested = requested || self.capabilities.contains(InitFlags::FUSE_HANDLE_KILLPRIV);
+        if requested {
             // The set-user-ID bit, and set-group-ID where the group may execute the file
             node.attr.perm &= !0o4000;
             if node.attr.perm & 0o010 != 0 {
@@ -1173,7 +1175,9 @@ fn changes_take_a_files_privileges_away() {
     setid_file.check_common();
 }
 
+/// Not on macOS, whose FUSE has neither capability
 #[test]
+#[cfg(not(target_os = "macos"))]
 fn a_filesystem_may_take_privileges_away_itself() {
     // With FUSE_HANDLE_KILLPRIV_V2 it is told when to, and no mode is changed for it: a
     // change the writer might not be allowed to make

@@ -202,19 +202,36 @@ enum KillPriv {
     /// capability below
     Kernel,
     /// The filesystem, at each such change, unasked: `FUSE_HANDLE_KILLPRIV`
+    #[cfg_attr(
+        target_os = "macos",
+        expect(dead_code, reason = "not offered on macOS")
+    )]
     Filesystem,
     /// The filesystem, at those a request tells it to: `FUSE_HANDLE_KILLPRIV_V2`
+    #[cfg_attr(
+        target_os = "macos",
+        expect(dead_code, reason = "not offered on macOS")
+    )]
     WhenTold,
 }
 
 impl KillPriv {
-    /// The capabilities offered to the filesystem. On macOS the second shares its bit with
-    /// macFUSE's `FUSE_EXCHANGE_DATA`, for which this side has no request to send: a
-    /// filesystem that asks for either has asked for this
+    /// The capabilities offered to the filesystem: none on macOS, whose FUSE has neither, so
+    /// that this side always takes privileges away there
+    #[cfg(not(target_os = "macos"))]
     const OFFERED: InitFlags =
         InitFlags::FUSE_HANDLE_KILLPRIV.union(InitFlags::FUSE_HANDLE_KILLPRIV_V2);
+    #[cfg(target_os = "macos")]
+    const OFFERED: InitFlags = InitFlags::empty();
 
     /// What the filesystem chose, from the flags it answered INIT with
+    #[cfg(target_os = "macos")]
+    fn from_init_flags(_flags: InitFlags) -> Self {
+        Self::Kernel
+    }
+
+    /// What the filesystem chose, from the flags it answered INIT with
+    #[cfg(not(target_os = "macos"))]
     fn from_init_flags(flags: InitFlags) -> Self {
         if flags.contains(InitFlags::FUSE_HANDLE_KILLPRIV_V2) {
             Self::WhenTold
