@@ -298,29 +298,6 @@ pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MsF
     }
 }
 
-#[cfg(target_os = "macos")]
-#[allow(dead_code)]
-pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MntFlags> {
-    match option {
-        MountOption::Dev => Ok(nix::mount::MntFlags::empty()), // There is no option for dev. It's the absence of NoDev
-        MountOption::NoDev => Ok(nix::mount::MntFlags::MNT_NODEV),
-        MountOption::Suid => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoSuid => Ok(nix::mount::MntFlags::MNT_NOSUID),
-        MountOption::RW => Ok(nix::mount::MntFlags::empty()),
-        MountOption::RO => Ok(nix::mount::MntFlags::MNT_RDONLY),
-        MountOption::Exec => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoExec => Ok(nix::mount::MntFlags::MNT_NOEXEC),
-        MountOption::Atime => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoAtime => Ok(nix::mount::MntFlags::MNT_NOATIME),
-        MountOption::Async => Ok(nix::mount::MntFlags::empty()),
-        MountOption::Sync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
-        option => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid mount option for flag conversion: {option:?}"),
-        )),
-    }
-}
-
 #[cfg_attr(
     any(
         target_os = "freebsd",

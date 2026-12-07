@@ -39,12 +39,12 @@ use nix::sys::socket::recvmsg;
 use crate::SessionACL;
 use crate::dev_fuse::DevFuse;
 use crate::mnt::mount_options::MountOption;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::mnt::mount_options::MountOptionGroup;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::mnt::mount_options::option_group;
 use crate::mnt::mount_options::option_to_escaped_string;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::mnt::mount_options::option_to_flag;
 use crate::mnt::mount_options::option_to_string;
 
@@ -126,14 +126,10 @@ fn fuse_mount_pure(
         });
     }
 
-    // The direct mount path is currently implemented only for Linux, Android and macOS.
+    // The direct mount path is currently implemented only for Linux and Android.
     // Other supported Unix targets (such as the BSDs) rely on the setuid
     // mount helper, which mirrors libfuse's approach.
-    if cfg!(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos"
-    )) {
+    if cfg!(any(target_os = "linux", target_os = "android")) {
         let res = fuse_mount_sys(mountpoint, options, acl)?;
         match res {
             Some(file) => return Ok((file, None)),
@@ -149,12 +145,6 @@ fn fuse_mount_pure(
 /// Only reached once `libc_umount()` has failed with EPERM, i.e. unprivileged, so
 /// there is no point in retrying the same unmount syscall with different flags
 fn fuse_unmount_pure(mountpoint: &CStr) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        if nix::mount::unmount(mountpoint, nix::mount::MntFlags::MNT_FORCE).is_ok() {
-            return Ok(());
-        }
-    }
     crate::mnt::fusermount_unmount(&detect_fusermount_bin()?, mountpoint)
 }
 
@@ -393,7 +383,7 @@ fn fuse_mount_mount_fusefs(
 }
 
 // If returned option is none. Then fusermount binary should be tried
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn fuse_mount_sys(
     mountpoint: &OsStr,
     options: &[MountOption],
@@ -437,32 +427,14 @@ fn fuse_mount_sys(
         mount_options.push_str(acl_option);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut flags = nix::mount::MsFlags::empty();
-    #[cfg(target_os = "macos")]
-    let mut flags = nix::mount::MntFlags::empty();
-
     if !options.contains(&MountOption::Dev) {
         // Default to nodev
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            flags |= nix::mount::MsFlags::MS_NODEV;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            flags |= nix::mount::MntFlags::MNT_NODEV;
-        }
+        flags |= nix::mount::MsFlags::MS_NODEV;
     }
     if !options.contains(&MountOption::Suid) {
         // Default to nosuid
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            flags |= nix::mount::MsFlags::MS_NOSUID;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            flags |= nix::mount::MntFlags::MNT_NOSUID;
-        }
+        flags |= nix::mount::MsFlags::MS_NOSUID;
     }
     for flag in options
         .iter()
@@ -486,7 +458,6 @@ fn fuse_mount_sys(
         source = name;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     let result = nix::mount::mount(
         Some(source),
         mountpoint,
@@ -494,8 +465,6 @@ fn fuse_mount_sys(
         flags,
         Some(mount_options.as_str()),
     );
-    #[cfg(target_os = "macos")]
-    let result = nix::mount::mount(source, mountpoint, flags, Some(mount_options.as_str()));
 
     match result {
         Ok(()) => Ok(Some(file)),
@@ -509,7 +478,7 @@ fn fuse_mount_sys(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn fuse_mount_sys(
     _mountpoint: &OsStr,
     _options: &[MountOption],

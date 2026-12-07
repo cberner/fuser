@@ -94,9 +94,7 @@ impl DevFuse {
 const MISSING_HINT: &str = ", try 'modprobe fuse'";
 #[cfg(target_os = "freebsd")]
 const MISSING_HINT: &str = ", try 'kldload fusefs'";
-#[cfg(target_os = "macos")]
-const MISSING_HINT: &str = "; is macFUSE installed?";
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 const MISSING_HINT: &str = "";
 
 /// Name the device, so that "No such file or directory" says which file

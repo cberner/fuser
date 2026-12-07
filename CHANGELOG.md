@@ -20,6 +20,8 @@ Breaking changes:
   macFUSE's FSKit backend. A `backend=` mount option other than `backend=fskit` is refused.
   fuser could not mount the kernel extension with macFUSE 5.3 and later anyway (#752). libfuse
   is no longer linked on macOS, so building needs neither macFUSE nor `pkg-config`
+* Remove the `macos-no-mount` feature. It let macOS code be checked on other platforms without
+  macFUSE's libfuse, which macOS builds no longer link: check with `--target` alone
 
 New features:
 * Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE, through
