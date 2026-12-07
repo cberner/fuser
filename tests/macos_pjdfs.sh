@@ -3,7 +3,7 @@
 set -ex
 
 # PJDFS setup
-# /etc/fuse.conf isn't used on FreeBSD, but simple.rs uses it
+# /etc/fuse.conf isn't used on macOS, but simple.rs uses it
 PROJ_DIR=$(pwd)
 PJDFS_TMP_DIR=$(mktemp --directory)
 cd $PJDFS_TMP_DIR
@@ -41,7 +41,7 @@ DIR=$(cd "$(mktemp --directory)" && pwd -P)
 # e.g. FUSER_FEATURES=experimental-macos-nfs to test the NFS backend
 FEATURES=${FUSER_FEATURES:+--features $FUSER_FEATURES}
 cargo build --release $FEATURES --example simple
-cargo run --release $FEATURES --example simple -- -vvv --suid ${FUSER_MOUNT_OPTION:+-o "$FUSER_MOUNT_OPTION"} --data-dir $DATA_DIR --mount-point $DIR > /tmp/mount.log 2>&1 &
+cargo run --release $FEATURES --example simple -- -vvv --suid --data-dir $DATA_DIR --mount-point $DIR > /tmp/mount.log 2>&1 &
 FUSE_PID=$!
 
 echo "mounting at $DIR"
@@ -142,7 +142,7 @@ echo "pjdfs: $((${TOTAL:-0} - FAILED)) of ${TOTAL:-0} tests passed, $FAILED fail
 if [ -n "$EXCLUDED_RUN" ]; then
   # Which of the excluded test files now pass, for the job summary
   {
-    echo "### pjdfs excluded tests, as root: ${FUSER_FEATURES:-macFUSE} ${FUSER_MOUNT_OPTION:-}"
+    echo "### pjdfs excluded tests, as root: ${FUSER_FEATURES:-macFUSE}"
     echo
     echo "$((${TOTAL:-0} - FAILED)) of ${TOTAL:-0} tests passed"
     echo

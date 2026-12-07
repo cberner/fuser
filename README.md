@@ -41,7 +41,7 @@ Except for a single setup (mount) function call and a final teardown (umount) fu
 
 ## Dependencies
 
-FUSE must be installed to build or run programs that use FUSE-Rust (i.e. kernel driver and libraries. Some platforms may also require userland utils like `fusermount`). A default installation of FUSE is usually sufficient.
+FUSE must be installed to run programs that use FUSE-Rust, and except on macOS, to build them (i.e. kernel driver and libraries. Some platforms may also require userland utils like `fusermount`). A default installation of FUSE is usually sufficient.
 
 To build FUSE-Rust or any program that depends on it, `pkg-config` needs to be installed as well, except on macOS.
 
@@ -134,7 +134,7 @@ Most features of libfuse up to 3.10.3 are implemented. Feel free to contribute. 
 
 ## Compatibility
 
-Developed and tested on Linux. Tested under [Linux][FUSE for Linux] and [FreeBSD][FUSE for FreeBSD] using stable [Rust] (see CI for details).
+Developed and tested on Linux. Tested under [Linux][FUSE for Linux], [FreeBSD][FUSE for FreeBSD] and [macOS][FUSE for macOS] (macFUSE's FSKit backend, and the experimental NFS backend) using stable [Rust] (see CI for details).
 
 ## License
 

@@ -78,11 +78,7 @@ test: pre mount_tests pjdfs_tests xfstests
 
 test_macos: pre
 	cargo doc --all --no-deps
-	cargo test --all --all-targets --features=libfuse2 -- --skip=mnt::test::mount_unmount
+	./tests/macos_enable_fskit.sh
+	cargo test --all --all-targets
 	cargo run -p fuser-tests -- macos-mount
 	./tests/macos_pjdfs.sh
-
-test_macos_fskit: pre
-	./tests/macos_enable_fskit.sh
-	FUSER_MOUNT_OPTION=backend=fskit cargo run -p fuser-tests -- macos-mount
-	FUSER_MOUNT_OPTION=backend=fskit ./tests/macos_pjdfs.sh

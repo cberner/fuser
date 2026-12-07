@@ -72,8 +72,7 @@ impl MountImpl {
         // it attempts to call realpath, which in turn calls into the filesystem. So
         // if the filesystem returns an error, the unmount does not take place, with
         // no indication of the error available to the caller. So we call unmount
-        // directly, which is what osxfuse does anyway, since we already converted
-        // to the real path when we first mounted.
+        // directly, since we already converted to the real path when we first mounted.
         if let Err(err) = crate::mnt::libc_umount(&self.mountpoint) {
             // The volume is gone already, e.g. unmounted with umount(8), which ends the
             // session that this unmount is tearing down. Or it is not mounted yet, as when
