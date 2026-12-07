@@ -352,8 +352,8 @@ pub(crate) struct fuse_rename_in {
 }
 
 /// What macFUSE appends to `fuse_rename_in`: the `renamex_np(2)` flags. It only does so when
-/// it offers `FUSE_RENAME_SWAP`; other macOS FUSE implementations, such as FUSE-T, send the
-/// plain struct.
+/// it offers `FUSE_RENAME_SWAP`; the NFS backend, which does not offer it, sends the plain
+/// struct.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Debug, FromBytes, KnownLayout, Immutable)]

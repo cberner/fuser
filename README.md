@@ -80,8 +80,10 @@ System Extensions. FSKit does not tell the filesystem who made a request: `Reque
 `gid()` and `pid()` are 0, and `SessionACL` is not enforced by fuser. macFUSE's FSKit backend also
 does not support the notification API yet. fuser's macOS CI tests use this backend.
 
-Experimental: with the `experimental-macos-nfs` feature, fuser needs neither macFUSE nor FUSE-T,
-on macOS 26 or later. It serves the filesystem over NFSv4.1 from within the process, on a
+[FUSE-T] is not supported: fuser is not tested with it, and does not speak its socket protocol.
+
+Experimental: with the `experimental-macos-nfs` feature, fuser needs no macFUSE, on macOS 26 or
+later. It serves the filesystem over NFSv4.1 from within the process, on a
 Unix-domain socket that only the user running it can reach, and mounts it with macOS's own
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
@@ -162,4 +164,5 @@ Fork, hack, ~~submit pull request~~. Make sure to make it useful for the target 
 [FUSE for Linux]: https://github.com/libfuse/libfuse/
 [FUSE for macOS]: https://macfuse.github.io
 [enable kext]: https://github.com/macfuse/macfuse/wiki/Getting-Started#enabling-support-for-third-party-kernel-extensions-apple-silicon-macs
+[FUSE-T]: https://www.fuse-t.org
 [FUSE for FreeBSD]: https://wiki.freebsd.org/FUSEFS
