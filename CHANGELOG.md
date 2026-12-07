@@ -24,7 +24,9 @@ New features:
   translates each call into FUSE requests for the unchanged session, so `mount()`, `spawn_mount()`
   and `Session` work as before. The NFS server is fuser's own, with no dependencies. Requests carry
   the caller's uid and gid, and opens and byte-range locks reach the filesystem; supplementary
-  groups, extended attributes and notifications are not supported. Linux still uses FUSE
+  groups and extended attributes are not supported, and notifications only invalidate what the
+  client cached, within a second. A request the client gives up on is interrupted with
+  `FUSE_INTERRUPT`. Linux still uses FUSE
 * Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()` to reply with
   distinct entry and attribute TTLs, as `ReplyEntry::entry_with_ttls()` does
 * Add `ReplyData::data_vectored()` to reply with data from several buffers without first copying

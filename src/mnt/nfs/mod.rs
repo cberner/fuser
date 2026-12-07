@@ -50,7 +50,7 @@
 //! - What `flush` fails with is logged, and does not reach `close`: the macOS client loses
 //!   count of a file's opens when closing one fails. `write` and `fsync` are where to report
 //!   that data was not written.
-//! - No extended attributes or notifications.
+//! - No extended attributes. Of notifications, only what they invalidate: see below.
 //! - Node ids are never forgotten. NFS has no counterpart to `FUSE_FORGET`, and a file handle
 //!   is only a node id: were it forgotten, the filesystem could give the id to a new file,
 //!   which a client holding the old handle would then reach.
@@ -62,9 +62,19 @@
 //!   changes. As with FUSE, an open answered without `FOPEN_KEEP_CACHE` drops what was cached
 //!   of the file's data. `FOPEN_DIRECT_IO` does not keep the client from caching, though, and
 //!   a file reads only as far as the size in its attributes.
-//! - The mount is soft: a request the filesystem takes more than some ten seconds to answer
-//!   may fail with ETIMEDOUT, while the filesystem still runs it. No more than 16 requests
-//!   run at once: a filesystem holding that many up stalls the mount until it answers one.
+//! - A notification that invalidates a file, or an entry of a directory, changes the change
+//!   attribute of the file or directory, which has the client drop what it cached of it once
+//!   it next asks for attributes: within a second, rather than at once. Data stored with
+//!   `Notifier::store` is not cached: the file is invalidated instead.
+//! - The mount is soft and interruptible: a request the filesystem takes more than some ten
+//!   seconds to answer may fail with ETIMEDOUT, and one whose caller gets a signal fails with
+//!   EINTR at once. The client may still wait for the filesystem's answer: it finishes an
+//!   interrupted read itself, and closing the file waits for that. When the client gives up
+//!   on a request, and sends another in its place, the filesystem is sent `FUSE_INTERRUPT`
+//!   for the request it is running, as by the kernel, and the call begins no more NFS
+//!   operations: one begun finishes, with what it sends to undo a change. No more than 16
+//!   requests run at once: a filesystem holding that many up stalls the mount until it
+//!   answers one.
 //!
 //! macOS's client cannot send owner or group 0 while it maps ids through its identity service
 //! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC

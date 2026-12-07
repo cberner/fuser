@@ -57,6 +57,8 @@ pub(super) struct State {
     cache_drops: HashMap<u64, u64>,
     /// How many opens have done so
     cache_drop_count: u64,
+    /// The number of the last drop of what was cached of every file
+    all_cache_drop: u64,
     /// The last id given to a client, a stateid or a lock-owner
     last_id: u64,
 }
@@ -118,10 +120,17 @@ impl State {
         self.cache_drops.insert(node, self.cache_drop_count);
     }
 
-    /// The number of the open that last dropped what was cached of a file's data, which no
-    /// other open has: 0 if none is remembered
+    /// Has clients drop what they cached of every file, as `drop_cached_data` does of one
+    pub(super) fn drop_all_cached_data(&mut self) {
+        self.cache_drop_count += 1;
+        self.all_cache_drop = self.cache_drop_count;
+    }
+
+    /// The number of the last drop of what was cached of a file's data, which no other has: 0
+    /// if none is remembered
     pub(super) fn cache_drop(&self, node: u64) -> u64 {
-        self.cache_drops.get(&node).copied().unwrap_or(0)
+        let own = self.cache_drops.get(&node).copied().unwrap_or(0);
+        own.max(self.all_cache_drop)
     }
 
     /// Forgets a client and everything it holds, returning its opens, to be released

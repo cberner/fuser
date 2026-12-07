@@ -178,7 +178,9 @@ jobs:
 
       - name: Mount tests (NFS)
         timeout-minutes: 10
-        run: FUSER_FEATURES=experimental-macos-nfs cargo run -p fuser-tests -- macos-mount
+        run: |
+          FUSER_FEATURES=experimental-macos-nfs cargo run -p fuser-tests -- macos-mount
+          cargo test --features experimental-macos-nfs --test macos_nfs_interrupt
 
       - name: pjdfs tests (NFS)
         timeout-minutes: 30

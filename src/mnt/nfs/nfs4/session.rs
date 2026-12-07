@@ -1,9 +1,11 @@
 //! Clients and sessions: EXCHANGE_ID, CREATE_SESSION, SEQUENCE and the reply cache of each
 //! session's slots.
 
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use super::super::fuse::PendingCall;
 use super::super::rpc::MAX_RECORD;
 use super::super::rpc::WORKERS;
 use super::super::transport::Caller;
@@ -106,6 +108,8 @@ struct Slot {
     retransmitted: bool,
     /// Its reply, if kept
     reply: Option<Vec<u8>>,
+    /// The call answering it, for a request that takes the slot meanwhile to give up
+    call: Option<Arc<PendingCall>>,
 }
 
 /// The slot SEQUENCE took for the request being answered
@@ -341,7 +345,12 @@ impl Nfs4 {
                 return Err(NFS4ERR_SEQ_MISORDERED.into());
             } else if is_next || is_last {
                 // A new request. Should the last one still be being answered, its client has
-                // given up on it, and its reply is not kept
+                // given up on it: the filesystem is told, and its reply is not kept
+                if slot.busy {
+                    if let Some(call) = &slot.call {
+                        self.fuse.give_up(call);
+                    }
+                }
                 *slot = Slot {
                     sequence,
                     digest,
@@ -349,6 +358,7 @@ impl Nfs4 {
                     busy: true,
                     retransmitted: false,
                     reply: None,
+                    call: Some(context.call.clone()),
                 };
                 context.slot = Some(taken);
                 self.slot_changed.notify_all();
@@ -386,6 +396,7 @@ impl Nfs4 {
             };
             slot.reply = reply.filter(should_cache).map(<[u8]>::to_vec);
             slot.busy = false;
+            slot.call = None;
         }
         self.slot_changed.notify_all();
     }
