@@ -10,6 +10,13 @@ Breaking changes:
   being dispatched. Cleanup that needs `&mut self` belongs in `Drop`
 
 New features:
+* Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE or FUSE-T,
+  through macOS's own NFSv4.1 client (macOS 26 or later). fuser serves NFSv4.1 from within the
+  process, on a Unix-domain socket that only the user running the filesystem can reach, and
+  translates each call into FUSE requests for the unchanged session, so `mount()`, `spawn_mount()`
+  and `Session` work as before. The NFS server is fuser's own, with no dependencies. Requests carry
+  the caller's uid and gid, and opens and byte-range locks reach the filesystem; supplementary
+  groups, extended attributes and notifications are not supported. Linux still uses FUSE
 * Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()` to reply with
   distinct entry and attribute TTLs, as `ReplyEntry::entry_with_ttls()` does
 * Add `ReplyData::data_vectored()` to reply with data from several buffers without first copying

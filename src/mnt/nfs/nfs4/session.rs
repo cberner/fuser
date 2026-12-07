@@ -1,0 +1,627 @@
+//! Clients and sessions: EXCHANGE_ID, CREATE_SESSION, SEQUENCE and the reply cache of each
+//! session's slots.
+
+use std::time::Duration;
+use std::time::Instant;
+
+use super::super::rpc::MAX_RECORD;
+use super::super::rpc::WORKERS;
+use super::super::transport::Caller;
+use super::super::xdr::Reader;
+use super::super::xdr::Writer;
+use super::Context;
+use super::Error;
+use super::Nfs4;
+use super::Result;
+use super::attr::Bitmap;
+use super::proto::*;
+use super::random;
+
+// EXCHANGE_ID and CREATE_SESSION flags
+const EXCHGID4_FLAG_USE_NON_PNFS: u32 = 0x0001_0000;
+const EXCHGID4_FLAG_UPD_CONFIRMED_REC_A: u32 = 0x4000_0000;
+const EXCHGID4_FLAG_CONFIRMED_R: u32 = 0x8000_0000;
+const CREATE_SESSION4_FLAG_CONN_BACK_CHAN: u32 = 2;
+
+/// Slots in a session's table: requests a client may have outstanding at once. No more than
+/// there are threads to answer them, so that requests the filesystem is slow to answer do not
+/// hold up the others
+const MAX_SLOTS: u32 = 16;
+const _: () = assert!(MAX_SLOTS as usize <= WORKERS);
+/// Operations in a COMPOUND
+const MAX_OPS: u32 = 128;
+/// Replies cached even when the client did not ask, as they are small
+const SMALL_REPLY: usize = 4096;
+/// Clients and sessions kept at once: a mount needs one client, and a session or two
+pub(super) const MAX_CLIENTS: usize = 64;
+const MAX_SESSIONS: usize = 64;
+/// NFS4_OPAQUE_LIMIT: the longest name a client or an owner may give itself
+pub(super) const OPAQUE_LIMIT: usize = 1024;
+/// What SEQUENCE answers with: the operation and its status, the session's id and five words
+const SEQUENCE_RESULT: usize = 8 + 16 + 5 * 4;
+/// The smallest that a session's requests and replies may be limited to: less would not hold
+/// a COMPOUND of SEQUENCE and little else
+const SMALLEST_MESSAGE: u32 = 512;
+/// How long a retransmission waits for the request it repeats to be answered, before its
+/// client is told to ask again
+const RETRANSMISSION_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// What a COMPOUND without SEQUENCE may do, alone
+pub(super) const SESSIONLESS: &[u32] = &[
+    OP_EXCHANGE_ID,
+    OP_CREATE_SESSION,
+    OP_DESTROY_SESSION,
+    OP_BIND_CONN_TO_SESSION,
+    OP_DESTROY_CLIENTID,
+];
+
+/// A client, as EXCHANGE_ID records it
+#[derive(Debug)]
+pub(super) struct Client {
+    owner: Vec<u8>,
+    verifier: [u8; 8],
+    /// The csa_sequence the next CREATE_SESSION carries
+    sequence: u32,
+    /// The reply to the last CREATE_SESSION, for its retransmission
+    create_session_reply: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+pub(super) struct Session {
+    pub(super) clientid: u64,
+    slots: Vec<Slot>,
+    max_ops: u32,
+    /// The largest reply the client takes, and the largest kept for a retransmission
+    max_response: usize,
+    max_cached: usize,
+}
+
+/// One request at a time uses a slot, and each is numbered one more than the last: so a
+/// retransmission is known for one, and answered with the reply kept.
+///
+/// That is the protocol, which has a client wait for a request's reply before it uses the slot
+/// again. The macOS client does not wait once it has given up on a request: after an
+/// interrupt it sends the next one, and after a timeout another under the same sequence id.
+/// Refusing those, as the protocol allows, leaves that client out of step with the slot for
+/// good, since it never looks for where the server is. So the slot's request is whichever came
+/// last: only one that is the same as it, to the byte and from the same caller, is a
+/// retransmission.
+///
+/// This gives up two things the protocol promises, neither of which that client counts on. A
+/// request given up on may still be running when the next one runs, and its reply is not
+/// kept. And a late copy of a request, coming after another took its sequence id, is run
+/// again rather than refused with NFS4ERR_SEQ_FALSE_RETRY: a client resends only what it
+/// still waits for, so none should come
+#[derive(Debug, Default, Clone)]
+struct Slot {
+    /// The sequence id of the request last taken, and what tells that request from another
+    sequence: u32,
+    digest: u64,
+    /// A request has been taken, so a retransmission of `sequence` is one
+    used: bool,
+    /// That request is being answered
+    busy: bool,
+    /// It was retransmitted meanwhile, so its reply is kept for the retransmission, however
+    /// large
+    retransmitted: bool,
+    /// Its reply, if kept
+    reply: Option<Vec<u8>>,
+}
+
+/// The slot SEQUENCE took for the request being answered
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TakenSlot {
+    session: [u8; 16],
+    slot: u32,
+    /// The request's, which tell whether the slot is still its own once it is answered
+    sequence: u32,
+    digest: u64,
+    /// The client asked for the reply to be kept
+    cache_reply: bool,
+    max_response: usize,
+    max_cached: usize,
+}
+
+impl TakenSlot {
+    /// Whether the session takes a reply of `size`
+    pub(super) fn check_reply_size(&self, size: usize) -> Result {
+        if size > self.max_response {
+            return Err(NFS4ERR_REP_TOO_BIG.into());
+        }
+        // A reply the client asked to be kept must fit what the session keeps
+        if self.cache_reply && size > self.max_cached {
+            return Err(NFS4ERR_REP_TOO_BIG_TO_CACHE.into());
+        }
+        Ok(())
+    }
+}
+
+/// What tells a request from every other: who made it and all that it carries, hashed. The
+/// hash is a fast one, as a WRITE carries a lot, and not one that keeps anyone from making
+/// two requests of the same digest: only a session's client could, to be answered with its
+/// own reply
+pub(super) fn request_digest(caller: Caller, request: &[u8]) -> u64 {
+    const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+    // Four words at a time, each into a state of its own, so that they do not wait for
+    // each other
+    const BLOCK: usize = 32;
+    fn mix(states: &mut [u64; 4], block: &[u8]) {
+        for (state, word) in states.iter_mut().zip(block.chunks_exact(8)) {
+            let word = u64::from_le_bytes(word.try_into().expect("8 bytes"));
+            *state = (*state ^ word).wrapping_mul(MULTIPLIER).rotate_left(29);
+        }
+    }
+    let mut states = [
+        u64::from(caller.uid),
+        u64::from(caller.gid),
+        request.len() as u64,
+        MULTIPLIER,
+    ];
+    let mut blocks = request.chunks_exact(BLOCK);
+    for block in &mut blocks {
+        mix(&mut states, block);
+    }
+    let mut last_block = [0; BLOCK];
+    let remainder = blocks.remainder();
+    last_block[..remainder.len()].copy_from_slice(remainder);
+    mix(&mut states, &last_block);
+    states.iter().fold(0, |digest, state| {
+        (digest ^ state).wrapping_mul(MULTIPLIER).rotate_left(29)
+    })
+}
+
+/// Gives back the slot a COMPOUND took, once it is answered: `finish` with the reply. Dropped
+/// without one, as when answering panics, the slot is freed with nothing kept, rather than
+/// stay busy
+pub(super) struct SlotGuard<'a> {
+    nfs: &'a Nfs4,
+    pub(super) taken: Option<TakenSlot>,
+}
+
+impl<'a> SlotGuard<'a> {
+    pub(super) fn new(nfs: &'a Nfs4) -> Self {
+        Self { nfs, taken: None }
+    }
+
+    pub(super) fn finish(mut self, reply: &[u8]) {
+        if let Some(taken) = self.taken.take() {
+            self.nfs.free_slot(&taken, Some(reply));
+        }
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(taken) = self.taken.take() {
+            self.nfs.free_slot(&taken, None);
+        }
+    }
+}
+
+/// A channel_attrs4, but for its RDMA part, which is dropped
+#[derive(Debug, Clone, Copy)]
+struct ChannelAttrs {
+    header_pad: u32,
+    max_request: u32,
+    max_response: u32,
+    max_cached: u32,
+    max_ops: u32,
+    max_slots: u32,
+}
+
+impl ChannelAttrs {
+    fn decode(args: &mut Reader<'_>) -> Result<Self> {
+        let attrs = Self {
+            header_pad: args.u32()?,
+            max_request: args.u32()?,
+            max_response: args.u32()?,
+            max_cached: args.u32()?,
+            max_ops: args.u32()?,
+            max_slots: args.u32()?,
+        };
+        // RDMA's, if any
+        match args.u32()? {
+            0 => {}
+            1 => {
+                args.u32()?;
+            }
+            _ => return Err(Error::BadXdr),
+        }
+        Ok(attrs)
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        out.put_u32(self.header_pad);
+        out.put_u32(self.max_request);
+        out.put_u32(self.max_response);
+        out.put_u32(self.max_cached);
+        out.put_u32(self.max_ops);
+        out.put_u32(self.max_slots);
+        // No RDMA
+        out.put_u32(0);
+    }
+}
+
+/// Decodes the callback program and its security, unused: no callback is ever made
+fn decode_callback(args: &mut Reader<'_>) -> Result {
+    args.u32()?;
+    for _ in 0..args.u32()? {
+        // A callback_sec_parms4
+        match args.u32()? {
+            // AUTH_NONE
+            0 => {}
+            // AUTH_SYS: stamp, machine name, uid, gid and groups
+            1 => {
+                args.u32()?;
+                args.opaque()?;
+                args.u32()?;
+                args.u32()?;
+                for _ in 0..args.u32()? {
+                    args.u32()?;
+                }
+            }
+            // RPCSEC_GSS
+            6 => {
+                args.u32()?;
+                args.opaque()?;
+                args.opaque()?;
+            }
+            _ => return Err(Error::BadXdr),
+        }
+    }
+    Ok(())
+}
+
+/// Requests in a session
+impl Nfs4 {
+    /// SEQUENCE: takes the slot it names for a new request. A retransmission of the slot's
+    /// last request is answered as that was, once it is answered, or not at all if its reply
+    /// was not kept. See [`Slot`] for what is taken for a new request
+    pub(super) fn sequence(
+        &self,
+        args: &mut Reader<'_>,
+        out: &mut Vec<u8>,
+        count: u32,
+        context: &mut Context,
+    ) -> Result {
+        let id: [u8; 16] = args.fixed(16)?.try_into().expect("16 bytes");
+        let sequence = args.u32()?;
+        let slotid = args.u32()?;
+        // The highest slot the client uses
+        args.u32()?;
+        let cache_reply = args.bool()?;
+        let digest = context.request_digest;
+        let deadline = Instant::now() + RETRANSMISSION_WAIT;
+        let mut waited = false;
+        let mut state = self.state.lock();
+        let highest_slot = loop {
+            let session = state.sessions.get_mut(&id).ok_or(NFS4ERR_BADSESSION)?;
+            if count > session.max_ops {
+                return Err(NFS4ERR_TOO_MANY_OPS.into());
+            }
+            let highest_slot = session.slots.len() as u32 - 1;
+            // Whoever names a session is its client, whatever comes of the request
+            context.clientid = Some(session.clientid);
+            let taken = TakenSlot {
+                session: id,
+                slot: slotid,
+                sequence,
+                digest,
+                cache_reply,
+                max_response: session.max_response,
+                max_cached: session.max_cached,
+            };
+            let slot = session
+                .slots
+                .get_mut(slotid as usize)
+                .ok_or(NFS4ERR_BADSLOT)?;
+            // A SEQUENCE that fails leaves its slot as it was: so before the slot is touched,
+            // its own answer is known to fit
+            taken.check_reply_size(context.reply_overhead + SEQUENCE_RESULT)?;
+            let is_last = sequence == slot.sequence && slot.used;
+            let is_next = sequence == slot.sequence.wrapping_add(1);
+            if is_last && digest == slot.digest {
+                // A retransmission, which waits a while for the request to be answered, as
+                // most soon are: its reply is then kept for it
+                if slot.busy {
+                    slot.retransmitted = true;
+                    let timed_out = self.slot_changed.wait_until(&mut state, deadline);
+                    if timed_out.timed_out() {
+                        return Err(NFS4ERR_DELAY.into());
+                    }
+                    waited = true;
+                    continue;
+                }
+                match &slot.reply {
+                    Some(reply) => return Err(Error::Replay(reply.clone())),
+                    None => context.retry_uncached = true,
+                }
+            } else if waited {
+                // The request it waited for was given up on, for the one the slot has now
+                return Err(NFS4ERR_SEQ_MISORDERED.into());
+            } else if is_next || is_last {
+                // A new request. Should the last one still be being answered, its client has
+                // given up on it, and its reply is not kept
+                *slot = Slot {
+                    sequence,
+                    digest,
+                    used: true,
+                    busy: true,
+                    retransmitted: false,
+                    reply: None,
+                };
+                context.slot = Some(taken);
+                self.slot_changed.notify_all();
+            } else {
+                return Err(NFS4ERR_SEQ_MISORDERED.into());
+            }
+            break highest_slot;
+        };
+        out.put_fixed(&id);
+        out.put_u32(sequence);
+        out.put_u32(slotid);
+        // The highest slot, and the one wanted: all of them
+        out.put_u32(highest_slot);
+        out.put_u32(highest_slot);
+        // No status flags
+        out.put_u32(0);
+        Ok(())
+    }
+
+    /// Frees a slot once its request is answered. The reply is kept if the client asked, if it
+    /// is small, or if the request was retransmitted meanwhile
+    fn free_slot(&self, taken: &TakenSlot, reply: Option<&[u8]>) {
+        let mut state = self.state.lock();
+        // Gone if the COMPOUND destroyed its session, and another's if a request came for the
+        // slot meanwhile
+        let slot = state
+            .sessions
+            .get_mut(&taken.session)
+            .and_then(|session| session.slots.get_mut(taken.slot as usize))
+            .filter(|slot| slot.sequence == taken.sequence && slot.digest == taken.digest);
+        if let Some(slot) = slot {
+            let should_cache = |reply: &&[u8]| {
+                let cacheable = taken.cache_reply || reply.len() <= SMALL_REPLY;
+                slot.retransmitted || (cacheable && reply.len() <= taken.max_cached)
+            };
+            slot.reply = reply.filter(should_cache).map(<[u8]>::to_vec);
+            slot.busy = false;
+        }
+        self.slot_changed.notify_all();
+    }
+
+    /// Whether a retransmission waits for the request that slot 0 of `session` is answering
+    #[cfg(test)]
+    pub(super) fn has_waiting_retransmission(&self, session: &[u8; 16]) -> bool {
+        let state = self.state.lock();
+        let slot = &state.sessions[session].slots[0];
+        slot.busy && slot.retransmitted
+    }
+
+    /// RECLAIM_COMPLETE: there is nothing to reclaim
+    pub(super) fn reclaim_complete(&self, args: &mut Reader<'_>) -> Result {
+        args.bool()?;
+        Ok(())
+    }
+}
+
+/// Setting clients and sessions up, and ending them
+impl Nfs4 {
+    /// EXCHANGE_ID: a client says who it is, and gets the id it makes sessions with.
+    ///
+    /// Clients are not looked up by the owner they name, which keeps them simple: each
+    /// EXCHANGE_ID makes a new client, but for one that a session's client sends in that
+    /// session, which is told its id again. A client that started over would thus leave behind
+    /// the one it was, with what that holds, until the server stops. None has reason to: a
+    /// client starts over once its server has forgotten it, which this one never does
+    pub(super) fn exchange_id(
+        &self,
+        args: &mut Reader<'_>,
+        out: &mut Vec<u8>,
+        context: &Context,
+    ) -> Result {
+        let verifier: [u8; 8] = args.fixed(8)?.try_into().expect("8 bytes");
+        let owner = args.opaque()?;
+        if owner.len() > OPAQUE_LIMIT {
+            return Err(Error::BadXdr);
+        }
+        let flags = args.u32()?;
+        // SP4_NONE, or SP4_MACH_CRED, agreed to with nothing enforced: AUTH_SYS proves nothing
+        let state_protect = args.u32()?;
+        match state_protect {
+            0 => {}
+            1 => {
+                Bitmap::decode(args)?;
+                Bitmap::decode(args)?;
+            }
+            // SP4_SSV, none of whose algorithms are known here
+            2 => return Err(NFS4ERR_ENCR_ALG_UNSUPP.into()),
+            _ => return Err(Error::BadXdr),
+        }
+        // The client's implementation, if it says
+        match args.u32()? {
+            0 => {}
+            1 => {
+                args.opaque()?;
+                args.opaque()?;
+                args.u64()?;
+                args.u32()?;
+            }
+            _ => return Err(Error::BadXdr),
+        }
+        let update = flags & EXCHGID4_FLAG_UPD_CONFIRMED_REC_A != 0;
+        let (clientid, sequence, confirmed) = {
+            let mut state = self.state.lock();
+            // The client of the session this came in, if it is the one named
+            let own = context.clientid.filter(|id| {
+                state
+                    .clients
+                    .get(id)
+                    .is_some_and(|client| client.owner == owner && client.verifier == verifier)
+            });
+            let clientid = match own {
+                Some(id) => id,
+                // There is no record for this one to update
+                None if update => return Err(NFS4ERR_NOENT.into()),
+                None if state.clients.len() >= MAX_CLIENTS => return Err(NFS4ERR_DELAY.into()),
+                None => {
+                    let id = state.next_id();
+                    state.clients.insert(
+                        id,
+                        Client {
+                            owner: owner.to_vec(),
+                            verifier,
+                            sequence: 1,
+                            create_session_reply: None,
+                        },
+                    );
+                    id
+                }
+            };
+            (clientid, state.clients[&clientid].sequence, own.is_some())
+        };
+        out.put_u64(clientid);
+        out.put_u32(sequence);
+        // Confirmed: it has a session, the one this came in
+        let confirmed = if confirmed {
+            EXCHGID4_FLAG_CONFIRMED_R
+        } else {
+            0
+        };
+        out.put_u32(EXCHGID4_FLAG_USE_NON_PNFS | confirmed);
+        out.put_u32(state_protect);
+        if state_protect == 1 {
+            Bitmap::default().put(out);
+            Bitmap::default().put(out);
+        }
+        // server_owner4 and server scope: this server, which shares nothing with any other
+        out.put_u64(0);
+        out.put_opaque(&self.verifier);
+        out.put_opaque(&self.verifier);
+        // No implementation id
+        out.put_u32(0);
+        Ok(())
+    }
+
+    pub(super) fn create_session(&self, args: &mut Reader<'_>, out: &mut Vec<u8>) -> Result {
+        let clientid = args.u64()?;
+        let sequence = args.u32()?;
+        let flags = args.u32()?;
+        let fore_channel = ChannelAttrs::decode(args)?;
+        let back_channel = ChannelAttrs::decode(args)?;
+        decode_callback(args)?;
+        let mut state = self.state.lock();
+        let sessions = state.sessions.len();
+        let client = state
+            .clients
+            .get_mut(&clientid)
+            .ok_or(NFS4ERR_STALE_CLIENTID)?;
+        if fore_channel.max_request < SMALLEST_MESSAGE
+            || fore_channel.max_response < SMALLEST_MESSAGE
+        {
+            return Err(NFS4ERR_TOOSMALL.into());
+        }
+        // A retransmission, answered as before
+        if sequence == client.sequence.wrapping_sub(1) {
+            if let Some(reply) = &client.create_session_reply {
+                out.extend_from_slice(reply);
+                return Ok(());
+            }
+        }
+        if sequence != client.sequence {
+            return Err(NFS4ERR_SEQ_MISORDERED.into());
+        }
+        if sessions >= MAX_SESSIONS {
+            return Err(NFS4ERR_NOSPC.into());
+        }
+        // Random, so that no other session has it
+        let id: [u8; 16] = random();
+        // No header padding, and no more than this server takes
+        let max_size = MAX_RECORD as u32;
+        let fore_channel = ChannelAttrs {
+            header_pad: 0,
+            max_request: fore_channel.max_request.min(max_size),
+            max_response: fore_channel.max_response.min(max_size),
+            max_cached: fore_channel.max_cached.min(max_size),
+            max_ops: fore_channel.max_ops.min(MAX_OPS),
+            max_slots: fore_channel.max_slots.clamp(1, MAX_SLOTS),
+        };
+        let mut reply = Vec::new();
+        reply.put_fixed(&id);
+        reply.put_u32(sequence);
+        // Not persistent, nor RDMA. A backchannel is accepted, though never called
+        reply.put_u32(flags & CREATE_SESSION4_FLAG_CONN_BACK_CHAN);
+        fore_channel.put(&mut reply);
+        back_channel.put(&mut reply);
+        out.extend_from_slice(&reply);
+        client.sequence = client.sequence.wrapping_add(1);
+        client.create_session_reply = Some(reply);
+        state.sessions.insert(
+            id,
+            Session {
+                clientid,
+                slots: vec![Slot::default(); fore_channel.max_slots as usize],
+                max_ops: fore_channel.max_ops,
+                max_response: fore_channel.max_response as usize,
+                max_cached: fore_channel.max_cached as usize,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn destroy_session(&self, args: &mut Reader<'_>) -> Result {
+        let id = args.fixed(16)?;
+        self.state
+            .lock()
+            .sessions
+            .remove(id)
+            .ok_or(NFS4ERR_BADSESSION)?;
+        Ok(())
+    }
+
+    /// BIND_CONN_TO_SESSION: connections are not told apart, so any is bound
+    pub(super) fn bind_conn_to_session(&self, args: &mut Reader<'_>, out: &mut Vec<u8>) -> Result {
+        let id = args.fixed(16)?;
+        let bound = match args.u32()? {
+            // CDFC4_FORE or CDFC4_BACK: CDFS4_FORE or CDFS4_BACK, as asked
+            direction @ (1 | 2) => direction,
+            // CDFC4_FORE_OR_BOTH or CDFC4_BACK_OR_BOTH: CDFS4_BOTH
+            3 | 7 => 3,
+            _ => return Err(Error::BadXdr),
+        };
+        args.bool()?;
+        if !self.state.lock().sessions.contains_key(id) {
+            return Err(NFS4ERR_BADSESSION.into());
+        }
+        out.put_fixed(id);
+        out.put_u32(bound);
+        out.put_bool(false);
+        Ok(())
+    }
+
+    /// BACKCHANNEL_CTL: taken, though no callback is ever made
+    pub(super) fn backchannel_ctl(&self, args: &mut Reader<'_>) -> Result {
+        decode_callback(args)
+    }
+
+    /// DESTROY_CLIENTID: what the client holds is released
+    pub(super) fn destroy_clientid(&self, args: &mut Reader<'_>) -> Result {
+        let clientid = args.u64()?;
+        let ended_opens = {
+            let mut state = self.state.lock();
+            if !state.clients.contains_key(&clientid) {
+                return Err(NFS4ERR_STALE_CLIENTID.into());
+            }
+            if state
+                .sessions
+                .values()
+                .any(|session| session.clientid == clientid)
+            {
+                return Err(NFS4ERR_CLIENTID_BUSY.into());
+            }
+            state.remove_client(clientid)
+        };
+        self.release_opens(ended_opens);
+        Ok(())
+    }
+}

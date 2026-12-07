@@ -1,0 +1,107 @@
+//! Experimental macOS mount backend: mount through macOS's own NFSv4.1 client, without
+//! macFUSE. It is for macOS 26 or later.
+//!
+//! The session talks FUSE as it always does, but over an in-process transport rather than
+//! `/dev/fuse`. On the other side of it is an NFS server of its own, on a Unix-domain socket,
+//! which `mount_nfs` mounts. The kernel thus speaks NFS to this process, which speaks FUSE to
+//! the filesystem:
+//!
+//! ```text
+//!   the kernel's NFS client
+//!             |  NFSv4.1 over a Unix-domain socket
+//!   rpc          connections, records and RPC headers
+//!   nfs4         COMPOUND and its operations, each answered with FUSE requests
+//!   fuse         the kernel's side of FUSE: a method for each request
+//!   transport    what the session reads requests from, in place of /dev/fuse
+//!             |  FUSE
+//!   Session, and its Filesystem
+//! ```
+//!
+//! [`service`] starts and stops these as one, on a socket that [`socket_dir`] makes a place
+//! for. `mount` runs `mount_nfs` on it and watches the mount, with the options that
+//! [`options`] makes of the session's.
+//!
+//! OPEN and CLOSE reach the filesystem as open and release, byte-range locks as getlk and
+//! setlk, and each session's reply cache keeps a retransmitted request from running twice.
+//!
+//! The socket is in a directory made for it, which only the user running the filesystem can
+//! enter. So only that user's processes, root's and the kernel, whose NFS client the server
+//! is for, can connect: no other user can reach the server, or take its place. Whoever does
+//! connect is served as a client, and believed about whom it acts for, as the kernel is. That
+//! gives a process nothing that its user, who runs the filesystem, lacks.
+//!
+//! Should the process die without unmounting, the mount stays, with nothing to answer it,
+//! and so does the directory. `MountOption::AutoUnmount` has macOS drop such a mount after a
+//! minute.
+//!
+//! Each call's AUTH_SYS credentials are passed on as the FUSE request's uid and gid, so the
+//! filesystem checks permissions against the user who made the call, and `ACCESS` asks it
+//! with `FUSE_ACCESS`. What the kernel checks before it asks a FUSE filesystem, [`fuse`]
+//! checks in its place: a sticky directory's entries, and that no directory is moved below
+//! itself. As the kernel does, it locks a directory while a request changes its entries, so
+//! that what was checked still holds. What NFS, or this server, does not carry is lost:
+//! - Supplementary groups: a FUSE request names one group.
+//! - `MountOption::DefaultPermissions`: nothing checks file modes but the filesystem, so it
+//!   is refused together with `SessionACL::All`. A filesystem that admits other users checks
+//!   them itself, and should answer `access`, which is what the client asks before it lets a
+//!   user open a file or search a directory.
+//! - `fsync` reaches the filesystem when the client commits, which NFS clients also do on
+//!   `close`.
+//! - What `flush` fails with is logged, and does not reach `close`: the macOS client loses
+//!   count of a file's opens when closing one fails. `write` and `fsync` are where to report
+//!   that data was not written.
+//! - No extended attributes or notifications.
+//! - Node ids are never forgotten. NFS has no counterpart to `FUSE_FORGET`, and a file handle
+//!   is only a node id: were it forgotten, the filesystem could give the id to a new file,
+//!   which a client holding the old handle would then reach.
+//!
+//! The client is an NFS client, which caches and waits by its own rules:
+//! - Attributes are cached for a second (`actimeo=1`), whatever the filesystem's replies say
+//!   they are good for.
+//! - Data and directory listings are cached until the size or a time of the file or directory
+//!   changes. As with FUSE, an open answered without `FOPEN_KEEP_CACHE` drops what was cached
+//!   of the file's data. `FOPEN_DIRECT_IO` does not keep the client from caching, though, and
+//!   a file reads only as far as the size in its attributes.
+//! - The mount is soft: a request the filesystem takes more than some ten seconds to answer
+//!   may fail with ETIMEDOUT, while the filesystem still runs it. No more than 16 requests
+//!   run at once: a filesystem holding that many up stalls the mount until it answers one.
+//!
+//! macOS's client cannot send owner or group 0 while it maps ids through its identity service
+//! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC
+//! before any request is made. With `idmap_ctrl` 0 it sends "root" and "wheel", which this
+//! server looks up.
+
+pub(crate) mod fuse;
+#[cfg(fuser_mount_impl = "nfs")]
+mod mount;
+pub(crate) mod nfs4;
+mod options;
+pub(crate) mod rpc;
+mod service;
+mod socket_dir;
+#[cfg(test)]
+mod test;
+pub(crate) mod transport;
+mod xdr;
+
+#[cfg(fuser_mount_impl = "nfs")]
+pub(crate) use mount::MountImpl;
+
+/// The largest read or write one NFS call may carry. Larger than one FUSE request may be:
+/// calls are split to fit, so that clients are not held to a small FUSE `max_write`
+pub(crate) const MAX_IO: u32 = 1024 * 1024;
+
+/// Bytes from the system's random source, which does not fail for so few
+fn random<const N: usize>() -> [u8; N] {
+    const { assert!(N <= 256) };
+    let mut bytes = [0; N];
+    // getentropy, which musl's libc does not declare; getrandom fills up to 256 bytes at once
+    // SAFETY: the buffer is N bytes long
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), N, 0) } == N as isize;
+    // SAFETY: the buffer is N bytes long
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let filled = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), N) } == 0;
+    assert!(filled, "the system's random source failed");
+    bytes
+}
