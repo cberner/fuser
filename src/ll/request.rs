@@ -35,6 +35,8 @@ pub(crate) enum RequestError {
     UnknownOperation(u32),
     /// Not enough data for arguments (short read).
     ShortRead(usize, usize),
+    /// The header gives a length shorter than the header itself.
+    InvalidLength(u32),
     /// Insufficient argument data.
     InsufficientData,
 }
@@ -218,6 +220,11 @@ impl fmt::Display for RequestError {
             RequestError::ShortRead(len, total) => {
                 write!(f, "Short read of FUSE request ({len} < {total})")
             }
+            RequestError::InvalidLength(len) => write!(
+                f,
+                "FUSE request length {len} is shorter than its header ({})",
+                size_of::<fuse_in_header>()
+            ),
             RequestError::InsufficientData => write!(f, "Insufficient argument data"),
         }
     }
@@ -1875,7 +1882,10 @@ mod op {
                     arg: data.fetch()?,
                     data: data.fetch_all(),
                 };
-                assert!(out.data().len() == out.arg.size as usize);
+                // As for SETXATTR: a misread layout, rejected rather than taking down the session
+                if out.data.len() != out.arg.size as usize {
+                    return None;
+                }
                 out
             }),
             fuse_opcode::FUSE_STATFS => Operation::StatFs(StatFs { header }),
@@ -1996,10 +2006,17 @@ mod op {
                 arg: data.fetch()?,
             }),
             fuse_opcode::FUSE_DESTROY => Operation::Destroy(Destroy { header }),
-            fuse_opcode::FUSE_IOCTL => Operation::IoCtl(IoCtl {
-                header,
-                arg: data.fetch()?,
-                data: data.fetch_all(),
+            fuse_opcode::FUSE_IOCTL => Operation::IoCtl({
+                let out = IoCtl {
+                    header,
+                    arg: data.fetch()?,
+                    data: data.fetch_all(),
+                };
+                // `in_data` slices this much of the data
+                if out.data.len() < out.arg.in_size as usize {
+                    return None;
+                }
+                out
             }),
             fuse_opcode::FUSE_POLL => Operation::Poll(Poll {
                 header,
@@ -2431,6 +2448,10 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
         if data_len < header.len as usize {
             return Err(RequestError::ShortRead(data_len, header.len as usize));
         }
+        // The arguments are what follows the header, up to this length
+        if (header.len as usize) < size_of::<fuse_in_header>() {
+            return Err(RequestError::InvalidLength(header.len));
+        }
         Ok(Self {
             header,
             data: &data[size_of::<fuse_in_header>()..header.len as usize],
@@ -2445,6 +2466,8 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
 mod tests {
     use std::ffi::OsStr;
     use std::path::Path;
+
+    use zerocopy::IntoBytes;
 
     use crate::StatxMask;
     use crate::ll::request::*;
@@ -2564,6 +2587,100 @@ mod tests {
             Err(RequestError::ShortReadHeader(20)) => (),
             _ => panic!("Unexpected request parsing result"),
         }
+    }
+
+    /// A request of `opcode`, its header giving `len`, with `body` after the header. In u64s,
+    /// to be aligned as the kernel's buffer is
+    fn request_words(opcode: fuse_opcode, len: u32, body: &[u8]) -> Vec<u64> {
+        let header = fuse_in_header {
+            len,
+            opcode: opcode as u32,
+            unique: 7,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        let bytes = [header.as_bytes(), body].concat();
+        let mut words = vec![0u64; bytes.len().div_ceil(8)];
+        words.as_mut_bytes()[..bytes.len()].copy_from_slice(&bytes);
+        words
+    }
+
+    /// Parses a request built by `request_words`, of `len` bytes
+    fn parse_request(words: &[u64], len: usize) -> Result<Operation<'_>, RequestError> {
+        AnyRequest::try_from(&words.as_bytes()[..len])?.operation()
+    }
+
+    #[test]
+    fn a_header_shorter_than_itself_is_refused() {
+        let words = request_words(fuse_opcode::FUSE_STATFS, 16, &[]);
+        assert!(matches!(
+            AnyRequest::try_from(&words.as_bytes()[..size_of::<fuse_in_header>()]),
+            Err(RequestError::InvalidLength(16))
+        ));
+    }
+
+    #[test]
+    fn a_write_of_other_than_its_size_is_refused() {
+        let write = |size: u32, data: &[u8]| {
+            let arg = abi::fuse_write_in {
+                fh: 1,
+                offset: 0,
+                size,
+                write_flags: 0,
+                lock_owner: 0,
+                flags: 0,
+                padding: 0,
+            };
+            let body = [arg.as_bytes(), data].concat();
+            let len = size_of::<fuse_in_header>() + body.len();
+            (
+                request_words(fuse_opcode::FUSE_WRITE, len as u32, &body),
+                len,
+            )
+        };
+        let (words, len) = write(4, b"abcd");
+        assert!(matches!(
+            parse_request(&words, len),
+            Ok(Operation::Write(_))
+        ));
+        let (words, len) = write(8, b"abcd");
+        assert!(matches!(
+            parse_request(&words, len),
+            Err(RequestError::InsufficientData)
+        ));
+    }
+
+    #[test]
+    fn an_ioctl_with_less_input_than_it_says_is_refused() {
+        let ioctl = |in_size: u32, data: &[u8]| {
+            let arg = abi::fuse_ioctl_in {
+                fh: 1,
+                flags: 0,
+                cmd: 0,
+                arg: 0,
+                in_size,
+                out_size: 0,
+            };
+            let body = [arg.as_bytes(), data].concat();
+            let len = size_of::<fuse_in_header>() + body.len();
+            (
+                request_words(fuse_opcode::FUSE_IOCTL, len as u32, &body),
+                len,
+            )
+        };
+        let (words, len) = ioctl(4, b"abcd");
+        match parse_request(&words, len) {
+            Ok(Operation::IoCtl(ioctl)) => assert_eq!(ioctl.in_data(), b"abcd"),
+            other => panic!("{other:?}"),
+        }
+        let (words, len) = ioctl(8, b"abcd");
+        assert!(matches!(
+            parse_request(&words, len),
+            Err(RequestError::InsufficientData)
+        ));
     }
 
     #[test]

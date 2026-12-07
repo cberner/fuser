@@ -701,6 +701,7 @@ pub(crate) struct fuse_bmap_out {
 
 #[repr(C)]
 #[derive(Debug, FromBytes, KnownLayout, Immutable)]
+#[cfg_attr(test, derive(IntoBytes))]
 pub(crate) struct fuse_ioctl_in {
     pub(crate) fh: u64,
     pub(crate) flags: u32,

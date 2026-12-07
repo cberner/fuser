@@ -40,6 +40,10 @@ New features:
   `backend=fskit` mount option (macFUSE 5.3.3 or later)
 
 Bug fixes:
+* Fix a panic of the session on a WRITE whose data is not the size it gives, an IOCTL with less
+  input than it gives, or a request whose header gives a length shorter than the header. Requests
+  that cannot be parsed are answered `EIO`, where they were answered `ENOSYS`, which has the Linux
+  kernel stop sending some operations, such as SETXATTR, for the rest of the mount
 * Fix a read of uninitialized memory when mounting through `fusermount`, reported by
   MemorySanitizer
 * Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`

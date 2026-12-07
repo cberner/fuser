@@ -2294,6 +2294,25 @@ mod test {
         assert_eq!(*events.lock().unwrap(), vec!["destroy"]);
     }
 
+    /// A request fuser cannot parse is answered EIO: ENOSYS would tell the kernel that the
+    /// filesystem has no such operation, which for some it then stops sending
+    #[test]
+    fn a_malformed_request_is_answered_eio() {
+        use std::io::Read;
+
+        let (se, kernel, _events, _release) = order_fs_session();
+        // Its arguments without the name that follows them
+        let setxattr = raw_request(abi::fuse_opcode::FUSE_SETXATTR, 6, &[0; 8]);
+        RequestWithSender::new(se.ch.sender(), &setxattr.0, se.negotiated)
+            .unwrap()
+            .dispatch(&se);
+        let mut reply = [0u8; 16];
+        (&kernel).read_exact(&mut reply).unwrap();
+        let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
+        let reply_unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
+        assert_eq!((error, reply_unique), (-libc::EIO, 6));
+    }
+
     /// destroy() waits for a request another worker is still handling to return
     #[test]
     fn destroy_waits_for_requests_being_dispatched() {

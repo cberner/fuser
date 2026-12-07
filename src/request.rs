@@ -111,7 +111,12 @@ impl<'a> RequestWithSender<'a> {
         &self,
         se: &SessionEventLoop<FS>,
     ) -> Result<Option<ResponseData>, Errno> {
-        let op = self.request.operation().map_err(|_| Errno::ENOSYS)?;
+        // ENOSYS only for what fuser does not know: to some, such as SETXATTR, the kernel
+        // takes it to mean that it need not send them again
+        let op = self.request.operation().map_err(|err| match err {
+            ll::request::RequestError::UnknownOperation(_) => Errno::ENOSYS,
+            _ => Errno::EIO,
+        })?;
         // Implement allow_root & access check for auto_unmount
         if (se.allowed == SessionACL::RootAndOwner
             && self.request.uid() != se.session_owner
