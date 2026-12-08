@@ -549,6 +549,30 @@ pub(crate) fn real_mountpoint(mountpoint: &Path) -> io::Result<PathBuf> {
     Ok(std::fs::canonicalize(parent).map_err(named)?.join(name))
 }
 
+/// Which of the users that a session was asked to answer it tells apart itself.
+///
+/// macFUSE's FSKit backend says who makes a request on macOS 27 or later only: before that,
+/// every request reads as root's. A session that answered only its owner would refuse them
+/// all, so other users are left to macFUSE to keep out, which is told nothing of
+/// allow_other for such a session. One that answers root and its owner is mounted with
+/// allow_other, and is all that keeps other users out: of those it can tell from root
+pub(crate) fn filtered_acl(acl: crate::SessionACL) -> crate::SessionACL {
+    use crate::SessionACL;
+
+    match acl {
+        SessionACL::Owner => SessionACL::All,
+        SessionACL::RootAndOwner => {
+            log::warn!(
+                "SessionACL::RootAndOwner keeps other users out only where macFUSE's FSKit \
+                 backend says who makes a request: on macOS 27 or later, with macFUSE 5.4.0 \
+                 or later"
+            );
+            SessionACL::RootAndOwner
+        }
+        SessionACL::All => SessionACL::All,
+    }
+}
+
 /// The mount options for MFMount(): `options` and the session's ACL, selecting the FSKit
 /// backend. A backend other than FSKit is refused: macFUSE's kernel extension is not supported.
 ///
@@ -606,6 +630,7 @@ mod test {
     use super::Progress;
     use super::await_result;
     use super::end_mount;
+    use super::filtered_acl;
     use super::fskit_options;
     use super::mount_result;
     use super::mount_returned;
@@ -862,6 +887,18 @@ mod test {
             real_mountpoint("not-there".as_ref()).unwrap(),
             here.join("not-there")
         );
+    }
+
+    /// Requests that all read as root's, as before macOS 27, pass a filter for root and the
+    /// owner, and would all fail one for the owner
+    #[test]
+    fn a_session_filters_for_root_and_its_owner_only() {
+        assert_eq!(filtered_acl(SessionACL::Owner), SessionACL::All);
+        assert_eq!(
+            filtered_acl(SessionACL::RootAndOwner),
+            SessionACL::RootAndOwner
+        );
+        assert_eq!(filtered_acl(SessionACL::All), SessionACL::All);
     }
 
     #[test]

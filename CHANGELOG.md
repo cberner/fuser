@@ -73,6 +73,11 @@ Bug fixes:
   filesystem mounted with nothing to serve it once the process had exited. Whatever is using
   it fails from then on. `SessionUnmounter::unmount()` and `Session::unmount()` still leave a
   filesystem in use mounted, and served
+* macOS: `SessionACL::RootAndOwner` keeps other users out with macFUSE's FSKit backend where
+  macFUSE says who makes a request: on macOS 27 or later, with macFUSE 5.4.0 or later. fuser
+  let every user through there, as it still must before macOS 27, where every request reads
+  as root's. It no longer warns that `SessionACL::Owner`, the default, is not enforced by
+  fuser: such a volume is mounted without `allow_other`
 * macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
   passed to macFUSE, which has no such options. `MountOption::AutoUnmount` is ignored with a
   warning, as nothing unmounts for a process that has exited there, and is no longer refused

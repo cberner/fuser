@@ -93,8 +93,16 @@ pub enum SessionACL {
     /// opens, so those are never checked either. To keep other users out, use
     /// [`MountOption::DefaultPermissions`](crate::MountOption::DefaultPermissions) with
     /// accurate permissions, so that the kernel checks every access itself.
+    ///
+    /// macFUSE's FSKit backend says who makes a request on macOS 27 or later only, with
+    /// macFUSE 5.4.0 or later. Before that every request reads as root's, and every user is
+    /// let through, as with [`All`](Self::All).
     RootAndOwner,
     /// Allow requests from the owning UID. This is FUSE's default mode of operation.
+    ///
+    /// With macFUSE's FSKit backend fuser does not check this itself, as it cannot tell the
+    /// owner's requests from others before macOS 27: the filesystem is mounted without
+    /// `allow_other`, and other users are macFUSE's to keep out.
     #[default]
     Owner,
 }
@@ -239,15 +247,9 @@ impl<FS: Filesystem> Session<FS> {
         let (file, mount) = Mount::new(mountpoint, &options.mount_options, options.acl)?;
         #[allow(unused_mut)]
         let mut allowed = options.acl;
-        // macFUSE's FSKit backend sends no caller ids: every request reads as uid 0, so
-        // filtering on them would refuse everything (Owner) or allow everything (RootAndOwner)
         #[cfg(fuser_macfuse_fskit)]
-        if file.mf_channel.is_some() && allowed != SessionACL::All {
-            warn!(
-                "macFUSE's FSKit backend does not report the caller of a request, \
-                 so {allowed:?} is not enforced by fuser"
-            );
-            allowed = SessionACL::All;
+        if file.mf_channel.is_some() {
+            allowed = crate::mnt::mfmount::filtered_acl(allowed);
         }
 
         let ch = Channel::new(file);

@@ -78,9 +78,12 @@ FSKit backend, which needs no kernel extension. macFUSE's file system extensions
 System Settings > General > Login Items & Extensions > File System Extensions. fuser's macOS CI
 tests this backend.
 
-FSKit does not tell the filesystem who made a request: `Request::uid()`, `gid()` and `pid()` are
-0, and `SessionACL` is not enforced by fuser. macFUSE's FSKit backend also does not support the
-notification API yet.
+Before macOS 27, FSKit does not tell the filesystem who made a request: `Request::uid()`, `gid()`
+and `pid()` are 0. On macOS 27, macFUSE 5.4.0 or later passes on the caller's user and group. So
+`SessionACL::RootAndOwner` keeps other users out on macOS 27 only, and lets every user through
+before it. `SessionACL::Owner` is not enforced by fuser with this backend: the volume is mounted
+without `allow_other`, and it is macFUSE's to keep other users out of. macFUSE's FSKit backend
+also does not support the notification API yet.
 
 macFUSE's kernel extension is not supported, and fuser refuses a `backend=` mount option other
 than `backend=fskit`.
