@@ -160,6 +160,16 @@ jobs:
       - name: Enable macFUSE FSKit extensions
         run: ./tests/macos_enable_fskit.sh
 
+      - name: /.vol probe (FSKit)
+        continue-on-error: true
+        timeout-minutes: 25
+        run: ./tests/exp/vol_probe.sh
+
+      - name: /.vol probe (NFS)
+        continue-on-error: true
+        timeout-minutes: 25
+        run: FUSER_FEATURES=experimental-macos-nfs ./tests/exp/vol_probe.sh
+
       - name: Mount tests (FSKit)
         run: |
           cargo run -p fuser-tests -- macos-mount
