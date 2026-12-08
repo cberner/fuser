@@ -416,9 +416,10 @@ impl Fuse {
         let _ = self.0.transport.submit(opcode, nodeid, self.caller(), args);
     }
 
-    /// Releases every cached file handle, as closing every descriptor would, and asks the
-    /// session to end with `FUSE_DESTROY`, after which the connection is closed. Nothing waits
-    /// for the replies: the session may not be running
+    /// Releases every cached file handle, as closing every descriptor would, and closes the
+    /// connection. No `FUSE_DESTROY` is sent: the session destroys the filesystem as it ends,
+    /// once each of its threads has returned from the last request it read. Nothing here waits
+    /// for the session, which may not be running
     pub(crate) fn shutdown(&self) {
         if self.0.transport.is_closed() {
             return;
@@ -426,7 +427,6 @@ impl Fuse {
         for EvictedHandle { node, file } in self.0.handles.close() {
             self.close_file_no_wait(node, file);
         }
-        self.send_no_reply(fuse_opcode::FUSE_DESTROY, 0, &[]);
         self.0.transport.close();
     }
 }
@@ -905,20 +905,24 @@ impl Fuse {
         self.release(fuse_opcode::FUSE_RELEASE, nodeid, file);
     }
 
-    /// Closes a file without waiting for the flush, where there is no one to tell how it went
+    /// Closes a file without waiting for the flush, where there is no one to tell how it went.
+    /// The handle is still released only once the filesystem has answered the flush
     pub(crate) fn close_file_no_wait(&self, nodeid: u64, file: OpenFile) {
-        if file.writable() && !self.0.no_flush.load(Ordering::Relaxed) {
-            let arg = flush_in(file);
-            self.send_no_reply(fuse_opcode::FUSE_FLUSH, nodeid, &[arg.as_bytes()]);
+        if !file.writable() || self.0.no_flush.load(Ordering::Relaxed) {
+            return self.release_file(nodeid, file);
         }
-        self.release_file(nodeid, file);
+        let flush = flush_in(file);
+        let release = release_in(file);
+        let _ = self.0.transport.submit_in_turn(
+            self.caller(),
+            (fuse_opcode::FUSE_FLUSH, nodeid, flush.as_bytes()),
+            (fuse_opcode::FUSE_RELEASE, nodeid, release.as_bytes()),
+        );
     }
 
     /// Posts the release of a file's handle, or with `FUSE_RELEASEDIR` a directory's
     fn release(&self, opcode: fuse_opcode, nodeid: u64, file: OpenFile) {
-        let mut arg = fuse_release_in::new_zeroed();
-        arg.fh = file.fh;
-        arg.flags = file.flags;
+        let arg = release_in(file);
         self.send_no_reply(opcode, nodeid, &[arg.as_bytes()]);
     }
 }
@@ -1250,6 +1254,13 @@ impl OpenFile {
 fn flush_in(file: OpenFile) -> fuse_flush_in {
     let mut arg = fuse_flush_in::new_zeroed();
     arg.fh = file.fh;
+    arg
+}
+
+fn release_in(file: OpenFile) -> fuse_release_in {
+    let mut arg = fuse_release_in::new_zeroed();
+    arg.fh = file.fh;
+    arg.flags = file.flags;
     arg
 }
 

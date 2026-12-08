@@ -153,7 +153,12 @@ pub(crate) struct Counters {
     pub(crate) held_name: Mutex<Option<OsString>>,
     /// The lookup left unanswered, with what it is to be answered with
     pub(crate) held_lookup: Mutex<Option<(ReplyEntry, Result<FileAttr, Errno>)>>,
+    /// Whether flushes are left unanswered likewise, until `answer_held_flushes`
+    pub(crate) hold_flushes: AtomicBool,
+    pub(crate) held_flushes: Mutex<Vec<ReplyEmpty>>,
     pub(crate) destroyed: AtomicBool,
+    /// The file handles that were open when the filesystem was destroyed
+    pub(crate) open_when_destroyed: AtomicU64,
 }
 
 impl Counters {
@@ -182,6 +187,21 @@ impl Counters {
     pub(crate) fn answer_held_lookup(&self) {
         let (reply, found) = self.held_lookup.lock().take().expect("a lookup held");
         answer_lookup(reply, found);
+    }
+
+    /// Waits for `count` flushes to be held
+    pub(crate) fn wait_for_held_flushes(&self, count: usize) {
+        while self.held_flushes.lock().len() < count {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Answers the flushes held so far
+    pub(crate) fn answer_held_flushes(&self) {
+        let held = std::mem::take(&mut *self.held_flushes.lock());
+        for reply in held {
+            reply.ok();
+        }
     }
 }
 
@@ -331,6 +351,10 @@ impl Filesystem for MemFs {
     }
 
     fn destroy(&self) {
+        let open = self.counters.open.load(Ordering::SeqCst);
+        self.counters
+            .open_when_destroyed
+            .store(open, Ordering::SeqCst);
         self.counters.destroyed.store(true, Ordering::SeqCst);
     }
 
@@ -694,6 +718,10 @@ impl Filesystem for MemFs {
         if self.counters.no_flush.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
         }
+        if self.counters.hold_flushes.load(Ordering::SeqCst) {
+            self.counters.held_flushes.lock().push(reply);
+            return;
+        }
         let failing = &self.counters.failing_flushes;
         let fail = |left: u64| left.checked_sub(1);
         match failing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, fail) {
@@ -919,12 +947,23 @@ impl TestMount {
         self.counters.open.load(Ordering::SeqCst)
     }
 
-    /// Ends the session, checking that every file handle was released
+    /// Ends the session, checking that every file handle was released before the filesystem
+    /// was destroyed
     pub(crate) fn finish(self) {
         self.fuse.shutdown();
         self.background.join().unwrap();
         assert!(self.counters.destroyed.load(Ordering::SeqCst));
+        assert_eq!(self.counters.open_when_destroyed.load(Ordering::SeqCst), 0);
         assert_eq!(self.counters.open.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Waits for the filesystem to have seen the files closed so far released. A flush that was
+/// not waited for is read ahead of the first of these requests, and the release that its
+/// answer queued ahead of the second
+pub(crate) fn await_releases(fuse: &Fuse) {
+    for _ in 0..2 {
+        fuse.getattr(ROOT).unwrap();
     }
 }
 
@@ -942,7 +981,7 @@ fn requests_fail_once_the_session_has_gone() {
     )
     .unwrap();
     fuse.finish_init(&init).unwrap();
-    // Without FUSE_DESTROY, as when the session fails
+    // Without the connection closed first, as when the session fails
     drop(session);
     assert_eq!(fuse.getattr(ROOT).unwrap_err(), libc::ENOTCONN);
 }
@@ -1339,14 +1378,51 @@ fn handles_for_io_without_an_open_are_kept_while_used() {
     );
     fuse.fsync(entry.nodeid).unwrap();
     fuse.release_idle(Duration::from_secs(60));
-    // Each release is answered before a later request is
-    fuse.getattr(ROOT).unwrap();
+    await_releases(fuse);
     assert_eq!(mounted.open_handles(), 2);
     fuse.release_idle(Duration::ZERO);
-    fuse.getattr(ROOT).unwrap();
+    await_releases(fuse);
     assert_eq!(mounted.open_handles(), 0);
     // Shutting down releases those still kept
     fuse.read(entry.nodeid, 0, 1).unwrap();
+    mounted.finish();
+}
+
+/// A filesystem may answer a flush from a thread of its own, and the session reads on
+/// meanwhile: the kernel sends the release once the flush is answered
+#[test]
+fn a_file_closed_without_waiting_is_released_once_its_flush_is_answered() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let hold_flushes = &mounted.counters.hold_flushes;
+    hold_flushes.store(true, Ordering::SeqCst);
+    fuse.close_file_no_wait(entry.nodeid, opened.unwrap());
+    mounted.counters.wait_for_held_flushes(1);
+    await_releases(fuse);
+    assert_eq!(mounted.open_handles(), 1);
+    hold_flushes.store(false, Ordering::SeqCst);
+    mounted.counters.answer_held_flushes();
+    await_releases(fuse);
+    assert_eq!(mounted.open_handles(), 0);
+    mounted.finish();
+}
+
+/// As after an unmount by force, with such a filesystem
+#[test]
+fn a_session_ends_once_the_files_left_open_are_flushed_and_released() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
+    // Through a handle that is kept, to be closed as the connection is
+    fuse.write(entry.nodeid, 0, b"hello").unwrap();
+    mounted.counters.hold_flushes.store(true, Ordering::SeqCst);
+    fuse.shutdown();
+    mounted.counters.wait_for_held_flushes(1);
+    assert_eq!(mounted.open_handles(), 1);
+    assert!(!mounted.counters.destroyed.load(Ordering::SeqCst));
+    mounted.counters.answer_held_flushes();
     mounted.finish();
 }
 
@@ -1359,8 +1435,7 @@ fn a_handle_written_through_is_synced_before_it_is_released() {
     // How often the file was synced, and the handles open once those kept are released
     let released = || {
         fuse.release_idle(Duration::ZERO);
-        // Each release is answered before a later request is
-        fuse.getattr(ROOT).unwrap();
+        await_releases(fuse);
         (
             mounted.counters.fsyncs.load(Ordering::SeqCst),
             mounted.open_handles(),
@@ -1409,7 +1484,7 @@ fn a_handle_being_synced_before_its_release_is_still_found() {
         .paired_fsyncs
         .store(false, Ordering::SeqCst);
     fuse.release_idle(Duration::ZERO);
-    fuse.getattr(ROOT).unwrap();
+    await_releases(fuse);
     assert_eq!((fsyncs(), mounted.open_handles()), (2, 0));
     mounted.finish();
 }

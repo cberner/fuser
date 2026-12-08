@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::io::IoSlice;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use nix::errno::Errno;
 use parking_lot::Condvar;
@@ -30,6 +31,15 @@ use crate::ll::fuse_abi::fuse_out_header;
 /// How many nodes are kept as invalidated before all of them are taken to be
 const INVALIDATED_MAX: usize = 1 << 12;
 
+/// How long the readers of a closed connection wait for an answer that a request still follows,
+/// with nothing else left to read: about as long as the NFS client waits for an answer itself.
+/// The session could not end otherwise, should the answer never come
+const FOLLOWING_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(10)
+};
+
 /// Who a request is made on behalf of
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Caller {
@@ -37,10 +47,15 @@ pub(crate) struct Caller {
     pub(crate) gid: u32,
 }
 
+/// A request to queue: what it asks, of which node, and its argument
+pub(crate) type Request<'a> = (fuse_opcode, u64, &'a [u8]);
+
 #[derive(Debug, Default)]
 struct State {
     /// Requests the session has yet to read, each with its `unique`
     requests: VecDeque<(u64, Vec<u8>)>,
+    /// Requests that are queued once another has been answered, by that one's `unique`
+    following: HashMap<u64, (u64, Vec<u8>)>,
     /// Where the reply to each request goes, by its `unique`
     pending: HashMap<u64, mpsc::SyncSender<Vec<u8>>>,
     next_unique: u64,
@@ -55,6 +70,41 @@ struct State {
     interrupts_sent: u64,
     /// What notifications invalidated since `take_invalidated`
     invalidated: Invalidated,
+}
+
+impl State {
+    /// A request as the session reads it, and the `unique` it is given
+    fn request(
+        &mut self,
+        opcode: fuse_opcode,
+        nodeid: u64,
+        caller: Caller,
+        args: &[&[u8]],
+    ) -> Result<(u64, Vec<u8>), Errno> {
+        let len = size_of::<fuse_in_header>() + args.iter().map(|arg| arg.len()).sum::<usize>();
+        let len32 = u32::try_from(len).map_err(|_| Errno::E2BIG)?;
+        // Even, as the kernel numbers requests: an interrupt of one is numbered one more
+        self.next_unique += 2;
+        self.submitted += 1;
+        let unique = self.next_unique;
+        let header = fuse_in_header {
+            len: len32,
+            opcode: opcode as u32,
+            unique,
+            nodeid,
+            uid: caller.uid,
+            gid: caller.gid,
+            // No process to name: the NFS client does not say which one is asking
+            pid: 0,
+            padding: 0,
+        };
+        let mut request = Vec::with_capacity(len);
+        request.extend_from_slice(header.as_bytes());
+        for arg in args {
+            request.extend_from_slice(arg);
+        }
+        Ok((unique, request))
+    }
 }
 
 /// What the filesystem said, by notifications, that the kernel should no longer hold cached
@@ -83,37 +133,40 @@ impl Transport {
         caller: Caller,
         args: &[&[u8]],
     ) -> Result<(u64, mpsc::Receiver<Vec<u8>>), Errno> {
-        let len = size_of::<fuse_in_header>() + args.iter().map(|arg| arg.len()).sum::<usize>();
         let mut state = self.state.lock();
         if state.closed {
             return Err(Errno::ENOTCONN);
         }
-        // Even, as the kernel numbers requests: an interrupt of one is numbered one more
-        state.next_unique += 2;
-        state.submitted += 1;
-        let unique = state.next_unique;
-        let header = fuse_in_header {
-            len: u32::try_from(len).map_err(|_| Errno::E2BIG)?,
-            opcode: opcode as u32,
-            unique,
-            nodeid,
-            uid: caller.uid,
-            gid: caller.gid,
-            // No process to name: the NFS client does not say which one is asking
-            pid: 0,
-            padding: 0,
-        };
-        let mut request = Vec::with_capacity(len);
-        request.extend_from_slice(header.as_bytes());
-        for arg in args {
-            request.extend_from_slice(arg);
-        }
+        let (unique, request) = state.request(opcode, nodeid, caller, args)?;
         let (sender, receiver) = mpsc::sync_channel(1);
         state.pending.insert(unique, sender);
         state.requests.push_back((unique, request));
         drop(state);
         self.readable.notify_one();
         Ok((unique, receiver))
+    }
+
+    /// Queues `first`, and `then` for once the session has answered `first`: as the kernel
+    /// sends a file's release only once its flush has been answered. So the session sees them
+    /// in turn whichever of its threads reads them, and whichever thread the filesystem answers
+    /// on. Neither reply is waited for. Fails with `ENOTCONN` once the connection has been closed
+    pub(crate) fn submit_in_turn(
+        &self,
+        caller: Caller,
+        first: Request<'_>,
+        then: Request<'_>,
+    ) -> Result<(), Errno> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Err(Errno::ENOTCONN);
+        }
+        let (answered, first) = state.request(first.0, first.1, caller, &[first.2])?;
+        let then = state.request(then.0, then.1, caller, &[then.2])?;
+        state.requests.push_back((answered, first));
+        state.following.insert(answered, then);
+        drop(state);
+        self.readable.notify_one();
+        Ok(())
     }
 
     /// Asks the session to interrupt the request `unique`, as the kernel does for a request
@@ -145,8 +198,9 @@ impl Transport {
     }
 
     /// What reading `/dev/fuse` does: blocks until a request is queued. Once the connection is
-    /// closed, the requests still queued are delivered, then `ENODEV`, which ends the session
-    /// as an unmount would, or `EIO` after `fail`
+    /// closed, the requests still queued are delivered, and those that follow an answer once
+    /// it has come, then `ENODEV`, which ends the session as an unmount would, or `EIO` after
+    /// `fail`
     pub(crate) fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
         let mut state = self.state.lock();
         loop {
@@ -166,14 +220,29 @@ impl Transport {
                 destination.copy_from_slice(&request);
                 return Ok(request.len());
             }
-            if state.closed {
-                return Err(if state.failed {
-                    Errno::EIO
-                } else {
-                    Errno::ENODEV
-                });
+            if !state.closed {
+                self.readable.wait(&mut state);
+            } else if state.failed {
+                return Err(Errno::EIO);
+            } else if state.following.is_empty() {
+                return Err(Errno::ENODEV);
+            } else if self
+                .readable
+                .wait_for(&mut state, FOLLOWING_WAIT)
+                .timed_out()
+            {
+                // Read all the same, so that the filesystem is told of what follows before
+                // the session ends: of a file's release, where it did not answer the flush
+                log::warn!(
+                    "The filesystem has not answered {} requests: no longer waiting for them \
+                     with those that follow",
+                    state.following.len()
+                );
+                let mut overdue: Vec<_> = state.following.drain().map(|(_, then)| then).collect();
+                overdue.sort_unstable_by_key(|(unique, _)| *unique);
+                state.requests.extend(overdue);
+                self.readable.notify_all();
             }
-            self.readable.wait(&mut state);
         }
     }
 
@@ -210,7 +279,18 @@ impl Transport {
             }
             return Ok(());
         }
-        let sender = self.state.lock().pending.remove(&header.unique);
+        let mut state = self.state.lock();
+        let sender = state.pending.remove(&header.unique);
+        if let Some(then) = state.following.remove(&header.unique) {
+            state.requests.push_back(then);
+            // Each reader of a closed connection waits for this, or to end once nothing follows
+            if state.closed {
+                self.readable.notify_all();
+            } else {
+                self.readable.notify_one();
+            }
+        }
+        drop(state);
         if let Some(sender) = sender {
             // Room for the one reply, so this does not block
             let _ = sender.send(reply);
@@ -218,8 +298,9 @@ impl Transport {
         Ok(())
     }
 
-    /// Ends the connection. Requests already queued are still delivered, but their replies go
-    /// nowhere, and requests still waiting for one see it fail
+    /// Ends the connection. Requests already queued are still delivered, as are those that
+    /// follow an answer, but their replies go nowhere, and requests still waiting for one see
+    /// it fail
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
@@ -416,7 +497,7 @@ mod test {
     fn close_drains_then_ends_the_session() {
         let transport = Transport::default();
         let (_, waiting) = transport
-            .submit(fuse_opcode::FUSE_DESTROY, 0, CALLER, &[])
+            .submit(fuse_opcode::FUSE_RELEASE, 7, CALLER, &[])
             .unwrap();
         transport.close();
         assert_eq!(
@@ -437,6 +518,140 @@ mod test {
         let transport = Transport::default();
         transport.fail();
         assert_eq!(transport.receive(&mut buf).unwrap_err(), Errno::EIO);
+    }
+
+    /// Reads the next request: its opcode, its node and its `unique`
+    fn next(transport: &Transport) -> nix::Result<(u32, u64, u64)> {
+        let mut buf = [0u8; 64];
+        let len = transport.receive(&mut buf)?;
+        let (header, _) = fuse_in_header::read_from_prefix(&buf[..len]).unwrap();
+        Ok((header.opcode, header.nodeid, header.unique))
+    }
+
+    /// Answers a request as the session does one it has nothing to say to
+    fn answer(transport: &Transport, unique: u64) {
+        let header = fuse_out_header {
+            len: size_of::<fuse_out_header>() as u32,
+            error: 0,
+            unique,
+        };
+        transport.send(&[IoSlice::new(header.as_bytes())]).unwrap();
+    }
+
+    const FLUSH: u32 = fuse_opcode::FUSE_FLUSH as u32;
+    const RELEASE: u32 = fuse_opcode::FUSE_RELEASE as u32;
+
+    /// A file's flush and its release, as a close that is not waited for queues them
+    fn close_file(transport: &Transport, node: u64) {
+        let flush = (fuse_opcode::FUSE_FLUSH, node, &[][..]);
+        let release = (fuse_opcode::FUSE_RELEASE, node, &[][..]);
+        transport.submit_in_turn(CALLER, flush, release).unwrap();
+    }
+
+    #[test]
+    fn what_follows_a_request_is_read_once_that_is_answered() {
+        let transport = Transport::default();
+        close_file(&transport, 7);
+        let (_, _later) = transport
+            .submit(fuse_opcode::FUSE_GETATTR, 1, CALLER, &[])
+            .unwrap();
+        let (opcode, node, flush) = next(&transport).unwrap();
+        assert_eq!((opcode, node), (FLUSH, 7));
+        // Not the release, which a session that reads on would otherwise come to before the
+        // filesystem has answered the flush
+        assert_eq!(
+            next(&transport).unwrap().0,
+            fuse_opcode::FUSE_GETATTR as u32
+        );
+        answer(&transport, flush);
+        let (opcode, node, _) = next(&transport).unwrap();
+        assert_eq!((opcode, node), (RELEASE, 7));
+
+        // The same once the connection has closed, which then ends
+        close_file(&transport, 8);
+        transport.close();
+        let (opcode, _, flush) = next(&transport).unwrap();
+        assert_eq!(opcode, FLUSH);
+        answer(&transport, flush);
+        assert_eq!(next(&transport).unwrap().0, RELEASE);
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+        assert_eq!(
+            transport
+                .submit_in_turn(
+                    CALLER,
+                    (fuse_opcode::FUSE_FLUSH, 9, &[]),
+                    (fuse_opcode::FUSE_RELEASE, 9, &[])
+                )
+                .unwrap_err(),
+            Errno::ENOTCONN
+        );
+    }
+
+    /// As the event loops of a session with several threads read, each answering what it read
+    #[test]
+    fn requests_follow_in_turn_whichever_thread_reads_them() {
+        const FILES: u64 = 32;
+        let transport = std::sync::Arc::new(Transport::default());
+        for node in 1..=FILES {
+            close_file(&transport, node);
+        }
+        transport.close();
+        let flushed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let transport = transport.clone();
+                let flushed = flushed.clone();
+                std::thread::spawn(move || {
+                    let mut released = 0;
+                    loop {
+                        match next(&transport) {
+                            Ok((FLUSH, node, unique)) => {
+                                // A filesystem takes its time over a flush
+                                std::thread::sleep(Duration::from_millis(1));
+                                flushed.lock().push(node);
+                                answer(&transport, unique);
+                            }
+                            Ok((opcode, node, unique)) => {
+                                assert_eq!(opcode, RELEASE);
+                                assert!(flushed.lock().contains(&node));
+                                released += 1;
+                                answer(&transport, unique);
+                            }
+                            // Not before every file was released
+                            Err(ended) => {
+                                assert_eq!(ended, Errno::ENODEV);
+                                return released;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let released: u64 = readers
+            .into_iter()
+            .map(|reader| reader.join().unwrap())
+            .sum();
+        assert_eq!(released, FILES);
+    }
+
+    #[test]
+    fn an_answer_that_does_not_come_does_not_keep_the_session_from_ending() {
+        let transport = Transport::default();
+        close_file(&transport, 7);
+        transport.close();
+        assert_eq!(next(&transport).unwrap().0, FLUSH);
+        // The flush is not answered: its release is read all the same, in the end
+        let waiting = std::time::Instant::now();
+        assert_eq!(next(&transport).unwrap().0, RELEASE);
+        assert!(waiting.elapsed() >= FOLLOWING_WAIT);
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+
+        // A session that is to end with an error does not wait
+        let transport = Transport::default();
+        close_file(&transport, 7);
+        transport.fail();
+        assert_eq!(next(&transport).unwrap().0, FLUSH);
+        assert_eq!(next(&transport).unwrap_err(), Errno::EIO);
     }
 
     #[test]
