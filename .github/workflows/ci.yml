@@ -106,7 +106,8 @@ jobs:
         run: INTERACTIVE="" make pre
 
   mac-ci:
-    runs-on: macos-26
+    # macOS 27, which fuser needs for macFUSE. GitHub names this image for its Xcode
+    runs-on: xcode-27
     env:
       RUSTFLAGS: --deny warnings
       RUSTDOCFLAGS: --deny warnings

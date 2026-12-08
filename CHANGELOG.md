@@ -47,8 +47,8 @@ New features:
 * Add `Filesystem::flock()` for BSD `flock(2)` locks, sent once `InitFlags::FUSE_FLOCK_LOCKS` is
   negotiated. They previously reached `setlk()` indistinguishable from POSIX locks, which the
   default implementation still forwards them to
-* macOS: mount with macFUSE's FSKit backend, which needs no kernel extension (macFUSE 5.3.3 or
-  later)
+* macOS: mount with macFUSE's FSKit backend, which needs no kernel extension. Only the latest
+  macFUSE release is supported, on the latest macOS release: macOS 27 or later
 * macOS: allow more than one event loop thread with `Config::n_threads`, which was refused
   outside Linux. `Config::clone_fd` is still Linux-only
 
@@ -85,12 +85,17 @@ Bug fixes:
 * macOS: the INIT reply is sized for the protocol version both sides speak, rather than the
   peer's alone, and RENAME is parsed with macFUSE's extended layout only when `FUSE_RENAME_SWAP`
   was negotiated, as macFUSE's libfuse does
+* macOS: `SessionACL::Owner` and `SessionACL::RootAndOwner` keep other users out with macFUSE's
+  FSKit backend, which says who makes a request on macOS 27 or later. `SessionACL::Owner`
+  allows root's requests there too, as those that macFUSE makes itself read as root's. Before
+  macOS 27, where every request does, mounting with either fails: only `SessionACL::All` can
+  be mounted there
 * macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
   passed to macFUSE, which has no such options
 * macOS: fix a panic of the session thread on a `setattr` whose `crtime`, `chgtime` or
   `bkuptime` is before 1970. Only the one such `crtime` that macOS itself sends was handled
 * Document that FUSE-T is not supported on macOS
-* Document that only the latest macFUSE release is supported
+* Document that only the latest macFUSE release is supported, on the latest macOS release
 
 ## 0.19.0 - 2026-11-20
 
