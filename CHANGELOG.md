@@ -86,6 +86,8 @@ Bug fixes:
   was negotiated, as macFUSE's libfuse does
 * macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
   passed to macFUSE, which has no such options
+* macOS: fix a panic of the session thread on a `setattr` whose `crtime`, `chgtime` or
+  `bkuptime` is before 1970. Only the one such `crtime` that macOS itself sends was handled
 * Document that FUSE-T is not supported on macOS
 * Document that only the latest macFUSE release is supported
 
