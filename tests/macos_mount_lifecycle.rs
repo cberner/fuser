@@ -81,6 +81,24 @@ impl Filesystem for OneFileFs {
     }
 }
 
+/// As `OneFileFs`, until "panic" is looked up: its session ends with that
+struct PanickingFs;
+
+impl Filesystem for PanickingFs {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        assert!(name != "panic", "asked to panic");
+        OneFileFs.lookup(req, parent, name, reply);
+    }
+
+    fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        OneFileFs.getattr(req, ino, fh, reply);
+    }
+
+    fn statfs(&self, req: &Request, ino: INodeNo, reply: ReplyStatfs) {
+        OneFileFs.statfs(req, ino, reply);
+    }
+}
+
 /// A directory to mount on, by the path the mount table lists a mount on it by
 fn mountpoint() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -264,4 +282,46 @@ fn a_filesystem_in_use_can_be_unmounted_later() {
         .expect("the session did not end once unmounted");
     assert_eq!(returned, Ok(()));
     assert!(!is_mounted(&mountpoint));
+}
+
+/// A session that is dropped has no later unmount to leave a filesystem in use to: it is
+/// unmounted all the same, which fails whatever its users do next
+#[test]
+fn dropping_the_session_unmounts_a_filesystem_in_use() {
+    let (_dir, mountpoint) = mountpoint();
+    let path = mountpoint.clone();
+    let session = within(move || fuser::spawn_mount(OneFileFs, &path, &Config::default()).unwrap());
+    let in_use = File::open(mountpoint.join("file")).unwrap();
+    within(move || drop(session));
+    assert!(!is_mounted(&mountpoint));
+    drop(in_use);
+}
+
+/// A session that ends with its filesystem still mounted, as when the filesystem panics,
+/// serves it no longer: what is asked of it fails, and it does not stay mounted, in use or not
+#[test]
+fn a_filesystem_whose_session_has_ended_does_not_stay_mounted() {
+    let (_dir, mountpoint) = mountpoint();
+    let (sender, returned) = mpsc::channel();
+    let path = mountpoint.clone();
+    std::thread::spawn(move || {
+        let mounted = fuser::mount(PanickingFs, &path, &Config::default());
+        sender.send(mounted.map_err(|err| err.to_string()))
+    });
+    wait_until_mounted(&mountpoint, &returned);
+
+    let in_use = File::open(mountpoint.join("file")).unwrap();
+    let asked = mountpoint.join("panic");
+    let answer = within(move || {
+        std::fs::metadata(asked)
+            .map(drop)
+            .map_err(|err| err.to_string())
+    });
+    assert!(answer.is_err(), "answered by a session that panicked");
+    let returned = returned
+        .recv_timeout(FINISHED_WITHIN)
+        .expect("mount() did not return once its session had ended");
+    assert!(returned.is_err(), "the session ended without an error");
+    assert!(!is_mounted(&mountpoint));
+    drop(in_use);
 }

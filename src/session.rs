@@ -647,7 +647,8 @@ impl SessionUnmounter {
     /// # Errors
     /// The unmount's error if it failed, as it does with `EBUSY` for a filesystem in use
     /// where unmounting is eager, as on macOS and the BSDs. The filesystem is then still
-    /// mounted and served, and this can be called again.
+    /// mounted and served, and this can be called again. On macOS, what is still mounted
+    /// when the session ends or is dropped is unmounted by force.
     pub fn unmount(&mut self) -> io::Result<()> {
         try_umount(&self.mount)
     }
@@ -729,6 +730,10 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 /// unmount fails, or when the kernel connection is still alive a few seconds
 /// after a successful unmount request (e.g. a lazily unmounted filesystem that
 /// is still in use, or an unmount helper that failed without reporting it).
+///
+/// On macOS a filesystem cannot be unmounted lazily. One that is still in use
+/// when this is dropped is unmounted by force, which fails whatever its users
+/// do from then on.
 #[derive(Debug)]
 pub struct BackgroundSession {
     /// Which spawned session this is, as recorded in `CURRENT_SESSION`
@@ -764,7 +769,8 @@ impl BackgroundSession {
     /// `EBUSY` if the filesystem is still in use a few seconds after a lazy unmount
     /// detached it. Either way the session thread is left detached, as waiting for
     /// it could block indefinitely; a detached filesystem's session ends once it is
-    /// no longer in use.
+    /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
+    /// as when the session is dropped.
     pub fn umount_and_join(mut self) -> io::Result<()> {
         if let Some(mount) = self.mount.take() {
             if let Err(err) = mount.umount() {

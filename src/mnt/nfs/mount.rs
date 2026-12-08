@@ -1,6 +1,5 @@
 //! Mounting and unmounting through `mount_nfs`.
 
-use std::ffi::CStr;
 use std::ffi::CString;
 use std::io;
 use std::io::Read;
@@ -26,9 +25,12 @@ use super::service::Service;
 use crate::MountOption;
 use crate::SessionACL;
 use crate::dev_fuse::DevFuse;
+use crate::mnt::Unmount;
 use crate::mnt::mount_table;
+use crate::mnt::mount_table::MacOs;
 use crate::mnt::mount_table::Mounted;
 use crate::mnt::mount_table::Presence;
+use crate::mnt::mount_table::System;
 
 const MOUNT_NFS: &str = "/sbin/mount_nfs";
 /// How often the mount table is checked for an unmount by someone else
@@ -77,6 +79,30 @@ impl Shared {
 
     fn phase(&self) -> Phase {
         self.state.lock().phase
+    }
+
+    /// Whether `mounted` is this mount, which its server and export tell from every other
+    fn is_mounted_as(&self, mounted: &Mounted) -> bool {
+        mounted.fstype.as_c_str() == c"nfs"
+            && mounted.on == self.mountpoint
+            && mounted.from.to_bytes() == self.source.as_bytes()
+    }
+
+    /// What the mount table says of this mount. Asks nothing of the mount itself, which
+    /// could block on the server
+    fn presence(&self) -> Presence {
+        let Some(mounts) = MacOs.mounts() else {
+            // Assume it is there: unmounting what is gone is harmless, ending a live
+            // session not
+            return Presence::Mounted;
+        };
+        mount_table::presence(&mounts, &self.mountpoint, |mounted| {
+            self.is_mounted_as(mounted)
+        })
+    }
+
+    fn is_mounted(&self) -> bool {
+        self.presence() != Presence::Gone
     }
 }
 
@@ -137,7 +163,7 @@ impl MountImpl {
             watcher: Some(watcher),
         };
         if let Some(err) = mount.early_failure() {
-            let _ = mount.umount_impl();
+            let _ = mount.umount_impl(Unmount::Final);
             return Err(err);
         }
         Ok((device, mount))
@@ -203,7 +229,7 @@ impl MountImpl {
         Ok(())
     }
 
-    pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
+    pub(crate) fn umount_impl(&mut self, how: Unmount) -> io::Result<()> {
         let mut state = self.shared.state.lock();
         match state.phase {
             Phase::Mounting => {
@@ -215,22 +241,20 @@ impl MountImpl {
             Phase::Mounted => {
                 state.phase = Phase::Unmounting;
                 drop(state);
-                let unmounted = match presence(&self.shared.mountpoint, &self.shared.source) {
-                    // Someone else unmounted it since the watcher last looked: what is
-                    // mounted there by now, if anything, is not this session's to unmount
-                    Presence::Gone => Ok(()),
-                    // The path names the other filesystem, which is what would be unmounted
-                    Presence::Covered => Err(nix::errno::Errno::EBUSY),
-                    Presence::Mounted => mount_table::unmount(&self.shared.mountpoint, false),
-                };
+                let shared = &self.shared;
+                // One that someone else unmounted since the watcher last looked is left
+                // alone, with whatever is mounted there by now
+                let ours = |mounted: &Mounted| shared.is_mounted_as(mounted);
+                let unmounted =
+                    mount_table::unmount_filesystem(&MacOs, &shared.mountpoint, Some(ours), how);
                 if let Err(err) = unmounted {
                     // Still mounted, and still served: the watcher ends the session once
                     // whoever holds it busy lets go and it is unmounted
-                    self.shared.set_phase(Phase::Mounted);
+                    shared.set_phase(Phase::Mounted);
                     return Err(io::Error::from(err));
                 }
-                self.shared.set_phase(Phase::Unmounted);
-                self.shared.service.stop();
+                shared.set_phase(Phase::Unmounted);
+                shared.service.stop();
             }
             Phase::Unmounting | Phase::Failed | Phase::Unmounted => {
                 drop(state);
@@ -278,7 +302,7 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
     loop {
         match state.phase {
             Phase::Mounted => {
-                if !is_mounted(&shared.mountpoint, &shared.source) {
+                if !shared.is_mounted() {
                     state.phase = Phase::Unmounted;
                     drop(state);
                     shared.changed.notify_all();
@@ -297,8 +321,9 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
 /// Undoes the mount, if it was made, where nothing is going to serve it: it was cancelled, or
 /// `mount_nfs` failed
 fn unmount_unserved(shared: &Shared) {
-    if presence(&shared.mountpoint, &shared.source) == Presence::Mounted {
-        let _ = mount_table::unmount(&shared.mountpoint, true);
+    // By force, as an orderly unmount would wait for a server that has stopped
+    if shared.presence() == Presence::Mounted {
+        let _ = MacOs.unmount(&shared.mountpoint, true);
     }
 }
 
@@ -318,7 +343,7 @@ fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
             Ok(None) => {}
             // Gone, but someone else was told how it ended, as when the process ignores
             // SIGCHLD: whether the filesystem is mounted is what there is to go by
-            Err(_) if is_mounted(&shared.mountpoint, &shared.source) => return Ok(()),
+            Err(_) if shared.is_mounted() => return Ok(()),
             Err(err) => return Err(format!("waiting for {MOUNT_NFS}: {err}")),
         }
         if !killed && shared.cancelled.load(Ordering::SeqCst) {
@@ -335,24 +360,4 @@ fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
         let _ = pipe.read_to_string(&mut stderr);
     }
     Err(format!("mount_nfs failed ({status}): {}", stderr.trim()))
-}
-
-/// Whether this NFS mount is still mounted
-fn is_mounted(mountpoint: &CStr, source: &str) -> bool {
-    presence(mountpoint, source) != Presence::Gone
-}
-
-/// What the mount table says of this NFS mount, which its server and export tell from every
-/// other. Asks nothing of the mount itself, which could block on the server
-fn presence(mountpoint: &CStr, source: &str) -> Presence {
-    let Some(mounts) = mount_table::mount_table() else {
-        // Assume it is there: unmounting what is gone is harmless, ending a live session not
-        return Presence::Mounted;
-    };
-    let ours = |mounted: &Mounted| {
-        mounted.fstype.as_c_str() == c"nfs"
-            && mounted.on.as_c_str() == mountpoint
-            && mounted.from.to_bytes() == source.as_bytes()
-    };
-    mount_table::presence(&mounts, mountpoint, ours)
 }

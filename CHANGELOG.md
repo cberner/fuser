@@ -66,6 +66,12 @@ Bug fixes:
   unmounted by its path, whatever was mounted there by then: another filesystem, if the
   session's own had been unmounted by someone else and its `BackgroundSession` was dropped
   later, or the one that the mount point was in, if the mount had not completed
+* macOS: a filesystem that is still in use is unmounted by force when its session is dropped,
+  by `BackgroundSession::umount_and_join()`, and when a session that has ended is torn down,
+  as after a panic in a `Filesystem` method. These gave up with `EBUSY`, which left the
+  filesystem mounted with nothing to serve it once the process had exited. Whatever is using
+  it fails from then on. `SessionUnmounter::unmount()` and `Session::unmount()` still leave a
+  filesystem in use mounted, and served
 * macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
   passed to macFUSE, which has no such options. `MountOption::AutoUnmount` is ignored with a
   warning, as nothing unmounts for a process that has exited there, and is no longer refused
