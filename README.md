@@ -98,8 +98,9 @@ A filesystem behaves differently there than on Linux, mostly for what macOS and 
 * Before macOS 27, FSKit does not tell the filesystem who made a request: `Request::uid()`,
   `gid()` and `pid()` are 0. On macOS 27, macFUSE 5.4.0 or later passes on the caller's user and
   group. So `SessionACL::RootAndOwner` keeps other users out on macOS 27 only, and lets every
-  user through before it. `SessionACL::Owner` is not enforced by fuser with this backend: the
-  volume is mounted without `allow_other`, and it is macFUSE's to keep other users out of.
+  user through before it. `SessionACL::Owner`, the default, is not enforced by fuser with this
+  backend: the volume is mounted without `allow_other`, and whether that keeps other users out
+  is up to macFUSE.
 * macFUSE speaks FUSE protocol 7.19, so a filesystem is sent none of the requests that later
   versions added. Its FSKit backend does not support the notification API yet, implements few of
   the mount options that its kernel extension does, and mounts read-only on macOS 26.4 or later

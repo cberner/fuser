@@ -590,14 +590,22 @@ pub(crate) fn real_mountpoint(mountpoint: &Path) -> io::Result<PathBuf> {
 ///
 /// macFUSE's FSKit backend says who makes a request on macOS 27 or later only: before that,
 /// every request reads as root's. A session that answered only its owner would refuse them
-/// all, so other users are left to macFUSE to keep out, which is told nothing of
-/// allow_other for such a session. One that answers root and its owner is mounted with
-/// allow_other, and is all that keeps other users out: of those it can tell from root
+/// all, so it filters nothing: whether other users reach its volume is up to macFUSE, which
+/// is told nothing of allow_other for such a session. One that answers root and its owner
+/// is mounted with allow_other, and is all that keeps other users out: of those it can tell
+/// from root
 pub(crate) fn filtered_acl(acl: crate::SessionACL) -> crate::SessionACL {
     use crate::SessionACL;
 
     match acl {
-        SessionACL::Owner => SessionACL::All,
+        SessionACL::Owner => {
+            log::warn!(
+                "macFUSE's FSKit backend does not say who makes a request before macOS 27, so \
+                 fuser does not enforce SessionACL::Owner: keeping other users out is left to \
+                 macFUSE"
+            );
+            SessionACL::All
+        }
         SessionACL::RootAndOwner => {
             log::warn!(
                 "SessionACL::RootAndOwner keeps other users out only where macFUSE's FSKit \

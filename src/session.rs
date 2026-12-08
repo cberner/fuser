@@ -102,8 +102,9 @@ pub enum SessionACL {
     /// Allow requests from the owning UID. This is FUSE's default mode of operation.
     ///
     /// With macFUSE's FSKit backend fuser does not check this itself, as it cannot tell the
-    /// owner's requests from others before macOS 27: the filesystem is mounted without
-    /// `allow_other`, and other users are macFUSE's to keep out.
+    /// owner's requests from others before macOS 27. The filesystem is mounted without
+    /// `allow_other`, and whether that keeps other users out is up to macFUSE: do not rely
+    /// on it there.
     #[default]
     Owner,
 }
