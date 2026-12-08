@@ -82,6 +82,7 @@ const TOOSMALL: u32 = 10005;
 const BADTYPE: u32 = 10007;
 const DENIED: u32 = 10010;
 const BAD_STATEID: u32 = 10025;
+const LOCKS_HELD: u32 = 10037;
 const NOFILEHANDLE: u32 = 10020;
 const BADXDR: u32 = 10036;
 const BADOWNER: u32 = 10039;
@@ -2973,7 +2974,10 @@ fn opens_and_locks() {
     test.put_fixed(&[9; 16]);
     let body = harness.ok(&[(OP_TEST_STATEID, test)]);
     assert_eq!(body, [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0x27, 0x29]);
-    assert_eq!(harness.status(&[(OP_FREE_STATEID, stateid.clone())]), 10037);
+    assert_eq!(
+        harness.status(&[(OP_FREE_STATEID, stateid.clone())]),
+        LOCKS_HELD
+    );
     harness.ok(&[
         (OP_PUTFH, opaque_args(&file)),
         (OP_CLOSE, close_args(&stateid)),
@@ -3150,6 +3154,72 @@ fn a_lock_that_fails_leaves_no_stateid() {
     ]);
     assert_eq!(kept(&harness), (0, 0));
     harness.finish();
+}
+
+/// As a file is closed, the macOS client frees the stateid it has for each lock-owner that
+/// asked for a lock through the open: all zeros where no LOCK of that owner succeeded, and
+/// one freed before where the owner outlived that
+#[test]
+fn a_stateid_that_names_no_state_is_freed_without_an_error() {
+    for filesystem_locks in [false, true] {
+        let mut harness = start(false);
+        let clientid = harness.start_session();
+        harness
+            .counters
+            .setlk
+            .store(filesystem_locks, Ordering::SeqCst);
+        let file = harness.make_file("file", 0o600);
+        let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 3, None, None));
+        assert_eq!(status, 0);
+        let lock = |owner: &[u8]| {
+            [
+                (OP_PUTFH, opaque_args(&file)),
+                (OP_LOCK, lock_args(&stateid, clientid, owner, 0, 100)),
+            ]
+        };
+        let free = |stateid: &[u8]| [(OP_FREE_STATEID, stateid.to_vec())];
+        let lock_stateid = harness.ok(&lock(b"locker"))[..16].to_vec();
+        // The first lock of another owner fails: one is in its way, which the filesystem may
+        // know of where the client does not
+        harness
+            .counters
+            .setlk_error
+            .store(libc::EAGAIN, Ordering::SeqCst);
+        assert_eq!(harness.status(&lock(b"refused")), DENIED);
+        harness.counters.setlk_error.store(0, Ordering::SeqCst);
+        harness.ok(&free(&ANONYMOUS_STATEID));
+        // A stateid that still has locks stays, where they are kept here. The filesystem's
+        // cannot be seen: they go with it
+        let freed = harness.status(&free(&lock_stateid));
+        if filesystem_locks {
+            assert_eq!(freed, 0);
+            assert_eq!(harness.counters.unlocked.lock().len(), 1);
+        } else {
+            assert_eq!(freed, LOCKS_HELD);
+            let unlock = args(|out| {
+                out.put_u32(2);
+                out.put_u32(0);
+                out.put_fixed(&lock_stateid);
+                out.put_u64(0);
+                out.put_u64(u64::MAX);
+            });
+            harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCKU, unlock)]);
+            harness.ok(&free(&lock_stateid));
+        }
+        let state = harness.nfs.state.lock();
+        assert_eq!((state.locks.len(), state.lock_owners.len()), (0, 0));
+        drop(state);
+        // Freed once more, it names nothing
+        harness.ok(&free(&lock_stateid));
+        // An open's is freed by CLOSE
+        assert_eq!(harness.status(&free(&stateid)), LOCKS_HELD);
+        harness.ok(&[
+            (OP_PUTFH, opaque_args(&file)),
+            (OP_CLOSE, close_args(&stateid)),
+        ]);
+        harness.ok(&free(&stateid));
+        harness.finish();
+    }
 }
 
 #[test]
