@@ -162,19 +162,30 @@ struct UmountOnDrop {
 
 impl UmountOnDrop {
     fn umount(&self) -> io::Result<()> {
-        if let Some(mount) = self.mount.lock().take() {
-            mount.umount()?;
-        }
-        Ok(())
+        try_umount(&self.mount)
     }
 }
 
 impl Drop for UmountOnDrop {
     fn drop(&mut self) {
-        if let Err(e) = self.umount() {
-            warn!("Failed to umount filesystem: {}", e);
+        // The last try
+        if let Some(mount) = self.mount.lock().take() {
+            if let Err(e) = mount.umount() {
+                warn!("Failed to umount filesystem: {}", e);
+            }
         }
     }
+}
+
+/// Unmounts a session's mount, unless that was done already. A mount that could not be
+/// unmounted is kept: for another try, and for the session's end
+fn try_umount(mount: &Mutex<Option<Mount>>) -> io::Result<()> {
+    let mut mount = mount.lock();
+    if let Some(mounted) = mount.as_mut() {
+        mounted.try_umount()?;
+        *mount = None;
+    }
+    Ok(())
 }
 
 /// The session data structure
@@ -600,6 +611,9 @@ impl<FS: Filesystem> Session<FS> {
     }
 
     /// Unmount the filesystem
+    ///
+    /// # Errors
+    /// The unmount's error if it failed: see [`SessionUnmounter::unmount()`].
     pub fn unmount(&mut self) -> io::Result<()> {
         self.mount.umount()
     }
@@ -629,11 +643,13 @@ pub struct SessionUnmounter {
 
 impl SessionUnmounter {
     /// Unmount the filesystem
+    ///
+    /// # Errors
+    /// The unmount's error if it failed, as it does with `EBUSY` for a filesystem in use
+    /// where unmounting is eager, as on macOS and the BSDs. The filesystem is then still
+    /// mounted and served, and this can be called again.
     pub fn unmount(&mut self) -> io::Result<()> {
-        if let Some(mount) = std::mem::take(&mut *self.mount.lock()) {
-            mount.umount()?;
-        }
-        Ok(())
+        try_umount(&self.mount)
     }
 }
 

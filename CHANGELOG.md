@@ -54,6 +54,10 @@ Bug fixes:
   unmounted. A mount that fails before then reports why, where it could report only that the
   connection had ended, and a failure that macFUSE gives no reason for no longer reads as
   "Resource temporarily unavailable"
+* `SessionUnmounter::unmount()` and `Session::unmount()` can be tried again after they fail, as
+  they do with `EBUSY` on macOS and the BSDs for a filesystem in use. The failed attempt gave
+  up the mount: another returned `Ok(())` without unmounting, and neither did the session
+  once it ended
 * macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
   passed to macFUSE, which has no such options. `MountOption::AutoUnmount` is ignored with a
   warning, as nothing unmounts for a process that has exited there, and is no longer refused

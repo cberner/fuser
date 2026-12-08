@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,11 +19,13 @@ use fuser::FileAttr;
 use fuser::FileHandle;
 use fuser::FileType;
 use fuser::Filesystem;
+use fuser::Generation;
 use fuser::INodeNo;
 use fuser::ReplyAttr;
 use fuser::ReplyEntry;
 use fuser::ReplyStatfs;
 use fuser::Request;
+use fuser::Session;
 
 const TTL: Duration = Duration::from_secs(1);
 /// Far longer than mounting or unmounting takes
@@ -31,40 +34,46 @@ const FINISHED_WITHIN: Duration = Duration::from_secs(60);
 /// that made it
 const SETTLE: Duration = Duration::from_secs(1);
 
-/// An empty root directory
-struct EmptyFs;
+fn attr(ino: u64, kind: FileType) -> FileAttr {
+    // SAFETY: neither can fail
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    FileAttr {
+        ino: INodeNo(ino),
+        size: 0,
+        blocks: 0,
+        atime: UNIX_EPOCH,
+        mtime: UNIX_EPOCH,
+        ctime: UNIX_EPOCH,
+        crtime: UNIX_EPOCH,
+        kind,
+        perm: 0o755,
+        nlink: 1,
+        uid,
+        gid,
+        rdev: 0,
+        flags: 0,
+        blksize: 512,
+    }
+}
 
-impl Filesystem for EmptyFs {
-    fn lookup(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: ReplyEntry) {
-        reply.error(Errno::ENOENT);
+/// A root holding one empty file, "file", which opens as files do by default
+struct OneFileFs;
+
+impl Filesystem for OneFileFs {
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        if parent == INodeNo::ROOT && name == "file" {
+            reply.entry(&TTL, &attr(2, FileType::RegularFile), Generation(0));
+        } else {
+            reply.error(Errno::ENOENT);
+        }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        if ino != INodeNo::ROOT {
-            return reply.error(Errno::ENOENT);
+        match ino.0 {
+            1 => reply.attr(&TTL, &attr(1, FileType::Directory)),
+            2 => reply.attr(&TTL, &attr(2, FileType::RegularFile)),
+            _ => reply.error(Errno::ENOENT),
         }
-        // SAFETY: neither can fail
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-        reply.attr(
-            &TTL,
-            &FileAttr {
-                ino,
-                size: 0,
-                blocks: 0,
-                atime: UNIX_EPOCH,
-                mtime: UNIX_EPOCH,
-                ctime: UNIX_EPOCH,
-                crtime: UNIX_EPOCH,
-                kind: FileType::Directory,
-                perm: 0o755,
-                nlink: 2,
-                uid,
-                gid,
-                rdev: 0,
-                flags: 0,
-                blksize: 512,
-            },
-        );
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
@@ -109,12 +118,12 @@ fn a_mount_that_fails_is_an_error() {
 
     let path = file.clone();
     let blocking = within(move || {
-        fuser::mount(EmptyFs, &path, &Config::default()).map_err(|err| err.to_string())
+        fuser::mount(OneFileFs, &path, &Config::default()).map_err(|err| err.to_string())
     });
     assert!(blocking.is_err(), "mount() on a file: {blocking:?}");
 
     let spawned = within(move || {
-        fuser::spawn_mount(EmptyFs, &file, &Config::default())
+        fuser::spawn_mount(OneFileFs, &file, &Config::default())
             .map(drop)
             .map_err(|err| err.to_string())
     });
@@ -125,11 +134,26 @@ fn a_mount_that_fails_is_an_error() {
 fn dropping_the_session_unmounts() {
     within(|| {
         let (_dir, mountpoint) = mountpoint();
-        let session = fuser::spawn_mount(EmptyFs, &mountpoint, &Config::default()).unwrap();
+        let session = fuser::spawn_mount(OneFileFs, &mountpoint, &Config::default()).unwrap();
         assert!(is_mounted(&mountpoint));
         drop(session);
         assert!(!is_mounted(&mountpoint));
     });
+}
+
+/// Waits for a mount made by a session that runs on another thread, which `returned` hears
+/// from when it ends
+fn wait_until_mounted(mountpoint: &Path, returned: &mpsc::Receiver<Result<(), String>>) {
+    let deadline = Instant::now() + FINISHED_WITHIN;
+    while !is_mounted(mountpoint) {
+        assert!(Instant::now() < deadline, "not mounted");
+        assert!(
+            returned.try_recv().is_err(),
+            "the session ended before anything was unmounted"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(SETTLE);
 }
 
 /// `mount()` returns, without an error, once someone else has unmounted the filesystem
@@ -139,18 +163,10 @@ fn mount_returns_once_unmounted() {
     let (sender, returned) = mpsc::channel();
     let path = mountpoint.clone();
     std::thread::spawn(move || {
-        sender.send(fuser::mount(EmptyFs, &path, &Config::default()).map_err(|err| err.to_string()))
+        sender
+            .send(fuser::mount(OneFileFs, &path, &Config::default()).map_err(|err| err.to_string()))
     });
-    let deadline = Instant::now() + FINISHED_WITHIN;
-    while !is_mounted(&mountpoint) {
-        assert!(Instant::now() < deadline, "not mounted");
-        assert!(
-            returned.try_recv().is_err(),
-            "mount() returned before anything was unmounted"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    std::thread::sleep(SETTLE);
+    wait_until_mounted(&mountpoint, &returned);
 
     let unmounted = Command::new("/sbin/umount")
         .arg(&mountpoint)
@@ -160,6 +176,40 @@ fn mount_returns_once_unmounted() {
     let returned = returned
         .recv_timeout(FINISHED_WITHIN)
         .expect("mount() did not return once unmounted");
+    assert_eq!(returned, Ok(()));
+    assert!(!is_mounted(&mountpoint));
+}
+
+/// Unmounting is eager here: a filesystem in use is not unmounted. It still can be once it
+/// no longer is, by the same `SessionUnmounter`, which ends the session
+#[test]
+fn a_filesystem_in_use_can_be_unmounted_later() {
+    let (_dir, mountpoint) = mountpoint();
+    let path = mountpoint.clone();
+    let mut session = within(move || Session::new(OneFileFs, &path, &Config::default()).unwrap());
+    let mut unmounter = session.unmount_callable();
+    let (sender, returned) = mpsc::channel();
+    std::thread::spawn(move || sender.send(session.run().map_err(|err| err.to_string())));
+    wait_until_mounted(&mountpoint, &returned);
+
+    let in_use = File::open(mountpoint.join("file")).unwrap();
+    let (refused, mut unmounter) = within(move || (unmounter.unmount(), unmounter));
+    assert!(refused.is_err(), "unmounted a filesystem in use");
+    assert!(is_mounted(&mountpoint));
+    assert!(returned.try_recv().is_err(), "the session ended");
+
+    drop(in_use);
+    within(move || {
+        // Others may look at a new volume for a moment, which also has it in use
+        let deadline = Instant::now() + FINISHED_WITHIN / 2;
+        while let Err(err) = unmounter.unmount() {
+            assert!(Instant::now() < deadline, "not unmounted: {err}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let returned = returned
+        .recv_timeout(FINISHED_WITHIN)
+        .expect("the session did not end once unmounted");
     assert_eq!(returned, Ok(()));
     assert!(!is_mounted(&mountpoint));
 }

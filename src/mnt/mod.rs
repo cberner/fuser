@@ -386,6 +386,20 @@ impl Mount {
             None => Ok(()),
         }
     }
+
+    /// Unmounts as `umount` does, but keeps a mount that could not be unmounted, such as
+    /// one in use where unmounting is eager: it can then be tried again, and is when the
+    /// mount is dropped
+    pub(crate) fn try_umount(&mut self) -> io::Result<()> {
+        if self.mount_impl.is_some() && self.should_unmount() {
+            info!("Unmounting {}", self.mount_point.display());
+            if let Some(mount) = &mut self.mount_impl {
+                mount.umount_impl()?;
+            }
+        }
+        self.mount_impl = None;
+        Ok(())
+    }
 }
 
 impl Drop for Mount {
