@@ -2,8 +2,6 @@
 //! session's slots.
 
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use super::super::fuse::PendingCall;
 use super::super::rpc::MAX_RECORD;
@@ -44,10 +42,6 @@ const SEQUENCE_RESULT: usize = 8 + 16 + 5 * 4;
 /// The smallest that a session's requests and replies may be limited to: less would not hold
 /// a COMPOUND of SEQUENCE and little else
 const SMALLEST_MESSAGE: u32 = 512;
-/// How long a retransmission waits for the request it repeats to be answered, before its
-/// client is told to ask again
-const RETRANSMISSION_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-
 /// What a COMPOUND without SEQUENCE may do, alone
 pub(super) const SESSIONLESS: &[u32] = &[
     OP_EXCHANGE_ID,
@@ -280,7 +274,12 @@ fn decode_callback(args: &mut Reader<'_>) -> Result {
 impl Nfs4 {
     /// SEQUENCE: takes the slot it names for a new request. A retransmission of the slot's
     /// last request is answered as that was, once it is answered, or not at all if its reply
-    /// was not kept. See [`Slot`] for what is taken for a new request
+    /// was not kept. See [`Slot`] for what is taken for a new request.
+    ///
+    /// A retransmission waits for as long as the request it repeats takes, rather than be
+    /// told to ask again with NFS4ERR_DELAY, as the protocol would have it: the macOS client
+    /// does not ask again in a session, but fails the call with EBADRPC. The wait ends with
+    /// the request, which the connection's end fails, or once another takes the slot
     pub(super) fn sequence(
         &self,
         args: &mut Reader<'_>,
@@ -295,7 +294,6 @@ impl Nfs4 {
         args.u32()?;
         let cache_reply = args.bool()?;
         let digest = context.request_digest;
-        let deadline = Instant::now() + RETRANSMISSION_WAIT;
         let mut waited = false;
         let mut state = self.state.lock();
         let highest_slot = loop {
@@ -325,14 +323,11 @@ impl Nfs4 {
             let is_last = sequence == slot.sequence && slot.used;
             let is_next = sequence == slot.sequence.wrapping_add(1);
             if is_last && digest == slot.digest {
-                // A retransmission, which waits a while for the request to be answered, as
-                // most soon are: its reply is then kept for it
+                // A retransmission, which waits for the request to be answered: its reply
+                // is then kept for it
                 if slot.busy {
                     slot.retransmitted = true;
-                    let timed_out = self.slot_changed.wait_until(&mut state, deadline);
-                    if timed_out.timed_out() {
-                        return Err(NFS4ERR_DELAY.into());
-                    }
+                    self.slot_changed.wait(&mut state);
                     waited = true;
                     continue;
                 }
@@ -587,6 +582,8 @@ impl Nfs4 {
             .sessions
             .remove(id)
             .ok_or(NFS4ERR_BADSESSION)?;
+        // A retransmission waiting on one of its slots has no session left to wait in
+        self.slot_changed.notify_all();
         Ok(())
     }
 
