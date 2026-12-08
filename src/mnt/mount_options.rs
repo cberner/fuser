@@ -33,7 +33,8 @@ pub enum MountOption {
     FSName(String),
     /// Set the filesystem subtype in mtab
     ///
-    /// The value may not contain NUL, comma, or backslash.
+    /// The value may not contain NUL, comma, or backslash. macOS has no subtypes, and ignores
+    /// it.
     Subtype(String),
     /// Allows passing an option which is not otherwise supported in these enums
     ///
@@ -81,7 +82,8 @@ pub enum MountOption {
     Atime,
     /// Don't update inode access time
     NoAtime,
-    /// All modifications to directories will be done synchronously
+    /// All modifications to directories will be done synchronously. macOS has no such option,
+    /// and ignores it with a warning
     DirSync,
     /// All I/O will be done synchronously
     Sync,
