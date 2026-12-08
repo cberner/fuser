@@ -156,6 +156,10 @@ pub(crate) struct Counters {
     /// Whether flushes are left unanswered likewise, until `answer_held_flushes`
     pub(crate) hold_flushes: AtomicBool,
     pub(crate) held_flushes: Mutex<Vec<ReplyEmpty>>,
+    /// Whether a flush takes a while, as one with data to write out does
+    pub(crate) slow_flushes: AtomicBool,
+    /// Each file handle that a flush was done with, and with `true` each one released
+    pub(crate) closes: Mutex<Vec<(u64, bool)>>,
     pub(crate) destroyed: AtomicBool,
     /// The file handles that were open when the filesystem was destroyed
     pub(crate) open_when_destroyed: AtomicU64,
@@ -710,7 +714,7 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
@@ -722,6 +726,10 @@ impl Filesystem for MemFs {
             self.counters.held_flushes.lock().push(reply);
             return;
         }
+        if self.counters.slow_flushes.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.counters.closes.lock().push((fh.0, false));
         let failing = &self.counters.failing_flushes;
         let fail = |left: u64| left.checked_sub(1);
         match failing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, fail) {
@@ -734,12 +742,13 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        self.counters.closes.lock().push((fh.0, true));
         self.counters.open.fetch_sub(1, Ordering::SeqCst);
         reply.ok();
     }
@@ -920,6 +929,10 @@ pub(crate) fn mount() -> TestMount {
 
 /// A mount whose filesystem asks INIT for `capabilities`, and answers the users `acl` admits
 pub(crate) fn mount_with(capabilities: InitFlags, acl: SessionACL) -> TestMount {
+    mount_session(capabilities, acl, Config::default())
+}
+
+fn mount_session(capabilities: InitFlags, acl: SessionACL, config: Config) -> TestMount {
     let transport = Arc::new(Transport::default());
     let fuse = Fuse::new(transport.clone(), test_user(), acl);
     let init = fuse.start_init().unwrap();
@@ -927,7 +940,7 @@ pub(crate) fn mount_with(capabilities: InitFlags, acl: SessionACL) -> TestMount 
     let device = Arc::new(DevFuse::from_transport(transport.clone()).unwrap());
     let mut fs = MemFs::new(counters.clone());
     fs.capabilities = capabilities;
-    let session = Session::from_channel(fs, Channel::new(device), acl, Config::default()).unwrap();
+    let session = Session::from_channel(fs, Channel::new(device), acl, config).unwrap();
     let background = session.spawn().unwrap();
     fuse.finish_init(&init).unwrap();
     TestMount {
@@ -1424,6 +1437,51 @@ fn a_session_ends_once_the_files_left_open_are_flushed_and_released() {
     assert!(!mounted.counters.destroyed.load(Ordering::SeqCst));
     mounted.counters.answer_held_flushes();
     mounted.finish();
+}
+
+/// Each event loop reads the connection from a thread of its own. On Linux only: a session is
+/// refused more than one elsewhere
+#[cfg(target_os = "linux")]
+#[test]
+fn several_event_loops_see_a_file_flushed_before_it_is_released() {
+    const FILES: usize = 16;
+    let config = Config {
+        n_threads: Some(4),
+        ..Config::default()
+    };
+    let mounted = mount_session(InitFlags::empty(), SessionACL::Owner, config);
+    let fuse = &mounted.fuse;
+    let counters = mounted.counters.clone();
+    counters.slow_flushes.store(true, Ordering::SeqCst);
+    let mut nodes = Vec::new();
+    for file in 0..FILES {
+        let name = format!("file{file}");
+        let (entry, opened) = fuse
+            .create_open(ROOT, name.as_bytes(), 0o644, true)
+            .unwrap();
+        fuse.close_file_no_wait(entry.nodeid, opened.unwrap());
+        nodes.push(entry.nodeid);
+    }
+    // No one request tells when the others are done, with several threads to read them
+    while mounted.open_handles() != 0 {
+        std::thread::yield_now();
+    }
+    // And as the connection closes: through handles that are kept until then
+    for node in &nodes {
+        fuse.write(*node, 0, b"hello").unwrap();
+    }
+    // Which checks that the filesystem was destroyed with every one of them released
+    mounted.finish();
+    let closes = counters.closes.lock();
+    for node in nodes {
+        // The filesystem's file handles are its node ids
+        let of_file: Vec<bool> = closes
+            .iter()
+            .filter(|(handle, _)| *handle == node)
+            .map(|(_, released)| *released)
+            .collect();
+        assert_eq!(of_file, [false, true, false, true], "node {node}");
+    }
 }
 
 #[test]
