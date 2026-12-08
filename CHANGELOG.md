@@ -57,6 +57,8 @@ Bug fixes:
   while its `BackgroundSession` is still held, as after a panic in a `Filesystem` method.
   macFUSE then knows that nothing serves the volume, where requests waited for a session that
   had gone
+* macOS: fix a panic of the session thread on a `setattr` whose `crtime`, `chgtime` or
+  `bkuptime` is before 1970. Only the one such `crtime` that macOS itself sends was handled
 * Fix a read of uninitialized memory when mounting through `fusermount`, reported by
   MemorySanitizer
 * Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`

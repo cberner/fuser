@@ -468,13 +468,10 @@ mod op {
                 // During certain operation, macOS use some helper that send request to the mountpoint with `crtime` set to 0xffffffff83da4f80.
                 // That value correspond to `-2_082_844_800u64` which is the difference between the date 1904-01-01 and 1970-01-01 because macOS epoch start at 1904 and not 1970.
                 // https://github.com/macfuse/macfuse/issues/1042
-                if self.arg.crtime == 0xffffffff83da4f80 {
+                if self.arg.crtime == -2_082_844_800 {
                     None
                 } else {
-                    Some(
-                        SystemTime::UNIX_EPOCH
-                            + std::time::Duration::new(self.arg.crtime, self.arg.crtimensec),
-                    )
+                    Some(system_time_from_time(self.arg.crtime, self.arg.crtimensec))
                 }
             } else {
                 None
@@ -485,10 +482,10 @@ mod op {
         pub(crate) fn chgtime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_CHGTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.chgtime, self.arg.chgtimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.chgtime,
+                    self.arg.chgtimensec,
+                ))
             } else {
                 None
             }
@@ -498,10 +495,10 @@ mod op {
         pub(crate) fn bkuptime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_BKUPTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.bkuptime, self.arg.bkuptimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.bkuptime,
+                    self.arg.bkuptimensec,
+                ))
             } else {
                 None
             }
@@ -2856,6 +2853,64 @@ mod tests {
             }
             _ => panic!("Unexpected request operation"),
         }
+    }
+
+    /// macFUSE sends these times as unsigned numbers, of which one before 1970 is too large
+    /// to add to the epoch
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn setattr_times_before_1970_are_decoded() {
+        use std::time::Duration;
+        use std::time::SystemTime;
+
+        use zerocopy::FromZeros;
+        use zerocopy::IntoBytes;
+
+        use crate::ll::flags::fattr_flags::FattrFlags;
+        use crate::ll::fuse_abi::fuse_setattr_in;
+
+        let valid =
+            FattrFlags::FATTR_CRTIME | FattrFlags::FATTR_CHGTIME | FattrFlags::FATTR_BKUPTIME;
+        let arg = fuse_setattr_in {
+            valid: valid.bits(),
+            // 1960
+            crtime: -315_619_200,
+            chgtime: -1,
+            chgtimensec: 500_000_000,
+            // 1904, where the times of HFS begin
+            bkuptime: -2_082_844_800,
+            ..fuse_setattr_in::new_zeroed()
+        };
+        let header = fuse_in_header {
+            len: (size_of::<fuse_in_header>() + size_of::<fuse_setattr_in>()) as u32,
+            opcode: fuse_opcode::FUSE_SETATTR as u32,
+            unique: 2,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        const { assert!(size_of::<fuse_in_header>() + size_of::<fuse_setattr_in>() == 168) };
+        let mut request = AlignedData([0u8; 168]);
+        request.0[..40].copy_from_slice(header.as_bytes());
+        request.0[40..].copy_from_slice(arg.as_bytes());
+        let request = AnyRequest::try_from(&request[..]).unwrap();
+        let Ok(Operation::SetAttr(setattr)) = request.operation() else {
+            panic!("Unexpected request operation");
+        };
+        let before_1970 = |duration| Some(SystemTime::UNIX_EPOCH - duration);
+        assert_eq!(
+            setattr.crtime(),
+            before_1970(Duration::from_secs(315_619_200))
+        );
+        assert_eq!(setattr.chgtime(), before_1970(Duration::from_millis(500)));
+        assert_eq!(
+            setattr.bkuptime(),
+            before_1970(Duration::from_secs(2_082_844_800))
+        );
+        // As logging the request does
+        assert!(setattr.to_string().starts_with("SETATTR"));
     }
 
     // 40 byte header + 8 byte fuse_syncfs_in, addressed to the root inode
