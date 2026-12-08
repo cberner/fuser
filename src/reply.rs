@@ -11,8 +11,6 @@ use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::os::fd::BorrowedFd;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::SystemTime;
 
 use log::error;
 use log::warn;
@@ -364,38 +362,6 @@ impl ReplyStatx {
     pub fn statx(self, ttl: &Duration, attr: &StatxAttr) {
         self.reply
             .send_ll(&ll::ResponseStruct::new_statx(ttl, attr));
-    }
-
-    /// Reply to a request with the given error code
-    pub fn error(self, err: Errno) {
-        self.reply.error(err);
-    }
-}
-
-///
-/// XTimes Reply
-///
-#[cfg(target_os = "macos")]
-#[derive(Debug)]
-pub struct ReplyXTimes {
-    reply: ReplyRaw,
-}
-
-#[cfg(target_os = "macos")]
-impl Reply for ReplyXTimes {
-    fn new(unique: ll::RequestId, sender: ReplySender) -> ReplyXTimes {
-        ReplyXTimes {
-            reply: Reply::new(unique, sender),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl ReplyXTimes {
-    /// Reply to a request with the given xtimes
-    pub fn xtimes(self, bkuptime: SystemTime, crtime: SystemTime) {
-        self.reply
-            .send_ll(&ll::ResponseStruct::new_xtimes(bkuptime, crtime))
     }
 
     /// Reply to a request with the given error code
@@ -1214,21 +1180,6 @@ mod test {
             blksize: 0xbb,
         };
         reply.attr(&ttl, &attr);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn reply_xtimes() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-            ],
-        });
-        let reply: ReplyXTimes = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        reply.xtimes(time, time);
     }
 
     #[test]

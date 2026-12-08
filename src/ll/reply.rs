@@ -135,20 +135,6 @@ impl ResponseStruct<abi::fuse_attr_out> {
     }
 }
 
-#[cfg(target_os = "macos")]
-impl ResponseStruct<abi::fuse_getxtimes_out> {
-    pub(crate) fn new_xtimes(bkuptime: SystemTime, crtime: SystemTime) -> Self {
-        let (bkuptime_secs, bkuptime_nanos) = time_from_system_time(&bkuptime);
-        let (crtime_secs, crtime_nanos) = time_from_system_time(&crtime);
-        ResponseStruct(abi::fuse_getxtimes_out {
-            bkuptime: bkuptime_secs as u64,
-            crtime: crtime_secs as u64,
-            bkuptimensec: bkuptime_nanos,
-            crtimensec: crtime_nanos,
-        })
-    }
-}
-
 impl ResponseStruct<abi::fuse_open_out> {
     pub(crate) fn new_open(fh: FileHandle, flags: FopenFlags, backing_id: u32) -> Self {
         ResponseStruct(abi::fuse_open_out {
@@ -801,22 +787,6 @@ mod test {
             blksize: 0xbb,
         };
         let r = ResponseStruct::new_attr(&ttl, &attr.into());
-        assert_eq!(
-            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
-            expected
-        );
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn reply_xtimes() {
-        let expected = vec![
-            0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-            0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00, 0x78, 0x56, 0x00, 0x00,
-        ];
-        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
-        let r = ResponseStruct::new_xtimes(time, time);
         assert_eq!(
             r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
             expected

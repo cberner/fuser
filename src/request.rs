@@ -645,22 +645,6 @@ impl<'a> RequestWithSender<'a> {
             ll::Operation::SetVolName(x) => {
                 filesystem.setvolname(self.request_header(), x.name(), self.reply());
             }
-            #[cfg(target_os = "macos")]
-            ll::Operation::GetXTimes(x) => {
-                filesystem.getxtimes(self.request_header(), x.nodeid(), self.reply());
-            }
-            #[cfg(target_os = "macos")]
-            ll::Operation::Exchange(x) => {
-                filesystem.exchange(
-                    self.request_header(),
-                    x.from().dir,
-                    x.from().name.as_ref(),
-                    x.to().dir,
-                    x.to().name.as_ref(),
-                    x.options(),
-                    self.reply(),
-                );
-            }
 
             ll::Operation::CuseInit(_) => {
                 // TODO: handle CUSE_INIT

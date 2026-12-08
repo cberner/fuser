@@ -23,8 +23,6 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use log::warn;
-#[cfg(target_os = "macos")]
-pub use reply::ReplyXTimes;
 #[cfg(feature = "serializable")]
 use serde::Deserialize;
 #[cfg(feature = "serializable")]
@@ -112,9 +110,8 @@ mod time;
 const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ.union(InitFlags::FUSE_BIG_WRITES);
 // TODO: Add FUSE_EXPORT_SUPPORT
 
-/// On macOS, we additionally support volume renames, xtimes and the extended rename
-/// operations. A filesystem that is case-insensitive requests
-/// `InitFlags::FUSE_CASE_INSENSITIVE` itself.
+/// On macOS, we additionally support volume renames and the extended rename operations. A
+/// filesystem that is case-insensitive requests `InitFlags::FUSE_CASE_INSENSITIVE` itself.
 ///
 /// `FUSE_RENAME_SWAP`/`FUSE_RENAME_EXCL` are requested so that `renamex_np(2)` flags reach
 /// `rename()`.
@@ -122,10 +119,10 @@ const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ.union(InitFlags::FUSE_B
 #[cfg(target_os = "macos")]
 const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ
     .union(InitFlags::FUSE_VOL_RENAME)
-    .union(InitFlags::FUSE_XTIMES)
     .union(InitFlags::FUSE_RENAME_SWAP)
     .union(InitFlags::FUSE_RENAME_EXCL);
-// TODO: Add FUSE_EXPORT_SUPPORT and FUSE_BIG_WRITES (requires ABI 7.10)
+// macFUSE offers neither FUSE_EXPORT_SUPPORT nor FUSE_BIG_WRITES; writes come in up to
+// `max_write` without the latter
 
 #[cfg_attr(target_os = "macos", expect(unused_variables))]
 fn default_init_flags(capabilities: InitFlags) -> InitFlags {
@@ -1485,33 +1482,6 @@ pub trait Filesystem: Send + Sync + 'static {
     #[cfg(target_os = "macos")]
     fn setvolname(&self, _req: &Request, name: &OsStr, reply: ReplyEmpty) {
         warn!("[Not Implemented] setvolname(name: {name:?})");
-        reply.error(Errno::ENOSYS);
-    }
-
-    /// macOS only (undocumented)
-    #[cfg(target_os = "macos")]
-    fn exchange(
-        &self,
-        _req: &Request,
-        parent: INodeNo,
-        name: &OsStr,
-        newparent: INodeNo,
-        newname: &OsStr,
-        options: u64,
-        reply: ReplyEmpty,
-    ) {
-        warn!(
-            "[Not Implemented] exchange(parent: {parent:#x?}, name: {name:?}, \
-            newparent: {newparent:#x?}, newname: {newname:?}, options: {options})"
-        );
-        reply.error(Errno::ENOSYS);
-    }
-
-    /// macOS only: Query extended times (`bkuptime` and `crtime`). Set `fuse_init_out.flags`
-    /// during init to `FUSE_XTIMES` to enable
-    #[cfg(target_os = "macos")]
-    fn getxtimes(&self, _req: &Request, ino: INodeNo, reply: ReplyXTimes) {
-        warn!("[Not Implemented] getxtimes(ino: {ino:#x?})");
         reply.error(Errno::ENOSYS);
     }
 }

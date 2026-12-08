@@ -173,10 +173,6 @@ pub(crate) enum fuse_opcode {
 
     #[cfg(target_os = "macos")]
     FUSE_SETVOLNAME = 61,
-    #[cfg(target_os = "macos")]
-    FUSE_GETXTIMES = 62,
-    #[cfg(target_os = "macos")]
-    FUSE_EXCHANGE = 63,
 
     CUSE_INIT = 4096,
 }
@@ -315,16 +311,6 @@ pub(crate) struct fuse_attr_out {
     pub(crate) attr: fuse_attr,
 }
 
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
-pub(crate) struct fuse_getxtimes_out {
-    pub(crate) bkuptime: u64,
-    pub(crate) crtime: u64,
-    pub(crate) bkuptimensec: u32,
-    pub(crate) crtimensec: u32,
-}
-
 #[repr(C)]
 #[derive(Debug, FromBytes, KnownLayout, Immutable)]
 #[cfg_attr(any(fuser_mount_impl = "nfs", test), derive(IntoBytes))]
@@ -367,15 +353,6 @@ pub(crate) struct fuse_rename2_in {
     pub(crate) newdir: u64,
     pub(crate) flags: u32,
     pub(crate) padding: u32,
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
-pub(crate) struct fuse_exchange_in {
-    pub(crate) olddir: u64,
-    pub(crate) newdir: u64,
-    pub(crate) options: u64,
 }
 
 #[repr(C)]
