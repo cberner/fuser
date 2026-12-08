@@ -1,16 +1,10 @@
 //! Main mount tests
 
-use std::convert::Infallible;
 use std::fmt::Write;
-use std::io;
-use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::bail;
 use tokio::process::Command;
-use tokio::task::JoinError;
-use tokio::task::JoinSet;
 
 use crate::ansi::green;
 use crate::canonical_temp_dir::CanonicalTempDir;
@@ -22,6 +16,7 @@ use crate::fuse_conf::fuse_conf_remove_user_allow_other;
 use crate::fuse_conf::fuse_conf_write_user_allow_other;
 use crate::fusermount::Fusermount;
 use crate::libfuse::Libfuse;
+use crate::mount_util::assert_all_threads_handle_requests;
 use crate::mount_util::assert_no_fuse_mount;
 use crate::mount_util::wait_for_fuse_mount;
 use crate::unmount::Unmount;
@@ -168,46 +163,8 @@ async fn run_test_inner(
         );
     }
 
-    // Check all threads handle requests.
     if n_threads != 1 {
-        let mut tasks = JoinSet::new();
-        for _ in 0..20 {
-            let hello_path = hello_path.clone();
-            tasks.spawn(async move {
-                loop {
-                    tokio::fs::read_to_string(&hello_path).await?;
-                }
-            });
-        }
-
-        let stats_per_thread = mount_dir.path().join("stats-per-thread");
-
-        let start = Instant::now();
-
-        let stats_per_thread = loop {
-            let stats_per_thread = tokio::fs::read_to_string(&stats_per_thread).await?;
-            let stats_per_thread: Vec<u64> = stats_per_thread
-                .lines()
-                .map(|l| l.parse().context("Failed to parse stats line"))
-                .collect::<anyhow::Result<_>>()?;
-            anyhow::ensure!(stats_per_thread.len() == n_threads);
-            if stats_per_thread.iter().all(|t| *t > 0) {
-                break stats_per_thread;
-            }
-
-            if start.elapsed() > Duration::from_secs(5) {
-                bail!("Not all threads handled requests in 5s; current stats: {stats_per_thread:?}")
-            }
-
-            match tasks.try_join_next() {
-                None => continue,
-                Some(Err::<_, JoinError>(e)) => return Err(e).context("Failed to join task"),
-                Some(Ok(Err::<_, io::Error>(e))) => return Err(e).context("Reader thread failed"),
-                Some(Ok(Ok::<Infallible, _>(x))) => match x {},
-            }
-        };
-
-        green!("OK multi-threaded tests passed: {stats_per_thread:?}");
+        assert_all_threads_handle_requests(mount_path, n_threads).await?;
     }
 
     kill_and_unmount(fuse_process, unmount, mount_path_str).await?;

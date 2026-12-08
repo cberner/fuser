@@ -1,14 +1,68 @@
 //! Utilities for reading and parsing mount output
 
+use std::convert::Infallible;
 use std::fmt;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context;
 use anyhow::bail;
+use tokio::task::JoinError;
+use tokio::task::JoinSet;
 
+use crate::ansi::green;
 use crate::command_utils::command_output;
+
+/// Reads hello.txt from the hello example mounted at `mountpoint` concurrently, until each of
+/// its `n_threads` event loop threads has handled a read
+pub(crate) async fn assert_all_threads_handle_requests(
+    mountpoint: &Path,
+    n_threads: usize,
+) -> anyhow::Result<()> {
+    let hello_path = mountpoint.join("hello.txt");
+    let mut tasks = JoinSet::new();
+    for _ in 0..20 {
+        let hello_path = hello_path.clone();
+        tasks.spawn(async move {
+            loop {
+                tokio::fs::read_to_string(&hello_path).await?;
+            }
+        });
+    }
+
+    let stats_per_thread = mountpoint.join("stats-per-thread");
+
+    let start = Instant::now();
+
+    let stats_per_thread = loop {
+        let stats_per_thread = tokio::fs::read_to_string(&stats_per_thread).await?;
+        let stats_per_thread: Vec<u64> = stats_per_thread
+            .lines()
+            .map(|l| l.parse().context("Failed to parse stats line"))
+            .collect::<anyhow::Result<_>>()?;
+        anyhow::ensure!(stats_per_thread.len() == n_threads);
+        if stats_per_thread.iter().all(|t| *t > 0) {
+            break stats_per_thread;
+        }
+
+        if start.elapsed() > Duration::from_secs(5) {
+            bail!("Not all threads handled requests in 5s; current stats: {stats_per_thread:?}")
+        }
+
+        match tasks.try_join_next() {
+            None => continue,
+            Some(Err::<_, JoinError>(e)) => return Err(e).context("Failed to join task"),
+            Some(Ok(Err::<_, io::Error>(e))) => return Err(e).context("Reader thread failed"),
+            Some(Ok(Ok::<Infallible, _>(x))) => match x {},
+        }
+    };
+
+    green!("OK multi-threaded tests passed: {stats_per_thread:?}");
+    Ok(())
+}
 
 /// A single entry from mount output.
 #[derive(Debug, PartialEq)]
