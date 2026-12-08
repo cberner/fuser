@@ -8,6 +8,9 @@ use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
@@ -31,8 +34,17 @@ const TTL: Duration = Duration::from_secs(1);
 /// Far longer than mounting or unmounting takes
 const FINISHED_WITHIN: Duration = Duration::from_secs(60);
 /// For what follows a mount's appearance in the mount table, such as the return of the call
-/// that made it
-const SETTLE: Duration = Duration::from_secs(1);
+/// that made it, which takes a fraction of a second
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// One test mounts at a time: what the system makes of a new volume, and how long it takes
+/// to, is not to depend on what the other tests have mounted
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    // Poisoned by a test that failed, which is no reason for the others to fail
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn attr(ino: u64, kind: FileType) -> FileAttr {
     // SAFETY: neither can fail
@@ -99,10 +111,31 @@ impl Filesystem for PanickingFs {
     }
 }
 
-/// A directory to mount on, by the path the mount table lists a mount on it by
-fn mountpoint() -> (tempfile::TempDir, PathBuf) {
+/// A directory to mount on. What a test that failed left mounted on it is unmounted before
+/// it goes, by force
+struct MountDir {
+    path: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for MountDir {
+    fn drop(&mut self) {
+        // Fails where nothing is mounted, as after a test that passed
+        let _ = Command::new("/sbin/umount")
+            .arg("-f")
+            .arg(&self.path)
+            .output();
+    }
+}
+
+/// A directory to mount on, and the path the mount table lists a mount on it by
+fn mountpoint() -> (MountDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap();
+    let dir = MountDir {
+        path: path.clone(),
+        _dir: dir,
+    };
     (dir, path)
 }
 
@@ -125,10 +158,11 @@ fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
         .expect("hung, or panicked")
 }
 
-/// Whichever of its steps a mount fails in, before the session runs or once it does, both
-/// ways of mounting say so
+/// Both ways of mounting return the error of a mount that fails: here for want of a
+/// directory to mount on
 #[test]
 fn a_mount_that_fails_is_an_error() {
+    let _alone = one_at_a_time();
     let dir = tempfile::tempdir().unwrap();
     // Not a directory, so nothing mounts on it
     let file = dir.path().join("file");
@@ -150,6 +184,7 @@ fn a_mount_that_fails_is_an_error() {
 
 #[test]
 fn dropping_the_session_unmounts() {
+    let _alone = one_at_a_time();
     within(|| {
         let (_dir, mountpoint) = mountpoint();
         let session = fuser::spawn_mount(OneFileFs, &mountpoint, &Config::default()).unwrap();
@@ -163,12 +198,12 @@ fn dropping_the_session_unmounts() {
 /// once the process has gone elsewhere
 #[test]
 fn a_relative_mount_point_is_resolved_when_mounting() {
-    let dir = tempfile::tempdir().unwrap();
-    let mountpoint = dir.path().canonicalize().unwrap().join("mnt");
-    std::fs::create_dir(&mountpoint).unwrap();
+    let _alone = one_at_a_time();
+    let (_dir, mountpoint) = mountpoint();
     // No other test here depends on the current directory: each names its paths in full
     std::env::set_current_dir(mountpoint.parent().unwrap()).unwrap();
-    let session = within(|| fuser::spawn_mount(OneFileFs, "mnt", &Config::default()).unwrap());
+    let name = PathBuf::from(mountpoint.file_name().unwrap());
+    let session = within(move || fuser::spawn_mount(OneFileFs, &name, &Config::default()).unwrap());
     assert!(is_mounted(&mountpoint));
     std::env::set_current_dir("/").unwrap();
     within(move || drop(session));
@@ -181,18 +216,24 @@ fn wait_until_mounted(mountpoint: &Path, returned: &mpsc::Receiver<Result<(), St
     let deadline = Instant::now() + FINISHED_WITHIN;
     while !is_mounted(mountpoint) {
         assert!(Instant::now() < deadline, "not mounted");
-        assert!(
-            returned.try_recv().is_err(),
-            "the session ended before anything was unmounted"
-        );
+        if let Ok(ended) = returned.try_recv() {
+            panic!("the session ended before it was mounted: {ended:?}");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(SETTLE);
 }
 
+/// Opens the file that every filesystem here has, which has the filesystem in use
+fn open_file(mountpoint: &Path) -> File {
+    let file = mountpoint.join("file");
+    within(move || File::open(file).unwrap())
+}
+
 /// `mount()` returns, without an error, once someone else has unmounted the filesystem
 #[test]
 fn mount_returns_once_unmounted() {
+    let _alone = one_at_a_time();
     let (_dir, mountpoint) = mountpoint();
     let (sender, returned) = mpsc::channel();
     let path = mountpoint.clone();
@@ -233,6 +274,7 @@ fn unmount_as_someone_else(mountpoint: &Path) {
 /// handle is dropped
 #[test]
 fn a_session_that_has_ended_leaves_what_was_mounted_since() {
+    let _alone = one_at_a_time();
     let (_dir, mountpoint) = mountpoint();
     let spawn = |mountpoint: &Path| {
         let mountpoint = mountpoint.to_owned();
@@ -254,6 +296,7 @@ fn a_session_that_has_ended_leaves_what_was_mounted_since() {
 /// no longer is, by the same `SessionUnmounter`, which ends the session
 #[test]
 fn a_filesystem_in_use_can_be_unmounted_later() {
+    let _alone = one_at_a_time();
     let (_dir, mountpoint) = mountpoint();
     let path = mountpoint.clone();
     let mut session = within(move || Session::new(OneFileFs, &path, &Config::default()).unwrap());
@@ -262,7 +305,7 @@ fn a_filesystem_in_use_can_be_unmounted_later() {
     std::thread::spawn(move || sender.send(session.run().map_err(|err| err.to_string())));
     wait_until_mounted(&mountpoint, &returned);
 
-    let in_use = File::open(mountpoint.join("file")).unwrap();
+    let in_use = open_file(&mountpoint);
     let (refused, mut unmounter) = within(move || (unmounter.unmount(), unmounter));
     assert!(refused.is_err(), "unmounted a filesystem in use");
     assert!(is_mounted(&mountpoint));
@@ -288,10 +331,11 @@ fn a_filesystem_in_use_can_be_unmounted_later() {
 /// unmounted all the same, which fails whatever its users do next
 #[test]
 fn dropping_the_session_unmounts_a_filesystem_in_use() {
+    let _alone = one_at_a_time();
     let (_dir, mountpoint) = mountpoint();
     let path = mountpoint.clone();
     let session = within(move || fuser::spawn_mount(OneFileFs, &path, &Config::default()).unwrap());
-    let in_use = File::open(mountpoint.join("file")).unwrap();
+    let in_use = open_file(&mountpoint);
     within(move || drop(session));
     assert!(!is_mounted(&mountpoint));
     drop(in_use);
@@ -301,6 +345,7 @@ fn dropping_the_session_unmounts_a_filesystem_in_use() {
 /// serves it no longer: what is asked of it fails, and it does not stay mounted, in use or not
 #[test]
 fn a_filesystem_whose_session_has_ended_does_not_stay_mounted() {
+    let _alone = one_at_a_time();
     let (_dir, mountpoint) = mountpoint();
     let (sender, returned) = mpsc::channel();
     let path = mountpoint.clone();
@@ -310,7 +355,7 @@ fn a_filesystem_whose_session_has_ended_does_not_stay_mounted() {
     });
     wait_until_mounted(&mountpoint, &returned);
 
-    let in_use = File::open(mountpoint.join("file")).unwrap();
+    let in_use = open_file(&mountpoint);
     let asked = mountpoint.join("panic");
     let answer = within(move || {
         std::fs::metadata(asked)

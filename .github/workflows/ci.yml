@@ -162,6 +162,7 @@ jobs:
         run: ./tests/macos_enable_fskit.sh
 
       - name: Mount tests (FSKit)
+        timeout-minutes: 10
         run: |
           cargo run -p fuser-tests -- macos-mount
           cargo test --test macos_mount_ready --test macos_mount_lifecycle
