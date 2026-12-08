@@ -1,3 +1,6 @@
+use std::fs::Permissions;
+use std::fs::set_permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::chown;
 use std::path::Path;
 use std::path::PathBuf;
@@ -21,6 +24,23 @@ impl CanonicalTempDir {
     /// Creates a new temporary directory and canonicalizes its path.
     pub(crate) fn new() -> anyhow::Result<Self> {
         let temp_dir = TempDir::new().context("Failed to create temporary directory")?;
+        let path = temp_dir
+            .path()
+            .canonicalize()
+            .context("Failed to canonicalize temporary directory path")?;
+        Ok(Self {
+            _temp_dir: temp_dir,
+            path,
+        })
+    }
+
+    /// Creates a new temporary directory that every user can enter, and canonicalizes its path.
+    ///
+    /// It is in /tmp: on macOS the default temporary directory is its user's alone.
+    pub(crate) fn for_all_users() -> anyhow::Result<Self> {
+        let temp_dir = TempDir::new_in("/tmp").context("Failed to create temporary directory")?;
+        set_permissions(temp_dir.path(), Permissions::from_mode(0o755))
+            .context("Failed to chmod temporary directory")?;
         let path = temp_dir
             .path()
             .canonicalize()

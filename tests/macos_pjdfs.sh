@@ -63,6 +63,9 @@ if [ "${FUSER_FEATURES:-}" = "experimental-macos-nfs" ]; then
 else
   LIMIT_SKIP="$LIMIT_TESTS/0[23]\.t$"
 fi
+# macOS 27 itself fails an rmdir of ".." with EINVAL, before either backend's filesystem is
+# asked. rmdir/12.t wants ENOTEMPTY or EEXIST, as macOS 26 gave
+OS_SKIP='/rmdir/12\.t$'
 
 set +e
 cd ${DIR}
@@ -128,10 +131,10 @@ EXCLUDED=(
 EXCLUDED_RE="($(IFS='|'; echo "${EXCLUDED[*]}" | sed 's/\./\\./g'))$"
 if [ -n "$EXCLUDED_RUN" ]; then
   find $PJDFS_TMP_DIR/pjdfstest/tests -name '*.t' | grep -E "$EXCLUDED_RE" \
-  | grep -v -E "$LIMIT_SKIP" | sort | xargs sudo prove -f | tee /tmp/pjdfs.log
+  | grep -v -E "$LIMIT_SKIP|$OS_SKIP" | sort | xargs sudo prove -f | tee /tmp/pjdfs.log
 else
   find $PJDFS_TMP_DIR/pjdfstest/tests -name '*.t' | grep -v -E "$EXCLUDED_RE" \
-  | grep -v -E "$LIMIT_SKIP" | xargs prove -f | tee /tmp/pjdfs.log
+  | grep -v -E "$LIMIT_SKIP|$OS_SKIP" | xargs prove -f | tee /tmp/pjdfs.log
 fi
 export PJDFS_EXIT_STATUS=$?
 echo "Total failed:"

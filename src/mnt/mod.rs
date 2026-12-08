@@ -286,6 +286,8 @@ impl Mount {
         // Checked here, rather than in Session, so that every formatting of an option
         // value below can rely on it
         check_option_values(options)?;
+        #[cfg(fuser_macfuse_fskit)]
+        mfmount::check_caller_ids(acl)?;
 
         #[cfg(fuser_mount_impl = "pure-rust")]
         let (dev_fuse, mount_impl) = {

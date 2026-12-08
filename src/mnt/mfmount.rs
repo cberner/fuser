@@ -401,6 +401,70 @@ pub(crate) fn fskit_options(
     Ok(args.join(","))
 }
 
+/// Whose requests a session answers, of the users that it was asked to answer.
+///
+/// macFUSE makes requests of its own, such as the STATFS that it mounts with, and they read as
+/// root's. A session cannot tell them from a root user's, so one for its owner answers root
+/// too. It is mounted without allow_other all the same, which leaves it to macFUSE whether
+/// root reaches the volume
+pub(crate) fn filtered_acl(acl: crate::SessionACL) -> crate::SessionACL {
+    match acl {
+        crate::SessionACL::Owner => crate::SessionACL::RootAndOwner,
+        acl => acl,
+    }
+}
+
+/// Refuses a session that tells users apart where macFUSE does not say who makes a request.
+///
+/// macFUSE's FSKit backend passes on the caller's user and group ids on macOS 27 or later only.
+/// Before that every request reads as root's: a session for its owner would refuse them all,
+/// and one for root and its owner would refuse none
+pub(crate) fn check_caller_ids(acl: crate::SessionACL) -> io::Result<()> {
+    caller_ids_known(acl, macos_version().as_deref())
+}
+
+fn caller_ids_known(acl: crate::SessionACL, macos_version: Option<&str>) -> io::Result<()> {
+    // A version that cannot be read is not held against the session
+    let Some(version) = macos_version else {
+        return Ok(());
+    };
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse().ok());
+    if acl == crate::SessionACL::All || major.is_none_or(|major: u32| major >= 27) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "SessionACL::{acl:?} needs macOS 27 or later, where macFUSE's FSKit backend says who \
+             makes a request: this is macOS {version}, which only SessionACL::All can be mounted on"
+        ),
+    ))
+}
+
+/// The version of macOS, such as "27.0.1"
+fn macos_version() -> Option<String> {
+    let mut version = [0u8; 32];
+    let mut len = version.len();
+    // SAFETY: the name is NUL-terminated, and no more than len bytes of version are written
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            version.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    let version = CStr::from_bytes_until_nul(&version[..len]).ok()?;
+    Some(version.to_str().ok()?.to_owned())
+}
+
 #[cfg(test)]
 mod test {
     use super::fskit_options;
@@ -444,5 +508,34 @@ mod test {
         let kernel = [MountOption::CUSTOM("backend=vfs".to_owned())];
         let err = fskit_options(&kernel, SessionACL::Owner).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    /// macFUSE's own requests read as root's, and must be answered
+    #[test]
+    fn a_session_for_its_owner_answers_root_too() {
+        use super::filtered_acl;
+
+        assert_eq!(filtered_acl(SessionACL::Owner), SessionACL::RootAndOwner);
+        assert_eq!(
+            filtered_acl(SessionACL::RootAndOwner),
+            SessionACL::RootAndOwner
+        );
+        assert_eq!(filtered_acl(SessionACL::All), SessionACL::All);
+    }
+
+    /// Before macOS 27 every request reads as root's, whoever makes it
+    #[test]
+    fn telling_users_apart_needs_macos_27() {
+        use super::caller_ids_known;
+
+        for acl in [SessionACL::Owner, SessionACL::RootAndOwner] {
+            let err = caller_ids_known(acl, Some("26.7.1")).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+            assert!(err.to_string().contains("macOS 26.7.1"), "{err}");
+            for version in [Some("27.0"), Some("27.0.1"), Some("28.1"), None] {
+                assert!(caller_ids_known(acl, version).is_ok(), "{version:?}");
+            }
+        }
+        assert!(caller_ids_known(SessionACL::All, Some("15.4")).is_ok());
     }
 }
