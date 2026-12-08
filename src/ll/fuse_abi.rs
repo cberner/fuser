@@ -388,12 +388,14 @@ pub(crate) struct fuse_setattr_in {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) unused5: u32,
+    // NOTE: these three are defined as u64 in macFUSE's fuse_kernel.h. They are treated as
+    // signed, as the times above are: each is a timespec's tv_sec, negative before 1970
     #[cfg(target_os = "macos")]
-    pub(crate) bkuptime: u64,
+    pub(crate) bkuptime: i64,
     #[cfg(target_os = "macos")]
-    pub(crate) chgtime: u64,
+    pub(crate) chgtime: i64,
     #[cfg(target_os = "macos")]
-    pub(crate) crtime: u64,
+    pub(crate) crtime: i64,
     #[cfg(target_os = "macos")]
     pub(crate) bkuptimensec: u32,
     #[cfg(target_os = "macos")]
