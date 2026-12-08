@@ -106,13 +106,18 @@ pub(super) const NFS4ERR_NOT_ONLY_OP: Status = Status(10081);
 pub(super) const NFS4ERR_WRONG_TYPE: Status = Status(10083);
 
 impl Status {
-    /// The status for an errno. NFSv4 has one for most of what a filesystem would reply; the
-    /// rest become NFS4ERR_IO
+    /// The status for an errno. NFSv4 has one for most of what a filesystem would reply.
+    ///
+    /// The macOS client hands a status below NFS4ERR_BADHANDLE to its caller as the errno of
+    /// that number, and makes EIO of those above it that it does not act on, NFS4ERR_NOTSUPP
+    /// and NFS4ERR_SYMLINK among them. So an errno that only says what went wrong is sent as
+    /// it is, though that is no nfsstat4. The rest become NFS4ERR_IO, as do those that client
+    /// would act on itself: what fails with EAGAIN or ETIMEDOUT, for one, it tries again
     pub(super) fn of_errno(errno: i32) -> Self {
         match errno {
             libc::EPERM => NFS4ERR_PERM,
             libc::ENOENT => NFS4ERR_NOENT,
-            libc::ENXIO | libc::ENODEV => NFS4ERR_NXIO,
+            libc::ENXIO => NFS4ERR_NXIO,
             libc::EACCES => NFS4ERR_ACCESS,
             libc::EEXIST => NFS4ERR_EXIST,
             libc::EXDEV => NFS4ERR_XDEV,
@@ -127,11 +132,27 @@ impl Status {
             libc::ENOTEMPTY => NFS4ERR_NOTEMPTY,
             libc::EDQUOT => NFS4ERR_DQUOT,
             libc::ESTALE => NFS4ERR_STALE,
-            libc::ELOOP => NFS4ERR_SYMLINK,
-            libc::ENOSYS | libc::ENOTSUP => NFS4ERR_NOTSUPP,
-            // The same number elsewhere
+            libc::E2BIG
+            | libc::EBADF
+            | libc::EDEADLK
+            | libc::EBUSY
+            | libc::ENODEV
+            | libc::ENFILE
+            | libc::EMFILE
+            | libc::ENOTTY
+            | libc::ETXTBSY
+            | libc::ESPIPE
+            | libc::ERANGE
+            | libc::ELOOP
+            | libc::ENOLCK
+            | libc::ENOSYS
+            | libc::ENOTSUP
+            | libc::EOVERFLOW
+            | libc::EILSEQ
+            | libc::ECANCELED => Status(errno as u32),
+            // The same number as ENOTSUP elsewhere
             #[cfg(target_os = "macos")]
-            libc::EOPNOTSUPP => NFS4ERR_NOTSUPP,
+            libc::EOPNOTSUPP => Status(errno as u32),
             _ => NFS4ERR_IO,
         }
     }
