@@ -176,6 +176,22 @@ fn dropping_the_session_unmounts() {
     });
 }
 
+/// A mount point named relative to the current directory is that directory's, and still is
+/// once the process has gone elsewhere
+#[test]
+fn a_relative_mount_point_is_resolved_when_mounting() {
+    let _alone = one_at_a_time();
+    let (_dir, mountpoint) = mountpoint();
+    // No other test here depends on the current directory: each names its paths in full
+    std::env::set_current_dir(mountpoint.parent().unwrap()).unwrap();
+    let name = PathBuf::from(mountpoint.file_name().unwrap());
+    let session = within(move || fuser::spawn_mount(OneFileFs, &name, &Config::default()).unwrap());
+    assert!(is_mounted(&mountpoint));
+    std::env::set_current_dir("/").unwrap();
+    within(move || drop(session));
+    assert!(!is_mounted(&mountpoint));
+}
+
 /// Waits for a mount made by a session that runs on another thread, which `returned` hears
 /// from when it ends
 fn wait_until_mounted(mountpoint: &Path, returned: &mpsc::Receiver<Result<(), String>>) {

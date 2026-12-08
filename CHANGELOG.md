@@ -67,6 +67,10 @@ Bug fixes:
   they do with `EBUSY` on macOS and the BSDs for a filesystem in use. The failed attempt gave
   up the mount: another returned `Ok(())` without unmounting, and neither did the session
   once it ended
+* macOS: a mount point is resolved to its absolute path, without symbolic links, before
+  macFUSE is asked to mount on it. A relative one was passed on as it was, to a service of
+  macFUSE's that has another working directory, and the filesystem was later unmounted by
+  whatever that path named in the directory the process was in by then
 * macOS: the connection to macFUSE is closed as soon as the session's event loop has ended, also
   while its `BackgroundSession` is still held, as after a panic in a `Filesystem` method.
   macFUSE then knows that nothing serves the volume, where requests waited for a session that
