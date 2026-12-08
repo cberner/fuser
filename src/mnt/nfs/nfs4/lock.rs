@@ -381,9 +381,17 @@ impl Nfs4 {
         Ok(())
     }
 
-    /// FREE_STATEID, of a lock-owner's stateid
+    /// FREE_STATEID, of a lock-owner's stateid.
+    ///
+    /// One that names no state is no error, as nothing is left to free. As a file is closed,
+    /// the macOS client frees what it has for each lock-owner that asked for a lock through
+    /// the open: the anonymous stateid, where no LOCK of that owner succeeded. Told
+    /// NFS4ERR_BAD_STATEID, it recovers the state of the whole mount, which the close waits
+    /// for and holds up
     pub(super) fn free_stateid(&self, args: &mut Reader<'_>, context: &Context) -> Result {
-        let id = context.regular_stateid(args)?;
+        let Some(id) = context.stateid(args)? else {
+            return Ok(());
+        };
         // The filesystem's locks cannot be seen to answer NFS4ERR_LOCKS_HELD: the lock-owner's
         // go with its stateid, rather than be left with no way to drop them
         if !self.local_locks.load(Ordering::Relaxed) {
@@ -400,14 +408,13 @@ impl Nfs4 {
         if has_locks {
             return Err(NFS4ERR_LOCKS_HELD.into());
         }
-        let removed = state.locks.remove(&id);
-        state.remove_unused_lock_owners();
-        match removed {
-            Some(_) => Ok(()),
+        if state.locks.remove(&id).is_some() {
+            state.remove_unused_lock_owners();
+        } else if state.opens.contains_key(&id) {
             // An open's is freed by CLOSE
-            None if state.opens.contains_key(&id) => Err(NFS4ERR_LOCKS_HELD.into()),
-            None => Err(NFS4ERR_BAD_STATEID.into()),
+            return Err(NFS4ERR_LOCKS_HELD.into());
         }
+        Ok(())
     }
 
     /// Drops the locks that lock-owners took through an open, as a descriptor's go when it is
