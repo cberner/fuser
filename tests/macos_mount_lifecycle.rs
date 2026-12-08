@@ -4,6 +4,7 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -27,6 +28,7 @@ use fuser::ReplyAttr;
 use fuser::ReplyEntry;
 use fuser::ReplyStatfs;
 use fuser::Request;
+use fuser::Session;
 
 const TTL: Duration = Duration::from_secs(1);
 /// Far longer than mounting or unmounting takes
@@ -188,6 +190,12 @@ fn wait_until_mounted(mountpoint: &Path, returned: &mpsc::Receiver<Result<(), St
     std::thread::sleep(SETTLE);
 }
 
+/// Opens the file that every filesystem here has, which has the filesystem in use
+fn open_file(mountpoint: &Path) -> File {
+    let file = mountpoint.join("file");
+    within(move || File::open(file).unwrap())
+}
+
 /// `mount()` returns, without an error, once someone else has unmounted the filesystem
 #[test]
 fn mount_returns_once_unmounted() {
@@ -225,4 +233,39 @@ fn unmount_as_someone_else(mountpoint: &Path) {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!is_mounted(mountpoint));
+}
+
+/// Unmounting is eager here: a filesystem in use is not unmounted. It still can be once it
+/// no longer is, by the same `SessionUnmounter`, which ends the session
+#[test]
+fn a_filesystem_in_use_can_be_unmounted_later() {
+    let _alone = one_at_a_time();
+    let (_dir, mountpoint) = mountpoint();
+    let path = mountpoint.clone();
+    let mut session = within(move || Session::new(OneFileFs, &path, &Config::default()).unwrap());
+    let mut unmounter = session.unmount_callable();
+    let (sender, returned) = mpsc::channel();
+    std::thread::spawn(move || sender.send(session.run().map_err(|err| err.to_string())));
+    wait_until_mounted(&mountpoint, &returned);
+
+    let in_use = open_file(&mountpoint);
+    let (refused, mut unmounter) = within(move || (unmounter.unmount(), unmounter));
+    assert!(refused.is_err(), "unmounted a filesystem in use");
+    assert!(is_mounted(&mountpoint));
+    assert!(returned.try_recv().is_err(), "the session ended");
+
+    drop(in_use);
+    within(move || {
+        // Others may look at a new volume for a moment, which also has it in use
+        let deadline = Instant::now() + FINISHED_WITHIN / 2;
+        while let Err(err) = unmounter.unmount() {
+            assert!(Instant::now() < deadline, "not unmounted: {err}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let returned = returned
+        .recv_timeout(FINISHED_WITHIN)
+        .expect("the session did not end once unmounted");
+    assert_eq!(returned, Ok(()));
+    assert!(!is_mounted(&mountpoint));
 }
