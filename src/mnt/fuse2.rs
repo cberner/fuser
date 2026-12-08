@@ -58,7 +58,8 @@ impl MountImpl {
         })
     }
 
-    /// Waits for the FSKit mount to complete, which needs the session to be running
+    /// Waits for the FSKit mount to complete, which needs the session to be running. Once
+    /// the session has ended, this is what became of the mount: it cannot complete then
     #[cfg(fuser_macfuse_fskit)]
     pub(crate) fn wait_mounted(&self) -> io::Result<()> {
         /// As long as `mount_nfs` is given in the NFS backend: macFUSE may have to start its

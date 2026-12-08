@@ -351,7 +351,8 @@ impl<FS: Filesystem> Session<FS> {
         let Session {
             filesystem,
             ch,
-            mount: _do_not_umount_yet,
+            // Not unmounted until this returns
+            mount,
             allowed,
             session_owner,
             proto_version,
@@ -434,7 +435,14 @@ impl<FS: Filesystem> Session<FS> {
         // reference to it, normally here
         filesystem.destroy();
 
-        reply
+        // A mount that completes in the background ends the session when it fails. Why it
+        // failed is then what to report, rather than the end of the connection that the
+        // event loop saw
+        let mounted = match &*mount.mount.lock() {
+            Some(mount) => mount.outcome(),
+            None => Ok(()),
+        };
+        mounted.and(reply)
     }
 
     fn handshake(&mut self) -> io::Result<()> {

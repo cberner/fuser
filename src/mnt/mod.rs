@@ -328,6 +328,18 @@ impl Mount {
         }
     }
 
+    /// Asked once the session has ended: the error of a mount that failed in the
+    /// background, which is then what ended the session
+    pub(crate) fn outcome(&self) -> io::Result<()> {
+        match &self.mount_impl {
+            #[cfg(fuser_mount_impl = "nfs")]
+            Some(MountImpl::Nfs(mount)) => mount.outcome(),
+            #[cfg(fuser_macfuse_fskit)]
+            Some(MountImpl::Fuse2(mount)) => mount.wait_mounted(),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether teardown should unmount the mountpoint: only if our kernel connection
     /// is still alive. If it is dead (POLLERR on the FUSE device fd), the filesystem
     /// was either unmounted externally (issue #658) or the connection was aborted,

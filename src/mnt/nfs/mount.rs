@@ -192,6 +192,14 @@ impl MountImpl {
         Ok(())
     }
 
+    /// Why `mount_nfs` failed, if it has: the session is ended with an error when it does
+    pub(crate) fn outcome(&self) -> io::Result<()> {
+        if self.shared.phase() == Phase::Failed {
+            return Err(self.error());
+        }
+        Ok(())
+    }
+
     pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
         let mut state = self.shared.state.lock();
         match state.phase {

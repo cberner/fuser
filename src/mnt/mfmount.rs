@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 
 use nix::errno::Errno;
 
@@ -27,9 +28,12 @@ const FRAMEWORK_PATH: &CStr =
 /// The mount option that selects macFUSE's FSKit backend, which fuser always mounts with
 pub(crate) const FSKIT_BACKEND_OPTION: &str = "backend=fskit";
 
+/// How long MFMount() is given to return once the channel has ended, which it does at once
+/// when its own failure is what ended it
+const ENDED_WAIT: Duration = Duration::from_secs(5);
+
 type MFTypeRef = *mut c_void;
 
-type RetainFn = unsafe extern "C" fn(MFTypeRef) -> MFTypeRef;
 type ReleaseFn = unsafe extern "C" fn(MFTypeRef);
 type GetBodyBuffersFn = unsafe extern "C" fn(MFTypeRef, *mut *const libc::iovec) -> isize;
 type ChannelCreateFn = unsafe extern "C" fn() -> MFTypeRef;
@@ -41,7 +45,6 @@ type ChannelCloseFn = unsafe extern "C" fn(MFTypeRef) -> bool;
 type MountFn = unsafe extern "C" fn(MFTypeRef, *const c_char, *const c_char, bool) -> i32;
 
 struct Api {
-    retain: RetainFn,
     release: ReleaseFn,
     message_get_body_buffers: GetBodyBuffersFn,
     channel_create: ChannelCreateFn,
@@ -85,7 +88,6 @@ fn load() -> Result<Api, String> {
         }};
     }
     Ok(Api {
-        retain: symbol!("MFRetain", RetainFn),
         release: symbol!("MFRelease", ReleaseFn),
         message_get_body_buffers: symbol!("MFMessageGetBodyBuffers", GetBodyBuffersFn),
         channel_create: symbol!("MFChannelCreate", ChannelCreateFn),
@@ -137,6 +139,11 @@ impl ChannelRef {
             unsafe { (api.channel_close)(self.as_ptr()) };
         }
     }
+
+    /// Whether this process closed the channel: its session has ended, or was never to run
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for ChannelRef {
@@ -176,31 +183,36 @@ impl MfChannel {
 
         // The mount thread holds its own reference, as the session may end before MFMount()
         // returns
-        // SAFETY: the channel is valid
-        let retained = SendPtr(unsafe { (api.retain)(channel.channel.as_ptr()) });
+        let mounting = Arc::clone(&channel.channel);
         let mountpoint = mountpoint.to_owned();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("fuser-mfmount".to_owned())
             .spawn(move || {
-                let retained = retained;
                 log::debug!("MFMount({mountpoint:?}, {options:?})");
                 // quiet: report failures through the result rather than dialogs
                 // SAFETY: all pointers are valid for the duration of the call
-                let result =
-                    unsafe { (api.mount)(retained.0, mountpoint.as_ptr(), options.as_ptr(), true) };
+                let result = unsafe {
+                    (api.mount)(
+                        mounting.as_ptr(),
+                        mountpoint.as_ptr(),
+                        options.as_ptr(),
+                        true,
+                    )
+                };
                 let result = mount_result(result);
-                if let Err(err) = &result {
-                    log::error!("{err}");
+                match &result {
+                    Ok(()) => log::debug!("MFMount() succeeded"),
+                    Err(err) => log::error!("{err}"),
+                }
+                let failed = result.is_err();
+                // Sent before anyone is woken, so that whoever wakes finds the reason
+                let _ = tx.send(result);
+                if failed {
                     // Wake the wait below, or a session waiting for requests
                     // SAFETY: the channel is valid
-                    unsafe { (api.channel_interrupt)(retained.0) };
-                } else {
-                    log::debug!("MFMount() succeeded");
+                    unsafe { (api.channel_interrupt)(mounting.as_ptr()) };
                 }
-                let _ = tx.send(result);
-                // SAFETY: balances the retain above
-                unsafe { (api.release)(retained.0) };
             })?;
 
         loop {
@@ -224,7 +236,13 @@ impl MfChannel {
                 return Ok((channel, pending));
             }
             if ready < 0 && Errno::last() != Errno::EINTR {
-                return Err(io::Error::last_os_error());
+                let ended = io::Error::last_os_error();
+                // An MFMount() that fails closes the channel, which is what ends this wait,
+                // before it returns with the reason: that is what to report
+                return Err(match rx.recv_timeout(ENDED_WAIT) {
+                    Ok(Err(reason)) => reason,
+                    _ => ended,
+                });
             }
         }
     }
@@ -289,11 +307,6 @@ impl MfChannel {
     }
 }
 
-struct SendPtr(MFTypeRef);
-
-// SAFETY: MFMount objects may be used from any thread
-unsafe impl Send for SendPtr {}
-
 /// MFMount()'s result, which comes once the session has answered the volume's first requests
 #[derive(Debug)]
 pub(crate) struct PendingMount {
@@ -317,27 +330,54 @@ impl PendingMount {
     }
 
     /// Waits, for at most `timeout`, for MFMount() to return: the volume is then reachable at
-    /// the mount point, or failed to mount. The session must be running meanwhile. Once it
-    /// has returned, this returns `Ok` at once
+    /// the mount point, or failed to mount. The session must be running meanwhile: once it
+    /// has ended the mount can only fail, and is given no longer than `ENDED_WAIT` to. Once
+    /// MFMount() has returned, this returns `Ok` at once
     pub(crate) fn wait(&self, timeout: Duration) -> io::Result<()> {
         let mut receiver = self.result.lock();
         let Some(pending) = receiver.as_ref() else {
             return Ok(());
         };
-        let result = match pending.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "MFMount() did not return",
-                ));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(io::Error::other("MFMount() thread exited"))
-            }
-        };
+        let ended = || self.channel.is_closed();
+        let result = await_result(pending, ended, timeout, ENDED_WAIT)?;
         *receiver = None;
         result
+    }
+}
+
+/// Waits for what MFMount() returns, which its thread sends to `pending`: for `timeout`, and
+/// once `ended` says that the session has ended for no more than another `ended_wait`. An
+/// error, rather than a result, if it has not returned by then
+fn await_result(
+    pending: &mpsc::Receiver<io::Result<()>>,
+    ended: impl Fn() -> bool,
+    timeout: Duration,
+    ended_wait: Duration,
+) -> io::Result<io::Result<()>> {
+    const POLL: Duration = Duration::from_millis(50);
+    let mut deadline = Instant::now() + timeout;
+    let mut has_ended = false;
+    loop {
+        if !has_ended && ended() {
+            has_ended = true;
+            deadline = deadline.min(Instant::now() + ended_wait);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pending.recv_timeout(left.min(POLL)) {
+            Ok(result) => return Ok(result),
+            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let message = if has_ended {
+                    "the session ended before MFMount() returned"
+                } else {
+                    "MFMount() did not return"
+                };
+                return Err(io::Error::new(io::ErrorKind::TimedOut, message));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(Err(io::Error::other("MFMount() thread exited")));
+            }
+        }
     }
 }
 
@@ -354,6 +394,14 @@ fn mount_result(result: i32) -> io::Result<()> {
         5 => "the mount point could not be created",
         _ => {
             let err = io::Error::last_os_error();
+            // What MFMount() sets for every failure it has no result for, such as a mount
+            // point or an option that mount(8) refuses. It names the failure itself
+            if err.raw_os_error() == Some(libc::EAGAIN) {
+                return Err(io::Error::other(
+                    "MFMount() failed: macFUSE reports the reason on standard error and in \
+                     the system log",
+                ));
+            }
             return Err(io::Error::new(
                 err.kind(),
                 format!("MFMount() failed: {err}"),
@@ -414,9 +462,85 @@ pub(crate) fn fskit_options(
 
 #[cfg(test)]
 mod test {
+    use std::io;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use nix::errno::Errno;
+
+    use super::await_result;
     use super::fskit_options;
+    use super::mount_result;
     use crate::MountOption;
     use crate::SessionACL;
+
+    /// Longer than a wait that is to end early may take, and than one that is to time out is
+    /// given
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn a_mount_that_has_returned_is_not_waited_for() {
+        let (sender, pending) = mpsc::channel();
+        sender.send(Err(io::Error::other("failed"))).unwrap();
+        let begun = Instant::now();
+        let result = await_result(&pending, || false, LONG, LONG).unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "failed");
+        assert!(begun.elapsed() < LONG);
+    }
+
+    #[test]
+    fn a_mount_is_waited_for_while_the_session_runs() {
+        let (_sender, pending) = mpsc::channel();
+        let err = await_result(&pending, || false, SHORT, LONG).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "MFMount() did not return");
+    }
+
+    /// The session's end is what a mount that fails brings about, just before it says why
+    #[test]
+    fn a_mount_is_not_waited_for_long_once_the_session_has_ended() {
+        let (sender, pending) = mpsc::channel();
+        let begun = Instant::now();
+        let err = await_result(&pending, || true, LONG, SHORT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            err.to_string(),
+            "the session ended before MFMount() returned"
+        );
+        assert!(begun.elapsed() < LONG);
+
+        // The session ends while the mount is waited for, and the mount then fails
+        let ended_at = Instant::now() + SHORT;
+        let failing = std::thread::spawn(move || {
+            std::thread::sleep(2 * SHORT);
+            sender.send(Err(io::Error::other("failed"))).unwrap();
+        });
+        let ended = || Instant::now() >= ended_at;
+        let result = await_result(&pending, ended, LONG, LONG).unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "failed");
+        failing.join().unwrap();
+    }
+
+    #[test]
+    fn a_failure_without_a_reason_does_not_read_as_one_to_retry() {
+        assert!(mount_result(0).is_ok());
+        let needs_approval = mount_result(4).unwrap_err().to_string();
+        assert!(
+            needs_approval.contains("System Settings"),
+            "{needs_approval}"
+        );
+        // What MFMount() sets errno to for the failures it has no result for
+        Errno::EAGAIN.set();
+        let err = mount_result(-1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().starts_with("MFMount() failed"), "{err}");
+        // And for an argument it does not take
+        Errno::EINVAL.set();
+        let err = mount_result(-1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn fskit_is_selected_whether_asked_for_or_not() {

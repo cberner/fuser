@@ -49,6 +49,11 @@ Bug fixes:
   the first request arrived, while the mount point could still show the directory beneath it,
   and a mount that failed later was only logged. Dropping a session whose mount had not yet
   completed hung, as nothing ended the connection: it is now closed
+* macOS: `mount()` and `Session::run()` return the error of a mount that fails once the
+  session runs, as `spawn_mount()` does. They returned `Ok(())` as if the filesystem had been
+  unmounted. A mount that fails before then reports why, where it could report only that the
+  connection had ended, and a failure that macFUSE gives no reason for no longer reads as
+  "Resource temporarily unavailable"
 * macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
   passed to macFUSE, which has no such options. `MountOption::AutoUnmount` is ignored with a
   warning, as nothing unmounts for a process that has exited there, and is no longer refused
