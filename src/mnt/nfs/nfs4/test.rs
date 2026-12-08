@@ -1816,6 +1816,52 @@ fn a_handle_whose_file_has_gone_is_stale() {
 }
 
 #[test]
+fn an_errno_without_a_status_is_sent_as_it_is() {
+    let mut harness = start(false);
+    harness.start_session();
+    let file = harness.make_file("file", 0o644);
+    let getattr = [
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_GETATTR, bitmap_of(&[FATTR4_TYPE])),
+    ];
+    let mut status_of = |errno: i32| {
+        harness
+            .counters
+            .getattr_error
+            .store(errno, Ordering::SeqCst);
+        harness.status(&getattr)
+    };
+    // The client hands these to its caller, where it makes EIO of the statuses NFSv4 has
+    // for some of them
+    for errno in [
+        libc::EBUSY,
+        libc::ENOSYS,
+        libc::ENOTSUP,
+        libc::ELOOP,
+        libc::ENODEV,
+        libc::ERANGE,
+    ] {
+        assert_eq!(status_of(errno), errno as u32);
+    }
+    // These it would act on itself, as on a request that timed out
+    for errno in [libc::EAGAIN, libc::ETIMEDOUT, libc::EINTR, libc::ENOMEM] {
+        assert_eq!(status_of(errno), IO);
+    }
+    // And one that no caller knows says nothing
+    assert_eq!(status_of(500), IO);
+    harness.counters.getattr_error.store(0, Ordering::SeqCst);
+    // EBUSY would have a mapped file's pages written out again without end
+    for op in [OP_WRITE, OP_COMMIT] {
+        assert_eq!(super::status_of_errno(op, libc::EBUSY).0, IO);
+    }
+    assert_eq!(
+        super::status_of_errno(OP_REMOVE, libc::EBUSY).0,
+        libc::EBUSY as u32
+    );
+    harness.finish();
+}
+
+#[test]
 fn an_owner_is_an_id_that_macos_may_write_as_negative() {
     let mut harness = start(false);
     harness.start_session();

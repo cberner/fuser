@@ -552,7 +552,10 @@ impl Nfs4 {
 
 /// The status for the errno a filesystem answered an operation with. ENOENT says that a name
 /// is not there, to an operation that names one. To the others it can only be about the file
-/// their handle names, which is gone: NFS4ERR_STALE
+/// their handle names, which is gone: NFS4ERR_STALE.
+///
+/// EBUSY is not passed on for what writes data: the macOS client takes it for passing when it
+/// writes a mapped file's pages out, and would try those again for as long as it lasts
 fn status_of_errno(op: u32, errno: i32) -> Status {
     let names_entry = matches!(
         op,
@@ -560,6 +563,7 @@ fn status_of_errno(op: u32, errno: i32) -> Status {
     );
     match Status::of_errno(errno) {
         NFS4ERR_NOENT if !names_entry => NFS4ERR_STALE,
+        _ if errno == libc::EBUSY && matches!(op, OP_WRITE | OP_COMMIT) => NFS4ERR_IO,
         status => status,
     }
 }
