@@ -32,7 +32,8 @@ pub enum MountOption {
     FSName(String),
     /// Set the filesystem subtype in mtab
     ///
-    /// The value may not contain NUL, comma, or backslash.
+    /// The value may not contain NUL, comma, or backslash. macOS has no subtypes, and ignores
+    /// it.
     Subtype(String),
     /// Allows passing an option which is not otherwise supported in these enums
     ///
@@ -50,6 +51,13 @@ pub enum MountOption {
     /// [`SessionACL::RootAndOwner`] mount with `allow_other`, which works with any helper, but a
     /// user other than root then needs `user_allow_other` in `/etc/fuse.conf`, or the helper
     /// refuses the mount.
+    ///
+    /// macOS has no such helper. With macFUSE the option is ignored, with a warning: the mount
+    /// stays until it is unmounted, by [`BackgroundSession::umount_and_join()`], by dropping
+    /// the session or with `umount`. With the `experimental-macos-nfs` feature, macOS unmounts
+    /// it about a minute after it finds that nothing serves it.
+    ///
+    /// [`BackgroundSession::umount_and_join()`]: crate::BackgroundSession::umount_and_join
     AutoUnmount,
     /// Enable permission checking in the kernel
     DefaultPermissions,
@@ -75,7 +83,8 @@ pub enum MountOption {
     Atime,
     /// Don't update inode access time
     NoAtime,
-    /// All modifications to directories will be done synchronously
+    /// All modifications to directories will be done synchronously. macOS has no such option,
+    /// and ignores it with a warning
     DirSync,
     /// All I/O will be done synchronously
     Sync,

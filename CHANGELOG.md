@@ -49,6 +49,10 @@ Bug fixes:
   the first request arrived, while the mount point could still show the directory beneath it,
   and a mount that failed later was only logged. Dropping a session whose mount had not yet
   completed hung, as nothing ended the connection: it is now closed
+* macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
+  passed to macFUSE, which has no such options. `MountOption::AutoUnmount` is ignored with a
+  warning, as nothing unmounts for a process that has exited there, and is no longer refused
+  with `SessionACL::Owner` for want of a `fusermount`
 * Fix a read of uninitialized memory when mounting through `fusermount`, reported by
   MemorySanitizer
 * Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`

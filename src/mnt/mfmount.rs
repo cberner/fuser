@@ -364,12 +364,33 @@ impl Drop for MfChannel {
 }
 
 /// The mount options for MFMount(): `options` and the session's ACL, selecting the FSKit
-/// backend. A backend other than FSKit is refused: macFUSE's kernel extension is not supported
+/// backend. A backend other than FSKit is refused: macFUSE's kernel extension is not supported.
+///
+/// Left out is what macFUSE has no option for, which its own libfuse does not pass on either:
+/// auto_unmount is the work of Linux's mount helper, and subtype and dirsync are Linux's
 pub(crate) fn fskit_options(
     options: &[crate::MountOption],
     acl: crate::SessionACL,
 ) -> io::Result<String> {
-    let mut args = crate::mnt::fuse_args_options(options, acl);
+    use crate::MountOption;
+
+    let passed_on = |option: &&MountOption| match option {
+        MountOption::AutoUnmount => {
+            log::warn!(
+                "MountOption::AutoUnmount is ignored: macFUSE has no auto_unmount, so the \
+                 mount stays if this process exits without unmounting"
+            );
+            false
+        }
+        MountOption::DirSync => {
+            log::warn!("MountOption::DirSync is ignored: macOS has no such mount option");
+            false
+        }
+        MountOption::Subtype(_) => false,
+        _ => true,
+    };
+    let options: Vec<MountOption> = options.iter().filter(passed_on).cloned().collect();
+    let mut args = crate::mnt::fuse_args_options(&options, acl);
     if let Some(other) = args
         .iter()
         .find(|arg| arg.starts_with("backend=") && *arg != FSKIT_BACKEND_OPTION)
@@ -399,6 +420,27 @@ mod test {
         assert_eq!(
             fskit_options(&asked, SessionACL::All).unwrap(),
             "backend=fskit,allow_other"
+        );
+    }
+
+    #[test]
+    fn options_macfuse_does_not_have_are_left_out() {
+        let options = [
+            MountOption::AutoUnmount,
+            MountOption::FSName("hello".to_owned()),
+            MountOption::Subtype("hello".to_owned()),
+            MountOption::DirSync,
+            MountOption::NoAtime,
+        ];
+        assert_eq!(
+            fskit_options(&options, SessionACL::Owner).unwrap(),
+            "fsname=hello,noatime,backend=fskit"
+        );
+        // Whatever is asked for in macFUSE's own words is its to judge
+        let custom = [MountOption::CUSTOM("auto_unmount".to_owned())];
+        assert_eq!(
+            fskit_options(&custom, SessionACL::Owner).unwrap(),
+            "auto_unmount,backend=fskit"
         );
     }
 
