@@ -85,6 +85,8 @@ Bug fixes:
 * macOS: the INIT reply is sized for the protocol version both sides speak, rather than the
   peer's alone, and RENAME is parsed with macFUSE's extended layout only when `FUSE_RENAME_SWAP`
   was negotiated, as macFUSE's libfuse does
+* macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
+  passed to macFUSE, which has no such options
 * Document that FUSE-T is not supported on macOS
 * Document that only the latest macFUSE release is supported
 
