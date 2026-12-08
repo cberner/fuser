@@ -205,6 +205,12 @@ pub struct Session<FS: Filesystem> {
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
+    /// The FUSE device fd the session reads requests from, e.g. to pass it to another
+    /// process.
+    ///
+    /// On macOS there is no such fd: macFUSE's FSKit backend connects through its MFMount
+    /// framework, and the NFS backend within the process. This returns a placeholder
+    /// (`/dev/null`) that is not connected to the session, so do not poll or read it.
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.ch.as_fd()
     }
@@ -262,6 +268,9 @@ impl<FS: Filesystem> Session<FS> {
 
     /// Wrap an existing /dev/fuse file descriptor. This doesn't mount the
     /// filesystem anywhere; that must be done separately.
+    ///
+    /// Not supported on macOS, which has no FUSE device to wrap: macFUSE's FSKit backend
+    /// connects through its MFMount framework, and the NFS backend within the process.
     pub fn from_fd(
         filesystem: FS,
         fd: OwnedFd,
