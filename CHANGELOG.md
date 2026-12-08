@@ -71,6 +71,10 @@ Bug fixes:
   macFUSE is asked to mount on it. A relative one was passed on as it was, to a service of
   macFUSE's that has another working directory, and the filesystem was later unmounted by
   whatever that path named in the directory the process was in by then
+* macOS: a session only unmounts the filesystem that it mounted. The mount point was
+  unmounted by its path, whatever was mounted there by then: another filesystem, if the
+  session's own had been unmounted by someone else and its `BackgroundSession` was dropped
+  later, or the one that the mount point was in, if the mount had not completed
 * macOS: the connection to macFUSE is closed as soon as the session's event loop has ended, also
   while its `BackgroundSession` is still held, as after a panic in a `Filesystem` method.
   macFUSE then knows that nothing serves the volume, where requests waited for a session that

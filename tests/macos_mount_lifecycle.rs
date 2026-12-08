@@ -251,6 +251,29 @@ fn unmount_as_someone_else(mountpoint: &Path) {
     assert!(!is_mounted(mountpoint));
 }
 
+/// A session whose filesystem someone else unmounted has nothing left to unmount: least of
+/// all what was mounted on the same path since, which is what the path names by the time its
+/// handle is dropped
+#[test]
+fn a_session_that_has_ended_leaves_what_was_mounted_since() {
+    let _alone = one_at_a_time();
+    let (_dir, mountpoint) = mountpoint();
+    let spawn = |mountpoint: &Path| {
+        let mountpoint = mountpoint.to_owned();
+        within(move || fuser::spawn_mount(OneFileFs, &mountpoint, &Config::default()).unwrap())
+    };
+    let first = spawn(&mountpoint);
+    unmount_as_someone_else(&mountpoint);
+    let second = spawn(&mountpoint);
+    within(move || drop(first));
+    assert!(is_mounted(&mountpoint));
+    // And is still served
+    let file = mountpoint.join("file");
+    assert!(within(move || file.exists()));
+    within(move || drop(second));
+    assert!(!is_mounted(&mountpoint));
+}
+
 /// Unmounting is eager here: a filesystem in use is not unmounted. It still can be once it
 /// no longer is, by the same `SessionUnmounter`, which ends the session
 #[test]

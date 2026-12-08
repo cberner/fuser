@@ -1,6 +1,5 @@
 //! Mounting and unmounting through `mount_nfs`.
 
-use std::ffi::CStr;
 use std::ffi::CString;
 use std::io;
 use std::io::Read;
@@ -26,6 +25,9 @@ use super::service::Service;
 use crate::MountOption;
 use crate::SessionACL;
 use crate::dev_fuse::DevFuse;
+use crate::mnt::mount_table;
+use crate::mnt::mount_table::Mounted;
+use crate::mnt::mount_table::Presence;
 
 const MOUNT_NFS: &str = "/sbin/mount_nfs";
 /// How often the mount table is checked for an unmount by someone else
@@ -74,6 +76,27 @@ impl Shared {
 
     fn phase(&self) -> Phase {
         self.state.lock().phase
+    }
+
+    /// Whether `mounted` is this mount, which its server and export tell from every other
+    fn is_mounted_as(&self, mounted: &Mounted) -> bool {
+        mounted.fstype.as_c_str() == c"nfs"
+            && mounted.on == self.mountpoint
+            && mounted.from.to_bytes() == self.source.as_bytes()
+    }
+
+    /// What the mount table says of this mount, where it can be read. Asks nothing of the
+    /// mount itself, which could block on the server
+    fn presence(&self) -> Option<Presence> {
+        let mounts = mount_table::mounts()?;
+        let ours = |mounted: &Mounted| self.is_mounted_as(mounted);
+        Some(mount_table::presence(&mounts, &self.mountpoint, ours))
+    }
+
+    /// Taken to be mounted where the mount table does not tell: a session that outlives its
+    /// mount is harmless, ending a live one not
+    fn is_mounted(&self) -> bool {
+        self.presence() != Some(Presence::Gone)
     }
 }
 
@@ -212,18 +235,19 @@ impl MountImpl {
             Phase::Mounted => {
                 state.phase = Phase::Unmounting;
                 drop(state);
-                // Unless someone else unmounted it since the watcher last looked: what is
-                // mounted there by now, if anything, is not this session's to unmount
-                if is_mounted(&self.shared.mountpoint, &self.shared.source) {
-                    if let Err(err) = super::super::libc_umount(&self.shared.mountpoint) {
-                        // Still mounted, and still served: the watcher ends the session once
-                        // whoever holds it busy lets go and it is unmounted
-                        self.shared.set_phase(Phase::Mounted);
-                        return Err(io::Error::from(err));
-                    }
+                let shared = &self.shared;
+                // One that someone else unmounted since the watcher last looked is left
+                // alone, with whatever is mounted there by now
+                let ours = |mounted: &Mounted| shared.is_mounted_as(mounted);
+                let unmounted = mount_table::unmount_filesystem(&shared.mountpoint, Some(ours));
+                if let Err(err) = unmounted {
+                    // Still mounted, and still served: the watcher ends the session once
+                    // whoever holds it busy lets go and it is unmounted
+                    shared.set_phase(Phase::Mounted);
+                    return Err(io::Error::from(err));
                 }
-                self.shared.set_phase(Phase::Unmounted);
-                self.shared.service.stop();
+                shared.set_phase(Phase::Unmounted);
+                shared.service.stop();
             }
             Phase::Unmounting | Phase::Failed | Phase::Unmounted => {
                 drop(state);
@@ -271,7 +295,7 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
     loop {
         match state.phase {
             Phase::Mounted => {
-                if !is_mounted(&shared.mountpoint, &shared.source) {
+                if !shared.is_mounted() {
                     state.phase = Phase::Unmounted;
                     drop(state);
                     shared.changed.notify_all();
@@ -290,7 +314,9 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
 /// Undoes the mount, if it was made, where nothing is going to serve it: it was cancelled, or
 /// `mount_nfs` failed
 fn unmount_unserved(shared: &Shared) {
-    if is_mounted(&shared.mountpoint, &shared.source) {
+    // By force, as an orderly unmount would wait for a server that has stopped: so only
+    // where the mount table tells that the path names this mount
+    if shared.presence() == Some(Presence::Mounted) {
         let _ = nix::mount::unmount(
             shared.mountpoint.as_c_str(),
             nix::mount::MntFlags::MNT_FORCE,
@@ -314,7 +340,7 @@ fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
             Ok(None) => {}
             // Gone, but someone else was told how it ended, as when the process ignores
             // SIGCHLD: whether the filesystem is mounted is what there is to go by
-            Err(_) if is_mounted(&shared.mountpoint, &shared.source) => return Ok(()),
+            Err(_) if shared.is_mounted() => return Ok(()),
             Err(err) => return Err(format!("waiting for {MOUNT_NFS}: {err}")),
         }
         if !killed && shared.cancelled.load(Ordering::SeqCst) {
@@ -331,45 +357,4 @@ fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
         let _ = pipe.read_to_string(&mut stderr);
     }
     Err(format!("mount_nfs failed ({status}): {}", stderr.trim()))
-}
-
-/// Whether the mount table lists this NFS mount. Asks nothing of the mount itself, which could
-/// block on the server
-fn is_mounted(mountpoint: &CStr, source: &str) -> bool {
-    let Some(mounts) = mount_table() else {
-        // Assume it still is: unmounting what is gone is harmless, ending a live session not
-        return true;
-    };
-    mounts.iter().any(|fs| {
-        // SAFETY: the kernel NUL-terminates these names
-        let name = |field: &[libc::c_char]| unsafe { CStr::from_ptr(field.as_ptr()) };
-        name(&fs.f_fstypename[..]) == c"nfs"
-            && name(&fs.f_mntonname[..]) == mountpoint
-            && name(&fs.f_mntfromname[..]).to_bytes() == source.as_bytes()
-    })
-}
-
-/// Every mount, as the kernel lists them. None if it does not say
-fn mount_table() -> Option<Vec<libc::statfs>> {
-    // Room for mounts made between counting them and listing them
-    let mut spare = 16;
-    loop {
-        // SAFETY: with a null buffer getfsstat only counts the mounts
-        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-        let count = usize::try_from(count).ok()?;
-        let mut mounts: Vec<libc::statfs> = Vec::with_capacity(count + spare);
-        let size = mounts.capacity() * size_of::<libc::statfs>();
-        let size = libc::c_int::try_from(size).ok()?;
-        // SAFETY: the buffer has room for `size` bytes, and getfsstat writes at most that
-        let listed = unsafe { libc::getfsstat(mounts.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-        let listed = usize::try_from(listed).ok()?;
-        // A listing that fills the buffer may have left mounts out, this one perhaps: it is
-        // asked for again, with more room
-        if listed < mounts.capacity() {
-            // SAFETY: getfsstat initialized this many entries
-            unsafe { mounts.set_len(listed) };
-            return Some(mounts);
-        }
-        spare *= 2;
-    }
 }
