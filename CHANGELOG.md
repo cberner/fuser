@@ -29,7 +29,7 @@ Breaking changes:
 
 New features:
 * Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE, through
-  macOS's own NFSv4.1 client (macOS 26 or later). fuser serves NFSv4.1 from within the
+  macOS's own NFSv4.1 client (macOS 27 or later). fuser serves NFSv4.1 from within the
   process, on a Unix-domain socket that only the user running the filesystem can reach, and
   translates each call into FUSE requests for the unchanged session, so `mount()`, `spawn_mount()`
   and `Session` work as before. The NFS server is fuser's own, with no dependencies. Requests carry
