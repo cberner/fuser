@@ -50,6 +50,11 @@ pub enum MountOption {
     /// [`SessionACL::RootAndOwner`] mount with `allow_other`, which works with any helper, but a
     /// user other than root then needs `user_allow_other` in `/etc/fuse.conf`, or the helper
     /// refuses the mount.
+    ///
+    /// On macOS there is no helper. macFUSE's FSKit backend cannot unmount once the process
+    /// has gone, so this has no effect there: the mount stays, answering "Device not
+    /// configured", until unmounted with `umount`. The experimental NFS backend has macOS
+    /// unmount it a minute after the process has gone.
     AutoUnmount,
     /// Enable permission checking in the kernel
     DefaultPermissions,
