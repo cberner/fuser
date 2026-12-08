@@ -1410,7 +1410,9 @@ fn a_session_ends_once_the_files_left_open_are_flushed_and_released() {
     mounted.finish();
 }
 
-/// Each event loop reads the connection from a thread of its own
+/// Each event loop reads the connection from a thread of its own, where a session may have
+/// more than one
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn several_event_loops_see_a_file_flushed_before_it_is_released() {
     const FILES: usize = 16;
