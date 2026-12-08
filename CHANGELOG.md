@@ -71,7 +71,8 @@ Bug fixes:
   by `BackgroundSession::umount_and_join()`, and when a session that has ended is torn down,
   as after a panic in a `Filesystem` method. These gave up with `EBUSY`, which left the
   filesystem mounted with nothing to serve it once the process had exited. Whatever is using
-  it fails from then on. `SessionUnmounter::unmount()` and `Session::unmount()` still leave a
+  it fails from then on. Force is only used on a filesystem that the mount table shows to be
+  the session's own. `SessionUnmounter::unmount()` and `Session::unmount()` still leave a
   filesystem in use mounted, and served
 * macOS: `SessionACL::RootAndOwner` keeps other users out with macFUSE's FSKit backend where
   macFUSE says who makes a request: on macOS 27 or later, with macFUSE 5.4.0 or later. fuser

@@ -88,21 +88,18 @@ impl Shared {
             && mounted.from.to_bytes() == self.source.as_bytes()
     }
 
-    /// What the mount table says of this mount. Asks nothing of the mount itself, which
-    /// could block on the server
-    fn presence(&self) -> Presence {
-        let Some(mounts) = MacOs.mounts() else {
-            // Assume it is there: unmounting what is gone is harmless, ending a live
-            // session not
-            return Presence::Mounted;
-        };
-        mount_table::presence(&mounts, &self.mountpoint, |mounted| {
-            self.is_mounted_as(mounted)
-        })
+    /// What the mount table says of this mount, where it can be read. Asks nothing of the
+    /// mount itself, which could block on the server
+    fn presence(&self) -> Option<Presence> {
+        let mounts = MacOs.mounts()?;
+        let ours = |mounted: &Mounted| self.is_mounted_as(mounted);
+        Some(mount_table::presence(&mounts, &self.mountpoint, ours))
     }
 
+    /// Taken to be mounted where the mount table does not tell: a session that outlives its
+    /// mount is harmless, ending a live one not
     fn is_mounted(&self) -> bool {
-        self.presence() != Presence::Gone
+        self.presence() != Some(Presence::Gone)
     }
 }
 
@@ -321,8 +318,9 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
 /// Undoes the mount, if it was made, where nothing is going to serve it: it was cancelled, or
 /// `mount_nfs` failed
 fn unmount_unserved(shared: &Shared) {
-    // By force, as an orderly unmount would wait for a server that has stopped
-    if shared.presence() == Presence::Mounted {
+    // By force, as an orderly unmount would wait for a server that has stopped: so only
+    // where the mount table tells that the path names this mount
+    if shared.presence() == Some(Presence::Mounted) {
         let _ = MacOs.unmount(&shared.mountpoint, true);
     }
 }

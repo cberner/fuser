@@ -201,6 +201,7 @@ impl MfChannel {
             .name("fuser-mfmount".to_owned())
             .spawn(move || {
                 log::debug!("MFMount({mountpoint:?}, {options:?})");
+                let before = MacOs.mounts().unwrap_or_default();
                 // quiet: report failures through the result rather than dialogs
                 // SAFETY: all pointers are valid for the duration of the call
                 let result = unsafe {
@@ -217,7 +218,7 @@ impl MfChannel {
                     Err(err) => log::error!("{err}"),
                 }
                 let failed = result.is_err();
-                mount_returned(&MacOs, &returned, &mountpoint, !failed);
+                mount_returned(&MacOs, &returned, &mountpoint, &before, !failed);
                 // Sent before anyone is woken, so that whoever wakes finds the reason
                 let _ = tx.send(result);
                 if failed {
@@ -344,33 +345,49 @@ enum Progress {
     Ended,
 }
 
-/// Settles what MFMount() made of the mount, once it has returned
+/// Settles what MFMount() made of the mount, once it has returned. `before` is what was
+/// mounted when it was called
 fn mount_returned(
     system: &impl System,
     progress: &parking_lot::Mutex<Progress>,
     mountpoint: &CStr,
+    before: &[Mounted],
     mounted: bool,
 ) {
     let mut progress = progress.lock();
     if !mounted {
         *progress = Progress::Ended;
-    } else if *progress == Progress::Cancelled {
-        // By force, as nothing orderly can be asked of a volume that is not served
-        match system.unmount(mountpoint, true) {
-            // Gone already
-            Ok(()) | Err(Errno::EINVAL) => {}
-            Err(err) => log::warn!("Unmounting {mountpoint:?}, which nothing serves: {err}"),
-        }
-        *progress = Progress::Ended;
-    } else {
-        // Asked at once: the path names this volume now, and may name another later
-        let mounts = system.mounts().unwrap_or_default();
-        let volume = Mounted::on(&mounts, mountpoint).cloned();
-        if volume.is_none() {
-            log::debug!("The mount table lists nothing on {mountpoint:?}");
-        }
-        *progress = Progress::Mounted(volume);
+        return;
     }
+    // Asked at once: the path names this volume now, and may name another later
+    let mounts = system.mounts().unwrap_or_default();
+    let volume = Mounted::on(&mounts, mountpoint);
+    if volume.is_none() {
+        log::debug!("The mount table lists nothing on {mountpoint:?}");
+    }
+    // What was mounted there before is what the path names again once the volume has gone:
+    // unmounted by someone else already, and not this session's to unmount
+    if volume.is_some_and(|volume| before.contains(volume)) {
+        log::warn!(
+            "{mountpoint:?} names what was mounted there before: the volume was unmounted \
+             before MFMount() returned"
+        );
+        *progress = Progress::Ended;
+        return;
+    }
+    let volume = volume.cloned();
+    if *progress != Progress::Cancelled {
+        *progress = Progress::Mounted(volume);
+        return;
+    }
+    // For good, as nothing is going to serve the volume
+    let is_it = volume
+        .as_ref()
+        .map(|volume| move |mounted: &Mounted| mounted == volume);
+    if let Err(err) = mount_table::unmount_filesystem(system, mountpoint, is_it, Unmount::Final) {
+        log::warn!("Unmounting {mountpoint:?}, which nothing serves: {err}");
+    }
+    *progress = Progress::Ended;
 }
 
 /// Unmounts a session's volume, or gives up its mount if that has not completed.
@@ -735,7 +752,7 @@ mod test {
         let system = Mounts::of(&[&ours]);
         let progress = Mutex::new(Progress::Mounting);
         system.listed.set(false);
-        mount_returned(&system, &progress, MOUNTPOINT, true);
+        mount_returned(&system, &progress, MOUNTPOINT, &[], true);
         assert_eq!(*progress.lock(), Progress::Mounted(None));
         system.listed.set(true);
         assert!(!end_mount(&system, &progress, MOUNTPOINT, Unmount::Orderly).unwrap());
@@ -752,15 +769,34 @@ mod test {
     #[test]
     fn a_mount_is_told_by_what_its_mount_point_names_once_mounted() {
         let (beneath, ours) = (volume(2, MOUNTPOINT), volume(3, MOUNTPOINT));
+        let before = [beneath.clone()];
         let system = Mounts::of(&[&beneath, &ours]);
         let progress = Mutex::new(Progress::Mounting);
-        mount_returned(&system, &progress, MOUNTPOINT, true);
+        mount_returned(&system, &progress, MOUNTPOINT, &before, true);
         assert_eq!(*progress.lock(), Progress::Mounted(Some(ours)));
 
         let progress = Mutex::new(Progress::Mounting);
-        mount_returned(&system, &progress, MOUNTPOINT, false);
+        mount_returned(&system, &progress, MOUNTPOINT, &before, false);
         assert_eq!(*progress.lock(), Progress::Ended);
         assert_eq!(system.unmounts(), []);
+    }
+
+    /// A volume that someone else unmounted before MFMount() returned leaves its path to
+    /// what was mounted there before it, which is not this session's to unmount
+    #[test]
+    fn what_was_mounted_before_is_not_taken_for_the_volume() {
+        let beneath = volume(2, MOUNTPOINT);
+        let before = [beneath.clone()];
+        for progress in [Progress::Mounting, Progress::Cancelled] {
+            let system = Mounts::of(&[&beneath]);
+            system.in_use.set(true);
+            let progress = Mutex::new(progress);
+            mount_returned(&system, &progress, MOUNTPOINT, &before, true);
+            assert_eq!(*progress.lock(), Progress::Ended);
+            assert!(end_mount(&system, &progress, MOUNTPOINT, Unmount::Final).unwrap());
+            assert_eq!(system.unmounts(), []);
+            assert_eq!(system.fsids(), [2]);
+        }
     }
 
     /// Given up before MFMount() returned, as when the session is dropped without having run:
@@ -768,13 +804,14 @@ mod test {
     #[test]
     fn a_mount_given_up_before_it_completes_is_not_left_mounted() {
         let (beneath, ours) = (volume(2, MOUNTPOINT), volume(3, MOUNTPOINT));
+        let before = [beneath.clone()];
         for how in [Unmount::Orderly, Unmount::Final] {
             let system = Mounts::of(&[&beneath]);
             let progress = Mutex::new(Progress::Mounting);
             assert!(end_mount(&system, &progress, MOUNTPOINT, how).unwrap());
             assert_eq!(system.unmounts(), []);
             // The mount fails for want of its session
-            mount_returned(&system, &progress, MOUNTPOINT, false);
+            mount_returned(&system, &progress, MOUNTPOINT, &before, false);
             assert_eq!(system.unmounts(), []);
             assert_eq!(*progress.lock(), Progress::Ended);
 
@@ -784,8 +821,14 @@ mod test {
             assert!(end_mount(&system, &progress, MOUNTPOINT, how).unwrap());
             system.mounted.borrow_mut().push(ours.clone());
             system.in_use.set(true);
-            mount_returned(&system, &progress, MOUNTPOINT, true);
-            assert_eq!(system.unmounts(), [(MOUNTPOINT.to_owned(), true)]);
+            mount_returned(&system, &progress, MOUNTPOINT, &before, true);
+            assert_eq!(
+                system.unmounts(),
+                [
+                    (MOUNTPOINT.to_owned(), false),
+                    (MOUNTPOINT.to_owned(), true)
+                ]
+            );
             assert_eq!(system.fsids(), [2]);
             assert_eq!(*progress.lock(), Progress::Ended);
         }

@@ -154,7 +154,8 @@ pub(crate) enum Unmounted {
 /// first whether it still names the filesystem.
 ///
 /// A filesystem in use stays mounted, which is `EBUSY`: unless the unmount is final, when it
-/// is unmounted by force
+/// is unmounted by force. Only where the table tells that the path names it, though: force
+/// is not for a filesystem that may be someone else's
 pub(crate) fn unmount_filesystem(
     system: &impl System,
     mountpoint: &CStr,
@@ -176,26 +177,36 @@ pub(crate) fn unmount_filesystem(
             // A filesystem that the table cannot tell of is taken to be there
             Some(Presence::Mounted) | None => {}
         }
-        let mut unmounted = system.unmount(mountpoint, false);
-        if unmounted == Err(Errno::EBUSY) && how == Unmount::Final {
-            if pauses == 0 {
-                log::warn!("{mountpoint:?} is in use: unmounting it by force");
-            }
-            unmounted = system.unmount(mountpoint, true);
+        let failed = match system.unmount(mountpoint, false) {
+            Ok(()) => return Ok(Unmounted::Now),
+            // Nothing is mounted there
+            Err(Errno::EINVAL) => return Ok(Unmounted::Before),
+            Err(failed) => failed,
+        };
+        if how == Unmount::Orderly || failed != Errno::EBUSY {
+            return Err(failed);
+        }
+        if presence != Some(Presence::Mounted) {
+            log::warn!(
+                "{mountpoint:?} is in use. Not unmounting it by force, as the mount table does \
+                 not tell what is mounted on it"
+            );
+            return Err(failed);
+        }
+        if pauses == 0 {
+            log::warn!("{mountpoint:?} is in use: unmounting it by force");
+        }
+        match system.unmount(mountpoint, true) {
+            Ok(()) => return Ok(Unmounted::Now),
+            Err(Errno::EINVAL) => return Ok(Unmounted::Before),
             // Not even force unmounts what someone else is unmounting already. Once that
             // has completed the filesystem is gone, and if it fails this can be tried again
-            if unmounted == Err(Errno::EBUSY) && pauses < UNMOUNTING_PAUSES {
+            Err(Errno::EBUSY) if pauses < UNMOUNTING_PAUSES => {
                 pauses += 1;
                 system.pause();
-                continue;
             }
+            Err(failed) => return Err(failed),
         }
-        return match unmounted {
-            Ok(()) => Ok(Unmounted::Now),
-            // Nothing is mounted there
-            Err(Errno::EINVAL) => Ok(Unmounted::Before),
-            Err(err) => Err(err),
-        };
     }
 }
 
@@ -422,6 +433,27 @@ mod test {
         let unmounted = unmount_filesystem(&system, MOUNTPOINT, unknown, Unmount::Orderly);
         assert_eq!(unmounted, Ok(Unmounted::Now));
         assert_eq!(system.fsids(), []);
+    }
+
+    /// What the path names may be someone else's filesystem, where nothing tells: force is
+    /// only for the caller's own
+    #[test]
+    fn a_filesystem_that_the_mount_table_does_not_tell_of_is_not_unmounted_by_force() {
+        let (ours, other) = (mounted(2, MOUNTPOINT), mounted(3, MOUNTPOINT));
+        let system = Mounts::of(&[&ours]);
+        system.in_use.set(true);
+        system.listed.set(false);
+        let last = unmount_filesystem(&system, MOUNTPOINT, is(&ours), Unmount::Final);
+        assert_eq!(last, Err(Errno::EBUSY));
+
+        let system = Mounts::of(&[&other]);
+        system.in_use.set(true);
+        let unknown = None::<fn(&Mounted) -> bool>;
+        let last = unmount_filesystem(&system, MOUNTPOINT, unknown, Unmount::Final);
+        assert_eq!(last, Err(Errno::EBUSY));
+        assert_eq!(system.unmounts(), asked(&[false]));
+        assert_eq!(system.fsids(), [3]);
+        assert_eq!(system.pauses(), 0);
     }
 
     /// While someone else unmounts a filesystem, nobody else can: not even by force
