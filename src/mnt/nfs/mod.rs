@@ -1,5 +1,5 @@
 //! Experimental macOS mount backend: mount through macOS's own NFSv4.1 client, without
-//! macFUSE. It is for macOS 26 or later.
+//! macFUSE. It is for macOS 27 or later.
 //!
 //! The session talks FUSE as it always does, but over an in-process transport rather than
 //! `/dev/fuse`. On the other side of it is an NFS server of its own, on a Unix-domain socket,

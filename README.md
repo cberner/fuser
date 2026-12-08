@@ -98,7 +98,7 @@ than `backend=fskit`.
 
 [FUSE-T] is not supported: fuser is not tested with it, and does not speak its socket protocol.
 
-Experimental: with the `experimental-macos-nfs` feature, fuser needs no macFUSE, on macOS 26 or
+Experimental: with the `experimental-macos-nfs` feature, fuser needs no macFUSE, on macOS 27 or
 later. It serves the filesystem over NFSv4.1 from within the process, on a
 Unix-domain socket that only the user running it can reach, and mounts it with macOS's own
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
