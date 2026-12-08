@@ -131,6 +131,12 @@ const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ
 fn default_init_flags(capabilities: InitFlags) -> InitFlags {
     #[cfg_attr(target_os = "macos", expect(unused_mut))]
     let mut flags = INIT_FLAGS;
+    // EXPERIMENT ONLY
+    #[cfg(target_os = "macos")]
+    let flags = match std::env::var("FUSER_EXP_EXTRA_FLAGS") {
+        Ok(extra) => flags | InitFlags::from_bits_retain(u64::from_str_radix(&extra, 16).unwrap()),
+        Err(_) => flags,
+    };
     #[cfg(not(target_os = "macos"))]
     if capabilities.contains(InitFlags::FUSE_MAX_PAGES) {
         flags |= InitFlags::FUSE_MAX_PAGES;

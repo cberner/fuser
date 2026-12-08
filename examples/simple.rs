@@ -3393,6 +3393,10 @@ fn main() {
         cfg.acl = SessionACL::All;
     }
 
+    // EXPERIMENT ONLY
+    if std::env::var_os("FUSER_EXP_OWNER").is_some() {
+        cfg.acl = SessionACL::Owner;
+    }
     cfg.n_threads = Some(args.n_threads);
     let result = fuser::mount(
         SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap),

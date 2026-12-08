@@ -154,6 +154,7 @@ use crate::SessionACL;
 #[cfg(not(fuser_mount_impl = "nfs"))]
 pub(crate) fn check_auto_unmount(options: &[MountOption], acl: SessionACL) -> io::Result<()> {
     if !options.contains(&MountOption::AutoUnmount)
+        || std::env::var_os("FUSER_EXP_SKIP_AU").is_some()
         || acl != SessionACL::Owner
         || nix::unistd::getuid().is_root()
     {
