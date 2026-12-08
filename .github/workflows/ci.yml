@@ -162,9 +162,10 @@ jobs:
         run: ./tests/macos_enable_fskit.sh
 
       - name: Mount tests (FSKit)
+        timeout-minutes: 10
         run: |
           cargo run -p fuser-tests -- macos-mount
-          cargo test --test macos_mount_ready
+          cargo test --test macos_mount_ready --test macos_mount_lifecycle
 
       - name: pjdfs tests (FSKit)
         run: ./tests/macos_pjdfs.sh
@@ -183,7 +184,7 @@ jobs:
         timeout-minutes: 10
         run: |
           FUSER_FEATURES=experimental-macos-nfs cargo run -p fuser-tests -- macos-mount
-          cargo test --features experimental-macos-nfs --test macos_nfs_interrupt --test macos_mount_ready
+          cargo test --features experimental-macos-nfs --test macos_nfs_interrupt --test macos_mount_ready --test macos_mount_lifecycle
 
       - name: pjdfs tests (NFS)
         if: ${{ !cancelled() }}
