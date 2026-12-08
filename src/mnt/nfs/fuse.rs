@@ -305,8 +305,10 @@ impl Fuse {
 
     /// Queues `FUSE_INIT`, which must be the first request. `finish_init` takes the reply
     pub(crate) fn start_init(&self) -> FuseResult<mpsc::Receiver<Vec<u8>>> {
-        // Not FUSE_RENAME_SWAP, so renames use the plain layout
-        let (flags, flags2) = (InitFlags::FUSE_BIG_WRITES | KillPriv::OFFERED).pair();
+        // Not FUSE_RENAME_SWAP, so renames use the plain layout. Locks are asked of the
+        // filesystem whether or not it asks for them here
+        let offered = InitFlags::FUSE_BIG_WRITES | InitFlags::FUSE_POSIX_LOCKS | KillPriv::OFFERED;
+        let (flags, flags2) = offered.pair();
         let arg = fuse_init_in {
             major: FUSE_KERNEL_VERSION,
             minor: FUSE_KERNEL_MINOR_VERSION,
