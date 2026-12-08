@@ -168,20 +168,24 @@ jobs:
       - name: pjdfs tests (FSKit)
         run: ./tests/macos_pjdfs.sh
 
-      # Experimental: mount through macOS's own NFSv4.1 client, without macFUSE
+      # Experimental: mount through macOS's own NFSv4.1 client, without macFUSE. These run
+      # whatever became of the FSKit steps: one backend's failure says nothing of the other
       - name: Build (NFS)
+        if: ${{ !cancelled() }}
         run: |
           cargo build --all --all-targets --features experimental-macos-nfs
           cargo clippy --all-targets --features experimental-macos-nfs
           cargo test --lib --features experimental-macos-nfs -- --skip mnt::test
 
       - name: Mount tests (NFS)
+        if: ${{ !cancelled() }}
         timeout-minutes: 10
         run: |
           FUSER_FEATURES=experimental-macos-nfs cargo run -p fuser-tests -- macos-mount
           cargo test --features experimental-macos-nfs --test macos_nfs_interrupt --test macos_mount_ready
 
       - name: pjdfs tests (NFS)
+        if: ${{ !cancelled() }}
         timeout-minutes: 30
         run: FUSER_FEATURES=experimental-macos-nfs ./tests/macos_pjdfs.sh
 
@@ -201,6 +205,14 @@ jobs:
         run: |
           sudo sysctl -w vfs.generic.nfs.client.idmap_ctrl=0
           FUSER_FEATURES=experimental-macos-nfs PJDFS_EXCLUDED=1 ./tests/macos_pjdfs.sh
+
+      # A mount that fails says little of why: macFUSE and FSKit log the rest
+      - name: Show macFUSE and FSKit logs
+        if: failure()
+        run: |
+          sw_vers
+          pluginkit -m -A -D -vv -i io.macfuse.app.fsmodule.macfuse || true
+          log show --last 30m --info --style compact --predicate 'process CONTAINS[c] "macfuse" OR process CONTAINS[c] "fskit" OR subsystem CONTAINS[c] "macfuse" OR subsystem CONTAINS[c] "fskit"' | tail -n 400
 
   freebsd-ci:
     runs-on: ubuntu-24.04
