@@ -151,7 +151,7 @@ use crate::SessionACL;
 /// gone. Without `allow_other` the kernel refuses that check unless root owns the mount, so
 /// before fusermount3 3.15, which makes it as the mount's owner, the watcher leaves the mount
 /// in place. libfuse 2's fusermount never got that change.
-#[cfg(not(fuser_mount_impl = "nfs"))]
+#[cfg(not(any(fuser_mount_impl = "nfs", fuser_macfuse_fskit)))]
 pub(crate) fn check_auto_unmount(options: &[MountOption], acl: SessionACL) -> io::Result<()> {
     if !options.contains(&MountOption::AutoUnmount)
         || acl != SessionACL::Owner
@@ -205,9 +205,25 @@ pub(crate) fn check_auto_unmount(_options: &[MountOption], _acl: SessionACL) -> 
     Ok(())
 }
 
+/// macFUSE's FSKit backend has no helper either, and nothing that unmounts once the process
+/// has gone: its mount stays, answering "Device not configured", whatever the mount options
+#[cfg(fuser_macfuse_fskit)]
+pub(crate) fn check_auto_unmount(options: &[MountOption], _acl: SessionACL) -> io::Result<()> {
+    if options.contains(&MountOption::AutoUnmount) {
+        warn!(
+            "MountOption::AutoUnmount has no effect with macFUSE's FSKit backend: the mount stays \
+             if the process exits without unmounting"
+        );
+    }
+    Ok(())
+}
+
 /// Parses the major and minor version from `fusermount -V` output, such as
 /// "fusermount3 version: 3.14.0"
-#[cfg_attr(all(fuser_mount_impl = "nfs", not(test)), expect(dead_code))]
+#[cfg_attr(
+    all(any(fuser_mount_impl = "nfs", fuser_macfuse_fskit), not(test)),
+    expect(dead_code)
+)]
 fn fusermount_version(output: &str) -> Option<(u32, u32)> {
     let version = output.split("version:").nth(1)?.trim();
     let mut parts = version.split('.');
@@ -570,6 +586,14 @@ mod test {
         assert!(check_auto_unmount(&options, SessionACL::All).is_ok());
         assert!(check_auto_unmount(&options, SessionACL::RootAndOwner).is_ok());
         assert!(check_auto_unmount(&[], SessionACL::Owner).is_ok());
+    }
+
+    /// No fusermount is involved on macOS, so its version must not decide anything
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn auto_unmount_needs_no_fusermount_on_macos() {
+        let options = [MountOption::AutoUnmount];
+        assert!(check_auto_unmount(&options, SessionACL::Owner).is_ok());
     }
 
     #[test]

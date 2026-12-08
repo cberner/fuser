@@ -62,6 +62,9 @@ Bug fixes:
 * Say that `MountOption::AutoUnmount` is what needs a FUSE mount helper when none is found
 * Document that `Session::from_fd()` is not supported on macOS, and that `Session::as_fd()`
   returns a placeholder there, as macOS has no FUSE device
+* macOS: allow `MountOption::AutoUnmount` with `SessionACL::Owner`, which was refused for want
+  of a `fusermount3` macOS does not have. It has no effect with macFUSE's FSKit backend, which
+  leaves the mount in place once the process has gone, and is documented and logged as such
 * Document that `SessionACL::RootAndOwner` is enforced in userspace, so anything the kernel has
   cached is visible to every user, as is all file data once `open()` replies `ENOSYS`. Use
   `MountOption::DefaultPermissions` to have the kernel check every access
