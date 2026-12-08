@@ -40,53 +40,24 @@ defaults read /Library/Filesystems/macfuse.fs/Contents/Info.plist CFBundleShortV
 sw_vers
 echo "::endgroup::"
 
-echo "::group::E1 defaults: capabilities, ops"
-if mount_fs defaults; then
-  show "INIT and capabilities" "INIT|capability"
-  dd if=/dev/zero of=$MNT/big bs=1048576 count=8 2>&1 | tail -1
-  show "write sizes" "WRITE fh" 5
-  grep -E "WRITE fh" "$LOG" | sed -e 's/.*size \([0-9]*\).*/\1/' | sort -n | uniq -c
-
-  echo hello > $MNT/a; echo world > $MNT/b
-  echo "== stat birthtime"; stat -f 'birth %B %SB' $MNT/a
-  echo "== getattrlist"; /tmp/probe getx $MNT/a
-  echo "== GetFileInfo"; GetFileInfo -d $MNT/a 2>&1
-  : > "$LOG.mark1"; MARK=$(wc -l < "$LOG")
-  echo "== setattrlist crtime 1000000000"; /tmp/probe setcrtime $MNT/a 1000000000; stat -f 'birth %B' $MNT/a
-  echo "== SetFile -d"; SetFile -d '01/01/2001 00:00:00' $MNT/a 2>&1; stat -f 'birth %B' $MNT/a
-  echo "== touch"; touch $MNT/a
-  echo "== cp -p"; cp -p /etc/hosts $MNT/hosts_cp && echo ok
-  echo "== ditto"; ditto /etc/hosts $MNT/hosts_ditto && echo ok
-  echo "== mv from tmp"; echo x > /tmp/exp-mv; mv /tmp/exp-mv $MNT/mv && echo ok
-  echo "== tar -x"; (cd /tmp && tar -cf exp.tar /etc/hosts 2>/dev/null) && tar -xf /tmp/exp.tar -C $MNT && echo ok
-  echo "== rsync -a"; rsync -a /etc/hosts $MNT/hosts_rsync && echo ok
-  echo "== cp -c (clonefile)"; cp -c /etc/hosts $MNT/hosts_clone 2>&1 && echo ok
-  echo "== xattr"; xattr -w user.test v $MNT/a && xattr -l $MNT/a
-  echo "== Finder duplicate (DesktopServicesHelper?)"
-  mkdir -p /tmp/exp-src && echo finder > /tmp/exp-src/finder.txt
-  limit 60 osascript -e "tell application \"Finder\" to duplicate (POSIX file \"/tmp/exp-src/finder.txt\" as alias) to (POSIX file \"$MNT\" as alias)" 2>&1
-  ls -la $MNT/finder.txt 2>&1; stat -f 'birth %B %SB' $MNT/finder.txt 2>&1
-  show "crtime in SETATTR" "EXP crtime"
-  show "SETATTR" "SETATTR" 40
-
-  echo "== exchangedata"; /tmp/probe exchange $MNT/a $MNT/b; echo "a=$(cat $MNT/a) b=$(cat $MNT/b)"
-  echo "== renamex_np swap via mv?"; true
-  echo "== setvolname"; /tmp/probe setvolname $MNT ProbeName
-  echo "== diskutil rename"; limit 30 diskutil rename $MNT ProbeName2 2>&1
-  echo "== volume name now"; mount | grep " on $MNT ("; diskutil info $MNT 2>&1 | grep -i "volume name"
-  show "macOS-only ops" "SETVOLNAME|GETXTIMES|EXCHANGE|Not Implemented|EXP"
-  show "all opcodes" "thread=" 80 | awk '{print}' >/dev/null
-  echo "--- opcode counts:"; grep -oE "\] [A-Z_]+ |FUSE\([0-9]+\) ino [^ ]+ [A-Z_]+" "$LOG" | awk '{print $NF}' | sort | uniq -c | sort -rn | head -50
-  unmount_fs
-fi
+echo "::group::E3 setvolname on HFS+ and APFS images (validates the probe)"
+for fs in HFS+ APFS; do
+  rm -f /tmp/exp-$fs.dmg
+  hdiutil create -quiet -size 20m -fs $fs -volname ExpVol /tmp/exp-$fs.dmg
+  dev=$(hdiutil attach -nobrowse -mountpoint /private/tmp/exp-img /tmp/exp-$fs.dmg | tail -1)
+  echo "$fs attached: $dev"
+  /tmp/probe setvolname /private/tmp/exp-img Renamed$fs
+  diskutil info /private/tmp/exp-img | grep -i "volume name"
+  hdiutil detach -quiet /private/tmp/exp-img || hdiutil detach -force /private/tmp/exp-img
+done
 echo "::endgroup::"
 
-echo "::group::E2 extra flags EXPORT_SUPPORT|BIG_WRITES"
-if FUSER_EXP_EXTRA_FLAGS=30 mount_fs bigwrites; then
-  show "INIT and capabilities" "INIT|capability.*(BIG|EXPORT)"
-  dd if=/dev/zero of=$MNT/big bs=1048576 count=8 2>&1 | tail -1
-  grep -E "WRITE fh" "$LOG" | sed -e 's/.*size \([0-9]*\).*/\1/' | sort -n | uniq -c
-  cat $MNT/big | wc -c
+echo "::group::E3b setvolname on FSKit"
+if mount_fs volname; then
+  /tmp/probe setvolname $MNT ProbeName
+  limit 30 osascript -e "tell application \"Finder\" to set name of (POSIX file \"$MNT\" as alias) to \"FinderName\"" 2>&1
+  mount | grep " on $MNT ("
+  grep -E "SETVOLNAME|setvolname|Not Implemented" "$LOG" | head
   unmount_fs
 fi
 echo "::endgroup::"
@@ -110,7 +81,19 @@ kill_test() {
   fi
   echo "::endgroup::"
 }
-kill_test au-acl-all --auto-unmount
-kill_test no-au
-FUSER_EXP_OWNER=1 kill_test au-owner-checked --auto-unmount
-FUSER_EXP_OWNER=1 FUSER_EXP_SKIP_AU=1 kill_test au-owner-unchecked --auto-unmount
+kill_test dt-kill -o daemon_timeout=5
+kill_test dt-au-kill --auto-unmount -o daemon_timeout=5
+
+echo "::group::dt-stop: daemon_timeout=5, server stopped (unresponsive) rather than killed"
+if mount_fs dt-stop -o daemon_timeout=5; then
+  kill -STOP $PID
+  limit 30 ls $MNT; echo "ls status $?"
+  sleep 10
+  if mounted; then echo "RESULT dt-stop: still mounted"; else echo "RESULT dt-stop: unmounted"; fi
+  kill -CONT $PID; sleep 2
+  if kill -0 $PID 2>/dev/null; then echo "server still running"; else echo "server exited: $(wait $PID; echo $?)"; fi
+  limit 10 ls $MNT; echo "ls status $?"
+  tail -n 20 "$LOG"
+  mounted && unmount_fs
+fi
+echo "::endgroup::"
