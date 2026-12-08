@@ -176,23 +176,38 @@ fn main() {
         cfg.n_threads = Some(n_threads);
         let start = Instant::now();
         let session = fuser::spawn_mount(fs, &mnt2, &cfg);
-        note(format!("spawn_mount -> {:?} after {:?}", session.as_ref().map(|_| ()), start.elapsed()));
+        note(format!(
+            "spawn_mount -> {:?} after {:?}",
+            session.as_ref().map(|_| ()),
+            start.elapsed()
+        ));
         let Ok(session) = session else {
             let _ = tx.send(());
             return;
         };
         let start = Instant::now();
         let r = std::fs::metadata(&mnt2);
-        note(format!("stat(mnt) -> {:?} after {:?}", r.map(|_| ()), start.elapsed()));
+        note(format!(
+            "stat(mnt) -> {:?} after {:?}",
+            r.map(|_| ()),
+            start.elapsed()
+        ));
         let start = Instant::now();
         let r = std::fs::metadata(mnt2.join("d"));
-        note(format!("stat(mnt/d) -> {:?} after {:?}", r.map(|_| ()), start.elapsed()));
+        note(format!(
+            "stat(mnt/d) -> {:?} after {:?}",
+            r.map(|_| ()),
+            start.elapsed()
+        ));
         let start = Instant::now();
         let r = std::fs::read_dir(&mnt2).map(|d| d.count());
         note(format!("readdir(mnt) -> {r:?} after {:?}", start.elapsed()));
         let start = Instant::now();
         let r = session.umount_and_join();
-        note(format!("umount_and_join -> {r:?} after {:?}", start.elapsed()));
+        note(format!(
+            "umount_and_join -> {r:?} after {:?}",
+            start.elapsed()
+        ));
         let _ = tx.send(());
     });
 
@@ -205,7 +220,10 @@ fn main() {
         println!("    {line}");
     }
     if outcome != "finished" {
-        let _ = std::process::Command::new("umount").arg("-f").arg(&mnt).status();
+        let _ = std::process::Command::new("umount")
+            .arg("-f")
+            .arg(&mnt)
+            .status();
     }
     std::process::exit(0);
 }
