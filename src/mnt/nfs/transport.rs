@@ -181,7 +181,10 @@ impl Transport {
     /// which has no request, is noted for `take_invalidated`, and the answer to an interrupt
     /// tells only whether to send more
     pub(crate) fn send(&self, bufs: &[IoSlice<'_>]) -> io::Result<()> {
-        let reply: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+        let mut reply = Vec::with_capacity(bufs.iter().map(|buf| buf.len()).sum());
+        for buf in bufs {
+            reply.extend_from_slice(buf);
+        }
         let Ok((header, body)) = fuse_out_header::read_from_prefix(&reply) else {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         };
