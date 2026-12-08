@@ -135,6 +135,12 @@ impl<'a> RequestWithSender<'a> {
                     | ll::Operation::ReleaseDir(_) => {}
                     ll::Operation::ReadDirPlus(_) => {}
                     _ => {
+                        debug!(
+                            "{} refused: uid {} is not allowed by SessionACL::{:?}",
+                            self.request,
+                            self.request.uid(),
+                            se.allowed
+                        );
                         return Err(Errno::EACCES);
                     }
                 }
