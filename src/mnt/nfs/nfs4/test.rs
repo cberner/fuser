@@ -2152,15 +2152,16 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     // A read that the filesystem has yet to answer when it is sent again, as it is to a
     // connection made anew
     harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    let ids = Some((test_user().uid, test_user().gid));
     let slow = read_large_file(&mut harness, &large);
-    let call = harness.compound_call(1, &slow, Some((test_user().uid, test_user().gid)));
-    let send = |harness: &Harness| {
-        let (nfs, call) = (harness.nfs.clone(), call.clone());
+    let call = harness.compound_call(1, &slow, ids);
+    let send = |harness: &Harness, call: &[u8]| {
+        let (nfs, call) = (harness.nfs.clone(), call.to_vec());
         std::thread::spawn(move || send_compound(&nfs, &call))
     };
-    let first = send(&harness);
+    let first = send(&harness, &call);
     harness.counters.wait_for_held_reads(1);
-    let second = send(&harness);
+    let second = send(&harness, &call);
     while !harness.nfs.has_waiting_retransmission(&session) {
         std::thread::yield_now();
     }
@@ -2171,7 +2172,7 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     let (status, body) = compound_result(&slow, &reply);
     assert_eq!((status, body.len()), (0, 8 + 10_000));
     assert_eq!(second.join().unwrap(), reply);
-    assert_eq!(send(&harness).join().unwrap(), reply);
+    assert_eq!(send(&harness, &call).join().unwrap(), reply);
     assert_eq!(reads(&harness), 1);
 
     // One retransmitted once it is answered, whose reply was not kept, is not run again
@@ -2181,21 +2182,27 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     assert_eq!(compound_result(&slow, &again).0, RETRY_UNCACHED_REP);
     assert_eq!(reads(&harness), 2);
 
-    // One that the filesystem does not answer in the time a retransmission waits: the client
-    // is told to ask again
+    // One that the filesystem takes long over waits for as long, and is never told to ask
+    // again, which the macOS client would not do. Its wait ends once the client has given up
+    // on the request for the slot's next one, which is answered
     harness.counters.hold_reads.store(true, Ordering::SeqCst);
     let slow = read_large_file(&mut harness, &large);
-    let reading = harness.send_from_thread(&slow);
+    let call = harness.compound_call(1, &slow, ids);
+    let reading = send(&harness, &call);
     harness.counters.wait_for_held_reads(1);
-    harness.xid -= 1;
-    let retransmitted = harness.compound_raw(1, &slow);
-    assert_eq!(compound_result(&slow, &retransmitted).0, DELAY);
+    let retransmitted = send(&harness, &call);
+    while !harness.nfs.has_waiting_retransmission(&session) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!retransmitted.is_finished());
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    assert_eq!(compound_result(&next, &harness.compound_raw(1, &next)).0, 0);
+    let refused = retransmitted.join().unwrap();
+    assert_eq!(compound_result(&slow, &refused).0, SEQ_MISORDERED);
     harness.counters.hold_reads.store(false, Ordering::SeqCst);
     harness.counters.answer_held_reads();
-    let reply = reading.join().unwrap();
-    assert_eq!(compound_result(&slow, &reply).0, 0);
-    // Which it then does, for the reply kept for it
-    assert_eq!(harness.compound_raw(1, &slow), reply);
+    reading.join().unwrap();
     assert_eq!(reads(&harness), 3);
     harness.finish();
 }
