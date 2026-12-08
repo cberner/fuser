@@ -1,14 +1,86 @@
 //! Utilities for reading and parsing mount output
 
 use std::fmt;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context;
 use anyhow::bail;
+use tokio::task::JoinError;
+use tokio::task::JoinSet;
 
+use crate::ansi::green;
 use crate::command_utils::command_output;
+
+/// Reads hello.txt from the hello example mounted at `mountpoint` concurrently, until each of
+/// its `n_threads` event loop threads has handled a request. The readers have finished, and
+/// closed what they opened, on return
+pub(crate) async fn assert_all_threads_handle_requests(
+    mountpoint: &Path,
+    n_threads: usize,
+) -> anyhow::Result<()> {
+    let hello_path = mountpoint.join("hello.txt");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut tasks = JoinSet::new();
+    for _ in 0..20 {
+        let hello_path = hello_path.clone();
+        let stop = stop.clone();
+        tasks.spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::fs::read_to_string(&hello_path).await?;
+            }
+            Ok(())
+        });
+    }
+
+    let stats_per_thread = mountpoint.join("stats-per-thread");
+
+    let start = Instant::now();
+
+    let result = loop {
+        let stats_per_thread = tokio::fs::read_to_string(&stats_per_thread).await?;
+        let stats_per_thread: Vec<u64> = stats_per_thread
+            .lines()
+            .map(|l| l.parse().context("Failed to parse stats line"))
+            .collect::<anyhow::Result<_>>()?;
+        anyhow::ensure!(stats_per_thread.len() == n_threads);
+        if stats_per_thread.iter().all(|t| *t > 0) {
+            break Ok(stats_per_thread);
+        }
+
+        if start.elapsed() > Duration::from_secs(5) {
+            break Err(anyhow::anyhow!(
+                "Not all threads handled requests in 5s; current stats: {stats_per_thread:?}"
+            ));
+        }
+
+        match tasks.try_join_next() {
+            None => continue,
+            Some(Err::<_, JoinError>(e)) => break Err(e).context("Failed to join task"),
+            Some(Ok(Err::<_, io::Error>(e))) => break Err(e).context("Reader thread failed"),
+            Some(Ok(Ok(()))) => break Err(anyhow::anyhow!("Reader thread stopped early")),
+        }
+    };
+
+    // Let the readers finish rather than abort them: a read in progress would still hold
+    // its file open, and keep the filesystem from being unmounted
+    stop.store(true, Ordering::Relaxed);
+    while let Some(joined) = tasks.join_next().await {
+        joined
+            .context("Failed to join task")?
+            .context("Reader thread failed")?;
+    }
+
+    let stats_per_thread = result?;
+    green!("OK multi-threaded tests passed: {stats_per_thread:?}");
+    Ok(())
+}
 
 /// A single entry from mount output.
 #[derive(Debug, PartialEq)]
