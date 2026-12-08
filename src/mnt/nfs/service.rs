@@ -104,7 +104,7 @@ impl Service {
 
     /// Ends the session and stops the server, without waiting for either
     pub(crate) fn stop(&self) {
-        self.fuse.shutdown();
+        self.nfs.shutdown();
         self.stop_handle.stop();
     }
 
