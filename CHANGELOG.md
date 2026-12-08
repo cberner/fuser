@@ -75,6 +75,14 @@ Bug fixes:
   unmounted by its path, whatever was mounted there by then: another filesystem, if the
   session's own had been unmounted by someone else and its `BackgroundSession` was dropped
   later, or the one that the mount point was in, if the mount had not completed
+* macOS: a filesystem that cannot be unmounted in order, as one that is still in use, is
+  unmounted by force when its session is dropped, by `BackgroundSession::umount_and_join()`,
+  and when a session that has ended is torn down, as after a panic in a `Filesystem` method.
+  These gave up with the error, which left the filesystem mounted with nothing to serve it
+  once the process had exited. Whatever is using it fails from then on. Force is only used on
+  a filesystem that the mount table shows to be the session's own, and not on one of the
+  session's own threads. `SessionUnmounter::unmount()` and `Session::unmount()` still leave a
+  filesystem in use mounted, and served
 * macOS: the connection to macFUSE is closed as soon as the session's event loop has ended, also
   while its `BackgroundSession` is still held, as after a panic in a `Filesystem` method.
   macFUSE then knows that nothing serves the volume, where requests waited for a session that

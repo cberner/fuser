@@ -72,8 +72,8 @@ impl MountImpl {
     }
 
     #[cfg(fuser_macfuse_fskit)]
-    pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
-        self.fskit.unmount(&self.mountpoint)
+    pub(crate) fn umount_impl(&mut self, how: crate::mnt::Unmount) -> io::Result<()> {
+        self.fskit.unmount(&self.mountpoint, how)
     }
 
     #[cfg(not(fuser_macfuse_fskit))]

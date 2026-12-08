@@ -10,6 +10,8 @@ use std::ffi::CString;
 
 use nix::errno::Errno;
 
+use crate::mnt::Unmount;
+
 /// A mounted filesystem, as the mount table lists it
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mounted {
@@ -115,11 +117,16 @@ pub(crate) enum Unmounted {
 /// first whether it still names the filesystem.
 ///
 /// unmount(2) is eager here: a filesystem that cannot be unmounted stays mounted, as one in
-/// use does, which is `EBUSY`
+/// use does, which is `EBUSY`. Unless the unmount is final, when it is unmounted by force,
+/// which fails what its users are doing. Only where the table tells that the path names it,
+/// though: force is not for a filesystem that may be someone else's
 pub(crate) fn unmount_filesystem(
     mountpoint: &CStr,
     is_it: Option<impl Fn(&Mounted) -> bool>,
+    how: Unmount,
 ) -> nix::Result<Unmounted> {
+    use nix::mount::MntFlags;
+
     let presence = is_it
         .zip(mounts())
         .map(|(is_it, mounts)| presence(&mounts, mountpoint, is_it));
@@ -132,11 +139,20 @@ pub(crate) fn unmount_filesystem(
         // A filesystem that the table cannot tell of is taken to be there
         Some(Presence::Mounted) | None => {}
     }
-    match nix::mount::unmount(mountpoint, nix::mount::MntFlags::empty()) {
+    let unmount = |flags| match nix::mount::unmount(mountpoint, flags) {
         Ok(()) => Ok(Unmounted::Now),
         // Nothing is mounted there
         Err(Errno::EINVAL) => Ok(Unmounted::Before),
         Err(failed) => Err(failed),
+    };
+    match unmount(MntFlags::empty()) {
+        // Whatever it failed with: a filesystem that nothing serves any more fails what an
+        // unmount asks of it, which force does not ask
+        Err(failed) if how == Unmount::Final && presence == Some(Presence::Mounted) => {
+            log::warn!("Unmounting {mountpoint:?}: {failed}. Unmounting it by force");
+            unmount(MntFlags::MNT_FORCE)
+        }
+        unmounted => unmounted,
     }
 }
 
