@@ -74,16 +74,36 @@ sudo yum install fuse-devel pkgconfig
 Install [FUSE for macOS], which can be obtained from their website or installed using Homebrew.
 Building does not need it, nor `pkg-config`: fuser loads macFUSE's MFMount framework when it
 mounts. Only the latest macFUSE release is supported, and fuser mounts with its
-FSKit backend, which needs no kernel extension. macFUSE's file system extensions must be enabled in
-System Settings > General > Login Items & Extensions > File System Extensions. fuser's macOS CI
-tests this backend.
+FSKit backend, which needs no kernel extension, and macOS 15.4 or later. macFUSE's file system
+extensions must be enabled in System Settings > General > Login Items & Extensions > File System
+Extensions. fuser's macOS CI tests this backend.
 
-Before macOS 27, FSKit does not tell the filesystem who made a request: `Request::uid()`, `gid()`
-and `pid()` are 0. On macOS 27, macFUSE 5.4.0 or later passes on the caller's user and group. So
-`SessionACL::RootAndOwner` keeps other users out on macOS 27 only, and lets every user through
-before it. `SessionACL::Owner` is not enforced by fuser with this backend: the volume is mounted
-without `allow_other`, and it is macFUSE's to keep other users out of. macFUSE's FSKit backend
-also does not support the notification API yet.
+A filesystem behaves differently there than on Linux, mostly for what macOS and macFUSE do:
+
+* Mount as the logged-in user: macOS enables file system extensions for each user, and a mount
+  by root, as with `sudo`, may fail with "File system extension not found". A sandboxed process
+  must be allowed to look up macFUSE's `io.macfuse.mount` service. See macFUSE's troubleshooting
+  pages, for [users][macFUSE troubleshooting] and for
+  [developers][macFUSE troubleshooting for developers].
+* Do not `fork()` once the filesystem is mounted and carry on in the child, to run in the
+  background for instance: the connection to macFUSE does not survive there.
+* Unmounting is not lazy. `Session::unmount()` and `SessionUnmounter::unmount()` fail with
+  `EBUSY` while the filesystem is in use, and leave it mounted. Dropping the session, or
+  `BackgroundSession::umount_and_join()`, unmounts it by force then, which fails whatever its
+  users do from then on.
+* Nothing unmounts the filesystem of a process that exits without unmounting, or is killed, as
+  by Ctrl-C where the signal is not handled: it stays mounted, and fails whatever is asked of
+  it, until it is unmounted, as with `umount <mountpoint>`. `MountOption::AutoUnmount` is
+  ignored.
+* Before macOS 27, FSKit does not tell the filesystem who made a request: `Request::uid()`,
+  `gid()` and `pid()` are 0. On macOS 27, macFUSE 5.4.0 or later passes on the caller's user and
+  group. So `SessionACL::RootAndOwner` keeps other users out on macOS 27 only, and lets every
+  user through before it. `SessionACL::Owner` is not enforced by fuser with this backend: the
+  volume is mounted without `allow_other`, and it is macFUSE's to keep other users out of.
+* macFUSE speaks FUSE protocol 7.19, so a filesystem is sent none of the requests that later
+  versions added. Its FSKit backend does not support the notification API yet, implements few of
+  the mount options that its kernel extension does, and mounts read-only on macOS 26.4 or later
+  only.
 
 macFUSE's kernel extension is not supported, and fuser refuses a `backend=` mount option other
 than `backend=fskit`.
@@ -96,7 +116,11 @@ Unix-domain socket that only the user running it can reach, and mounts it with m
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
 carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
-notifications only invalidate what the client cached, within a second. macOS's client cannot give a file the owner or group 0 while it maps ids through its
+notifications only invalidate what the client cached, within a second. The mount is soft: a
+request that the filesystem takes more than some ten seconds to answer may fail with `ETIMEDOUT`.
+Unmounting is as with macFUSE, but that `MountOption::AutoUnmount` has macOS unmount the
+filesystem of a process that has gone, about a minute after it finds that nothing answers.
+macOS's client cannot give a file the owner or group 0 while it maps ids through its
 identity service: `chown` fails with "No space left on device".
 `sudo sysctl vfs.generic.nfs.client.idmap_ctrl=0` has it map them itself. See `src/mnt/nfs/mod.rs`
 for the details.
@@ -159,5 +183,7 @@ Fork, hack, ~~submit pull request~~. Make sure to make it useful for the target 
 
 [FUSE for Linux]: https://github.com/libfuse/libfuse/
 [FUSE for macOS]: https://macfuse.github.io
+[macFUSE troubleshooting]: https://github.com/macfuse/macfuse/wiki/Troubleshooting
+[macFUSE troubleshooting for developers]: https://github.com/macfuse/macfuse/wiki/Troubleshooting-(Developer)
 [FUSE-T]: https://www.fuse-t.org
 [FUSE for FreeBSD]: https://wiki.freebsd.org/FUSEFS
