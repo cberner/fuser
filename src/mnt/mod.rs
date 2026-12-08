@@ -228,7 +228,8 @@ pub(crate) enum Unmount {
     /// again
     Orderly,
     /// The mount is given up with this unmount, and nothing is left to try another with: a
-    /// filesystem in use is unmounted by force, which fails what its users are doing
+    /// filesystem that it fails for, as one in use, is unmounted by force, which fails what
+    /// its users are doing
     Final,
 }
 

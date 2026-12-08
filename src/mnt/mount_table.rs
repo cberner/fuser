@@ -153,9 +153,9 @@ pub(crate) enum Unmounted {
 /// unmount(2) takes the path alone, and unmounts whatever that names: so the table is asked
 /// first whether it still names the filesystem.
 ///
-/// A filesystem in use stays mounted, which is `EBUSY`: unless the unmount is final, when it
-/// is unmounted by force. Only where the table tells that the path names it, though: force
-/// is not for a filesystem that may be someone else's
+/// A filesystem that cannot be unmounted stays mounted, as one in use does, which is `EBUSY`:
+/// unless the unmount is final, when it is unmounted by force. Only where the table tells
+/// that the path names it, though: force is not for a filesystem that may be someone else's
 pub(crate) fn unmount_filesystem(
     system: &impl System,
     mountpoint: &CStr,
@@ -183,18 +183,20 @@ pub(crate) fn unmount_filesystem(
             Err(Errno::EINVAL) => return Ok(Unmounted::Before),
             Err(failed) => failed,
         };
-        if how == Unmount::Orderly || failed != Errno::EBUSY {
+        if how == Unmount::Orderly {
             return Err(failed);
         }
+        // Whatever it failed with: a filesystem that nothing serves any more fails what an
+        // unmount asks of it, which force does not ask
         if presence != Some(Presence::Mounted) {
             log::warn!(
-                "{mountpoint:?} is in use. Not unmounting it by force, as the mount table does \
-                 not tell what is mounted on it"
+                "Unmounting {mountpoint:?}: {failed}. Not unmounting it by force, as the mount \
+                 table does not tell what is mounted on it"
             );
             return Err(failed);
         }
         if pauses == 0 {
-            log::warn!("{mountpoint:?} is in use: unmounting it by force");
+            log::warn!("Unmounting {mountpoint:?}: {failed}. Unmounting it by force");
         }
         match system.unmount(mountpoint, true) {
             Ok(()) => return Ok(Unmounted::Now),
@@ -230,6 +232,8 @@ pub(crate) mod fake {
         pub(crate) listed: Cell<bool>,
         /// Whether every filesystem is in use
         pub(crate) in_use: Cell<bool>,
+        /// Whether nothing serves the filesystems, which fails what an unmount asks of them
+        pub(crate) unserved: Cell<bool>,
         /// An unmount by someone else that is under way
         pub(crate) unmounting: RefCell<Option<Unmounting>>,
         /// The unmounts asked for: of which path, and whether by force
@@ -251,6 +255,7 @@ pub(crate) mod fake {
                 mounted: RefCell::new(mounted.iter().map(|&mounted| mounted.clone()).collect()),
                 listed: Cell::new(true),
                 in_use: Cell::new(false),
+                unserved: Cell::new(false),
                 unmounting: RefCell::new(None),
                 unmounts: RefCell::new(Vec::new()),
                 pauses: Cell::new(0),
@@ -295,10 +300,17 @@ pub(crate) mod fake {
             let being_unmounted = unmounting
                 .as_ref()
                 .is_some_and(|unmounting| unmounting.on.as_c_str() == mountpoint);
-            if being_unmounted || (self.in_use.get() && !force) {
+            let refused = if being_unmounted || (self.in_use.get() && !force) {
+                Some(Errno::EBUSY)
+            } else if self.unserved.get() && !force {
+                Some(Errno::EIO)
+            } else {
+                None
+            };
+            if let Some(refused) = refused {
                 let mounted = self.mounted.borrow();
                 return match mounted.iter().any(|it| it.on.as_c_str() == mountpoint) {
-                    true => Err(Errno::EBUSY),
+                    true => Err(refused),
                     false => Err(Errno::EINVAL),
                 };
             }
@@ -413,6 +425,23 @@ mod test {
         assert_eq!(system.pauses(), 0);
     }
 
+    /// A filesystem that nothing serves any more cannot write out what it holds, which fails
+    /// its unmount with whatever error that is: it is not left mounted for that
+    #[test]
+    fn a_filesystem_that_fails_its_unmount_is_unmounted_by_force_when_its_mount_is_given_up() {
+        let ours = mounted(2, MOUNTPOINT);
+        let system = Mounts::of(&[&ours]);
+        system.unserved.set(true);
+        let orderly = unmount_filesystem(&system, MOUNTPOINT, is(&ours), Unmount::Orderly);
+        assert_eq!(orderly, Err(Errno::EIO));
+        assert_eq!(system.fsids(), [2]);
+
+        let last = unmount_filesystem(&system, MOUNTPOINT, is(&ours), Unmount::Final);
+        assert_eq!(last, Ok(Unmounted::Now));
+        assert_eq!(system.unmounts(), asked(&[false, false, true]));
+        assert_eq!(system.fsids(), []);
+    }
+
     /// Without a mount table to go by, or anything to find the filesystem in it by, the mount
     /// point is unmounted as it was before one was asked
     #[test]
@@ -446,14 +475,17 @@ mod test {
         let last = unmount_filesystem(&system, MOUNTPOINT, is(&ours), Unmount::Final);
         assert_eq!(last, Err(Errno::EBUSY));
 
-        let system = Mounts::of(&[&other]);
-        system.in_use.set(true);
         let unknown = None::<fn(&Mounted) -> bool>;
-        let last = unmount_filesystem(&system, MOUNTPOINT, unknown, Unmount::Final);
-        assert_eq!(last, Err(Errno::EBUSY));
-        assert_eq!(system.unmounts(), asked(&[false]));
-        assert_eq!(system.fsids(), [3]);
-        assert_eq!(system.pauses(), 0);
+        for (unserved, failure) in [(false, Errno::EBUSY), (true, Errno::EIO)] {
+            let system = Mounts::of(&[&other]);
+            system.in_use.set(!unserved);
+            system.unserved.set(unserved);
+            let last = unmount_filesystem(&system, MOUNTPOINT, unknown, Unmount::Final);
+            assert_eq!(last, Err(failure));
+            assert_eq!(system.unmounts(), asked(&[false]));
+            assert_eq!(system.fsids(), [3]);
+            assert_eq!(system.pauses(), 0);
+        }
     }
 
     /// While someone else unmounts a filesystem, nobody else can: not even by force
