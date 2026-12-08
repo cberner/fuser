@@ -235,6 +235,19 @@ fn fusermount_version(output: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// How a filesystem is unmounted where unmounting is eager, as on macOS, and so fails for
+/// one in use
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unmount {
+    /// A filesystem in use stays mounted, and served: the unmount fails, and can be tried
+    /// again
+    Orderly,
+    /// The mount is given up with this unmount, and nothing is left to try another with: a
+    /// filesystem that it fails for, as one in use, is unmounted by force, which fails what
+    /// its users are doing
+    Final,
+}
+
 #[derive(Debug)]
 enum MountImpl {
     #[cfg(fuser_mount_impl = "pure-rust")]
@@ -248,16 +261,24 @@ enum MountImpl {
 }
 
 impl MountImpl {
-    fn umount_impl(&mut self) -> io::Result<()> {
+    /// `how` only makes a difference on macOS: unmounting is lazy on Linux, and never forced
+    /// on the BSDs
+    #[cfg_attr(
+        not(any(fuser_macfuse_fskit, fuser_mount_impl = "nfs")),
+        expect(unused_variables)
+    )]
+    fn umount_impl(&mut self, how: Unmount) -> io::Result<()> {
         match self {
             #[cfg(fuser_mount_impl = "pure-rust")]
             MountImpl::Pure(mount) => mount.umount_impl(),
-            #[cfg(fuser_mount_impl = "libfuse2")]
+            #[cfg(all(fuser_mount_impl = "libfuse2", not(fuser_macfuse_fskit)))]
             MountImpl::Fuse2(mount) => mount.umount_impl(),
+            #[cfg(fuser_macfuse_fskit)]
+            MountImpl::Fuse2(mount) => mount.umount_impl(how),
             #[cfg(fuser_mount_impl = "libfuse3")]
             MountImpl::Fuse3(mount) => mount.umount_impl(),
             #[cfg(fuser_mount_impl = "nfs")]
-            MountImpl::Nfs(mount) => mount.umount_impl(),
+            MountImpl::Nfs(mount) => mount.umount_impl(how),
         }
     }
 }
@@ -381,14 +402,15 @@ impl Mount {
         true
     }
 
-    pub(crate) fn umount(mut self) -> io::Result<()> {
+    /// Unmounts, and gives up the mount whether or not that unmounted it
+    pub(crate) fn umount(mut self, how: Unmount) -> io::Result<()> {
         match self.mount_impl.take() {
             Some(mut mount) => {
                 if !self.should_unmount() {
                     return Ok(());
                 }
                 info!("Unmounting {}", self.mount_point.display());
-                mount.umount_impl()
+                mount.umount_impl(how)
             }
             None => Ok(()),
         }
@@ -401,7 +423,7 @@ impl Mount {
         if self.mount_impl.is_some() && self.should_unmount() {
             info!("Unmounting {}", self.mount_point.display());
             if let Some(mount) = &mut self.mount_impl {
-                mount.umount_impl()?;
+                mount.umount_impl(Unmount::Orderly)?;
             }
         }
         self.mount_impl = None;
@@ -415,7 +437,7 @@ impl Drop for Mount {
             if !self.should_unmount() {
                 return;
             }
-            if let Err(err) = mount.umount_impl() {
+            if let Err(err) = mount.umount_impl(Unmount::Final) {
                 // This is not necessarily an error: may happen if a user called 'umount'.
                 warn!("Unmount failed: {}", err);
             }
@@ -480,16 +502,30 @@ pub(crate) fn connection_ended(fuse_device: &DevFuse, timeout: std::time::Durati
 /// but it need not be: their unmount is eager, failing with EBUSY while the filesystem
 /// is in use, and a successful one has torn the connection down. FreeBSD's sends
 /// FUSE_DESTROY and marks the connection dead before returning, which ends the session
-/// loop (single-threaded on these platforms). The same is assumed of macFUSE, where it
-/// is untested.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd"
+/// loop (single-threaded on the BSDs). The NFS backend ends its session itself once it
+/// has unmounted, with however many event loops it runs.
+#[cfg(all(
+    any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ),
+    not(fuser_macfuse_fskit)
 ))]
 pub(crate) fn connection_ended(_fuse_device: &DevFuse, _timeout: std::time::Duration) -> bool {
+    true
+}
+
+/// macFUSE ends the session of a volume that was unmounted, by closing its end of the
+/// connection. A session that still runs after `timeout` is ended from here: its volume is
+/// gone, so it has nothing left to serve
+#[cfg(fuser_macfuse_fskit)]
+pub(crate) fn connection_ended(fuse_device: &DevFuse, timeout: std::time::Duration) -> bool {
+    if let Some(channel) = &fuse_device.mf_channel {
+        channel.end_within(timeout);
+    }
     true
 }
 
@@ -788,7 +824,7 @@ mod test {
             fields[3]
         );
 
-        mount.umount().unwrap();
+        mount.umount(Unmount::Final).unwrap();
         ManuallyDrop::into_inner(tmp);
     }
 
@@ -842,7 +878,7 @@ mod test {
         // already gone, on every mount backend (issue #658: the libfuse backends
         // used to fail with EINVAL here and log a spurious warning)
         mount
-            .umount()
+            .umount(Unmount::Final)
             .expect("unmount after external unmount must succeed");
         ManuallyDrop::into_inner(tmp);
     }
@@ -863,7 +899,7 @@ mod test {
         let (file, mount) = Mount::new(&mountpoint, &options, SessionACL::default()).unwrap();
         assert!(is_mounted(&file));
 
-        mount.umount().expect("unmount must succeed");
+        mount.umount(Unmount::Final).expect("unmount must succeed");
         let mnt = cmd_mount();
         assert!(
             !mnt.contains(&*mountpoint.to_string_lossy()),
@@ -896,14 +932,16 @@ mod test {
         assert!(is_mounted(&file_b));
 
         mount_a
-            .umount()
+            .umount(Unmount::Final)
             .expect("unmount after external unmount must succeed");
         assert!(
             is_mounted(&file_b),
             "teardown of the old session must not unmount the replacement filesystem"
         );
 
-        mount_b.umount().expect("replacement unmount must succeed");
+        mount_b
+            .umount(Unmount::Final)
+            .expect("replacement unmount must succeed");
         ManuallyDrop::into_inner(tmp);
     }
 

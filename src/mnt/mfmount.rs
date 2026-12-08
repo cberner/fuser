@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use nix::errno::Errno;
 
+use crate::mnt::Unmount;
 use crate::mnt::mount_table;
 use crate::mnt::mount_table::Mounted;
 use crate::mnt::mount_table::Unmounted;
@@ -262,6 +263,17 @@ impl MfChannel {
         self.channel.close();
     }
 
+    /// Waits for the session to end, which closes the channel, as it does once macFUSE has
+    /// closed its end for a volume that was unmounted. A session that has not ended after
+    /// `timeout` is ended by closing the channel here
+    pub(crate) fn end_within(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.channel.is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.channel.close();
+    }
+
     /// Receive one message into `buffer`, as read(2) does on a FUSE device
     pub(crate) fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
         let api = api().map_err(|_| Errno::ENODEV)?;
@@ -373,7 +385,7 @@ impl PendingMount {
     /// Unmounts the volume from `mountpoint`, if that still names it: one that someone else
     /// unmounted is left alone, with whatever was mounted in its place. A mount that has not
     /// completed is given up instead. Either way the session ends
-    pub(crate) fn unmount(&self, mountpoint: &CStr) -> io::Result<()> {
+    pub(crate) fn unmount(&self, mountpoint: &CStr, how: Unmount) -> io::Result<()> {
         let mut progress = self.progress.lock();
         let unmounted = match &*progress {
             Progress::Mounted(volume) => {
@@ -381,7 +393,7 @@ impl PendingMount {
                 let is_it = volume
                     .as_ref()
                     .map(|volume| move |mounted: &Mounted| mounted == volume);
-                mount_table::unmount_filesystem(mountpoint, is_it)?
+                mount_table::unmount_filesystem(mountpoint, is_it, how)?
             }
             // unmount(2) finds nothing mounted yet. The mount fails once the session has ended
             Progress::Mounting | Progress::Ended => Unmounted::Before,

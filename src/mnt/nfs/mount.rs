@@ -25,6 +25,7 @@ use super::service::Service;
 use crate::MountOption;
 use crate::SessionACL;
 use crate::dev_fuse::DevFuse;
+use crate::mnt::Unmount;
 use crate::mnt::mount_table;
 use crate::mnt::mount_table::Mounted;
 use crate::mnt::mount_table::Presence;
@@ -157,7 +158,7 @@ impl MountImpl {
             watcher: Some(watcher),
         };
         if let Some(err) = mount.early_failure() {
-            let _ = mount.umount_impl();
+            let _ = mount.umount_impl(Unmount::Final);
             return Err(err);
         }
         Ok((device, mount))
@@ -223,7 +224,7 @@ impl MountImpl {
         Ok(())
     }
 
-    pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
+    pub(crate) fn umount_impl(&mut self, how: Unmount) -> io::Result<()> {
         let mut state = self.shared.state.lock();
         match state.phase {
             Phase::Mounting => {
@@ -239,7 +240,8 @@ impl MountImpl {
                 // One that someone else unmounted since the watcher last looked is left
                 // alone, with whatever is mounted there by now
                 let ours = |mounted: &Mounted| shared.is_mounted_as(mounted);
-                let unmounted = mount_table::unmount_filesystem(&shared.mountpoint, Some(ours));
+                let unmounted =
+                    mount_table::unmount_filesystem(&shared.mountpoint, Some(ours), how);
                 if let Err(err) = unmounted {
                     // Still mounted, and still served: the watcher ends the session once
                     // whoever holds it busy lets go and it is unmounted
