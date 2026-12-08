@@ -73,14 +73,25 @@ sudo yum install fuse-devel pkgconfig
 
 Install [FUSE for macOS], which can be obtained from their website or installed using Homebrew.
 Building does not need it, nor `pkg-config`: fuser loads macFUSE's MFMount framework when it
-mounts. Only the latest macFUSE release is supported, and fuser mounts with its
-FSKit backend, which needs no kernel extension. macFUSE's file system extensions must be enabled in
-System Settings > General > Login Items & Extensions > File System Extensions. fuser's macOS CI
-tests this backend.
+mounts. Only the latest macFUSE release is supported, on the latest macOS release: macOS 27 or
+later. fuser mounts with macFUSE's FSKit backend, which needs no kernel extension. macFUSE's
+file system extensions must be enabled in System Settings > General > Login Items & Extensions >
+File System Extensions. fuser's macOS CI tests this backend.
 
-FSKit does not tell the filesystem who made a request: `Request::uid()`, `gid()` and `pid()` are
-0, and `SessionACL` is not enforced by fuser. macFUSE's FSKit backend also does not support the
-notification API yet.
+What differs from Linux:
+
+* Mount as the logged-in user: a mount by root, as with `sudo`, may fail. See macFUSE's
+  troubleshooting pages for [users][macFUSE troubleshooting] and
+  [developers][macFUSE troubleshooting for developers].
+* Do not `fork()` after mounting: the connection to macFUSE does not survive in the child.
+* Unmounting is not lazy: `SessionUnmounter::unmount()` fails with `EBUSY` while the filesystem
+  is in use.
+* A process that exits without unmounting leaves its filesystem mounted, until
+  `umount <mountpoint>`. `MountOption::AutoUnmount` is ignored.
+* `SessionACL::Owner`, the default, also allows root: macFUSE's own requests read as root's.
+* `chown` succeeds without reaching the filesystem, as macFUSE mounts with `noowners`.
+* macFUSE speaks FUSE protocol 7.19, and its FSKit backend does not support the notification
+  API yet.
 
 macFUSE's kernel extension is not supported, and fuser refuses a `backend=` mount option other
 than `backend=fskit`.
@@ -93,8 +104,11 @@ Unix-domain socket that only the user running it can reach, and mounts it with m
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
 carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
-notifications only invalidate what the client cached, within a second. macOS's client cannot give a file the owner or group 0 while it maps ids through its
-identity service: `chown` fails with "No space left on device".
+notifications only invalidate what the client cached, within a second. The mount is soft: a
+request that takes the filesystem more than about ten seconds may fail with `ETIMEDOUT`. With
+`MountOption::AutoUnmount`, macOS unmounts the filesystem of a process that has gone, after
+about a minute. macOS's client cannot give a file the owner or group 0 while it maps ids
+through its identity service: `chown` fails with "No space left on device".
 `sudo sysctl vfs.generic.nfs.client.idmap_ctrl=0` has it map them itself. See `src/mnt/nfs/mod.rs`
 for the details.
 
@@ -156,5 +170,7 @@ Fork, hack, ~~submit pull request~~. Make sure to make it useful for the target 
 
 [FUSE for Linux]: https://github.com/libfuse/libfuse/
 [FUSE for macOS]: https://macfuse.github.io
+[macFUSE troubleshooting]: https://github.com/macfuse/macfuse/wiki/Troubleshooting
+[macFUSE troubleshooting for developers]: https://github.com/macfuse/macfuse/wiki/Troubleshooting-(Developer)
 [FUSE-T]: https://www.fuse-t.org
 [FUSE for FreeBSD]: https://wiki.freebsd.org/FUSEFS
