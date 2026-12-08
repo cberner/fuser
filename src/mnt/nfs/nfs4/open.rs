@@ -437,6 +437,22 @@ impl Nfs4 {
         }
     }
 
+    /// Ends the session, as `Fuse::shutdown` does, once what clients left open is closed, as
+    /// after an unmount by force: so that the filesystem sees its files flushed and released
+    /// before it is destroyed. Nothing waits for the session, which may not be running: the
+    /// locks taken through the opens are left to go with it
+    pub(crate) fn shutdown(&self) {
+        let left_open: Vec<Open> = {
+            let mut state = self.state.lock();
+            state.locks.clear();
+            state.lock_owners.clear();
+            state.opens.drain().map(|(_, open)| open).collect()
+        };
+        // Which closes each handle, but for one that a call is still using
+        drop(left_open);
+        self.fuse.shutdown();
+    }
+
     /// Finds the file an OPEN names, or makes it, if it is not there and the OPEN creates
     fn resolve_target(&self, current: u64, args: &OpenArgs<'_>) -> Result<OpenTarget> {
         let unchecked = matches!(

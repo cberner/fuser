@@ -2406,6 +2406,32 @@ impl Harness {
     }
 }
 
+/// As after an unmount by force, which does not wait for files to be closed
+#[test]
+fn what_a_client_left_open_is_closed_before_the_filesystem_is_destroyed() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let file = harness.make_file("file", 0o600);
+    let (status, stateid) = harness.open(&file, open_args(clientid, b"writer", 3, None, None));
+    assert_eq!(status, 0);
+    let write = io_args(&stateid, 0, |out| {
+        out.put_u32(0);
+        out.put_opaque(b"data");
+    });
+    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    // And one that has nothing to flush
+    let (status, _) = harness.open(&file, open_args(clientid, b"reader", 1, None, None));
+    assert_eq!(status, 0);
+    let counters = harness.counters.clone();
+    assert_eq!(counters.open.load(Ordering::SeqCst), 2);
+    let flushes = counters.flushes.load(Ordering::SeqCst);
+
+    harness.nfs.shutdown();
+    // The session ends with FUSE_DESTROY: every file handle was released by then
+    harness.finish();
+    assert_eq!(counters.flushes.load(Ordering::SeqCst), flushes + 1);
+}
+
 #[test]
 fn a_lock_is_tested_through_an_open_of_its_client() {
     let mut harness = start(false);
