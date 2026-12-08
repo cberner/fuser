@@ -87,10 +87,11 @@ A filesystem behaves differently there than on Linux, mostly for what macOS and 
   [developers][macFUSE troubleshooting for developers].
 * Do not `fork()` once the filesystem is mounted and carry on in the child, to run in the
   background for instance: the connection to macFUSE does not survive there.
-* Unmounting is not lazy. `Session::unmount()` and `SessionUnmounter::unmount()` fail with
-  `EBUSY` while the filesystem is in use, and leave it mounted. Dropping the session, or
+* Unmounting is not lazy. `SessionUnmounter::unmount()` fails with `EBUSY` while the
+  filesystem is in use, and leaves it mounted. Dropping the session, or
   `BackgroundSession::umount_and_join()`, unmounts it by force then, which fails whatever its
-  users do from then on.
+  users do from then on. A mount completes only once the session runs: unmounting before
+  then, as `Session::unmount()` does, gives the mount up.
 * Nothing unmounts the filesystem of a process that exits without unmounting, or is killed, as
   by Ctrl-C where the signal is not handled: it stays mounted, and fails whatever is asked of
   it, until it is unmounted, as with `umount <mountpoint>`. `MountOption::AutoUnmount` is
