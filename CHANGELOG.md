@@ -53,6 +53,10 @@ Bug fixes:
   passed to macFUSE, which has no such options. `MountOption::AutoUnmount` is ignored with a
   warning, as nothing unmounts for a process that has exited there, and is no longer refused
   with `SessionACL::Owner` for want of a `fusermount`
+* macOS: the connection to macFUSE is closed as soon as the session's event loop has ended, also
+  while its `BackgroundSession` is still held, as after a panic in a `Filesystem` method.
+  macFUSE then knows that nothing serves the volume, where requests waited for a session that
+  had gone
 * Fix a read of uninitialized memory when mounting through `fusermount`, reported by
   MemorySanitizer
 * Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`

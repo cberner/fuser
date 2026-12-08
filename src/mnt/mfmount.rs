@@ -229,6 +229,12 @@ impl MfChannel {
         }
     }
 
+    /// Ends the connection, which tells macFUSE that nothing serves the volume any more:
+    /// what is asked of it then fails, rather than wait for an answer
+    pub(crate) fn close(&self) {
+        self.channel.close();
+    }
+
     /// Receive one message into `buffer`, as read(2) does on a FUSE device
     pub(crate) fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
         let api = api().map_err(|_| Errno::ENODEV)?;
@@ -359,7 +365,7 @@ fn mount_result(result: i32) -> io::Result<()> {
 
 impl Drop for MfChannel {
     fn drop(&mut self) {
-        self.channel.close();
+        self.close();
     }
 }
 

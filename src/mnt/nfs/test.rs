@@ -127,6 +127,8 @@ pub(crate) struct Counters {
     pub(crate) endless_listing: AtomicBool,
     /// Whether files are answered to be larger than FUSE's offsets reach, as by such a one
     pub(crate) oversized: AtomicBool,
+    /// Whether statfs panics, as a filesystem with a bug does
+    pub(crate) panicking_statfs: AtomicBool,
     /// How often a file was opened to be written
     pub(crate) write_opens: AtomicU64,
     /// Syncs yet to fail likewise
@@ -847,6 +849,7 @@ impl Filesystem for MemFs {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        assert!(!self.counters.panicking_statfs.load(Ordering::SeqCst));
         reply.statfs(100, 50, 40, 10, 5, 512, NAME_MAX, 4096);
     }
 }
@@ -942,6 +945,32 @@ fn requests_fail_once_the_session_has_gone() {
     // Without FUSE_DESTROY, as when the session fails
     drop(session);
     assert_eq!(fuse.getattr(ROOT).unwrap_err(), libc::ENOTCONN);
+}
+
+/// As by a panic in the filesystem, which leaves the `BackgroundSession` holding the device
+#[test]
+fn requests_fail_once_the_session_thread_has_gone() {
+    let mounted = mount();
+    mounted
+        .counters
+        .panicking_statfs
+        .store(true, Ordering::SeqCst);
+    // Answered by the reply that the unwinding drops
+    assert_eq!(mounted.fuse.statfs(ROOT).unwrap_err(), libc::EIO);
+    // No one is left to read this one: it must fail rather than wait
+    let fuse = mounted.fuse.clone();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || answer.send(fuse.getattr(ROOT)));
+    let answered = answered.recv_timeout(Duration::from_secs(30));
+    // What ends a request that waits after all, so that the test ends
+    mounted.fuse.shutdown();
+    // Failed as it waited, or refused once the connection had closed
+    let error = answered.expect("a request waits for a session that has gone");
+    assert!(
+        matches!(error, Err(libc::EIO | libc::ENOTCONN)),
+        "{error:?}"
+    );
+    assert!(mounted.background.join().is_err());
 }
 
 #[test]
