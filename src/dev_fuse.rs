@@ -31,18 +31,31 @@ impl AsFd for DevFuse {
     }
 }
 
-/// A session that ends without `Fuse::shutdown` closes the in-process connection, so that the
-/// server's requests fail rather than wait for replies that never come
+/// An in-process connection that no session ever read is closed with the device, for the same
+/// reason as in `readers_gone`
 #[cfg(any(fuser_mount_impl = "nfs", test))]
 impl Drop for DevFuse {
     fn drop(&mut self) {
-        if let Some(transport) = &self.transport {
-            transport.close();
-        }
+        self.readers_gone();
     }
 }
 
 impl DevFuse {
+    /// Called once no event loop of the session is left to read requests. A connection that
+    /// is not the kernel's own is closed, so that what is asked of the session from then on
+    /// fails rather than wait for replies that never come. The kernel's stays as it is: it
+    /// is closed with its last holder
+    pub(crate) fn readers_gone(&self) {
+        #[cfg(fuser_macfuse_fskit)]
+        if let Some(channel) = &self.mf_channel {
+            channel.close();
+        }
+        #[cfg(any(fuser_mount_impl = "nfs", test))]
+        if let Some(transport) = &self.transport {
+            transport.close();
+        }
+    }
+
     pub(crate) fn new(file: File) -> Self {
         Self {
             file,
