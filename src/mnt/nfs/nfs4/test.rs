@@ -12,6 +12,7 @@ use super::super::rpc;
 use super::super::test::Counters;
 use super::super::test::NAME_MAX;
 use super::super::test::TestMount;
+use super::super::test::await_releases;
 use super::super::test::mount_with;
 use super::super::test::test_user;
 use super::super::xdr::Reader;
@@ -1497,9 +1498,9 @@ fn idle_handles_are_released() {
     harness.fuse.release_idle(Duration::from_secs(60));
     harness.attrs(&file, &[FATTR4_TYPE]);
     assert_eq!(harness.counters.open.load(Ordering::SeqCst), 2);
-    // Released once idle. The release is answered before this later request is
+    // Released once idle
     harness.fuse.release_idle(Duration::ZERO);
-    harness.attrs(&file, &[FATTR4_TYPE]);
+    await_releases(&harness.fuse);
     assert_eq!(harness.counters.open.load(Ordering::SeqCst), 0);
     harness.finish();
 }
@@ -2427,7 +2428,7 @@ fn what_a_client_left_open_is_closed_before_the_filesystem_is_destroyed() {
     let flushes = counters.flushes.load(Ordering::SeqCst);
 
     harness.nfs.shutdown();
-    // The session ends with FUSE_DESTROY: every file handle was released by then
+    // Every file handle was released by the time the filesystem was destroyed
     harness.finish();
     assert_eq!(counters.flushes.load(Ordering::SeqCst), flushes + 1);
 }
@@ -2734,8 +2735,7 @@ fn a_handle_outlives_its_open_while_a_call_uses_it() {
     let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 2, None, None));
     assert_eq!(status, 0);
     let open = |harness: &Harness| {
-        // Each release is answered before a later request is
-        harness.fuse.getattr(ROOT).unwrap();
+        await_releases(&harness.fuse);
         harness.counters.open.load(Ordering::SeqCst)
     };
     // A COMMIT that has found the handles to sync, as another call closes the file
@@ -3082,8 +3082,7 @@ fn opens_and_their_handles() {
     let session = harness.session.take().unwrap();
     harness.ok(&[(OP_DESTROY_SESSION, session.to_vec())]);
     harness.ok(&[destroy]);
-    // The releases are posted: answered before this later request is
-    harness.fuse.getattr(ROOT).unwrap();
+    await_releases(&harness.fuse);
     assert_eq!(harness.counters.open.load(Ordering::SeqCst), 0);
     harness.finish();
 }
