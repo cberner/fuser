@@ -1611,7 +1611,7 @@ mod op {
 
     /// Rename a file.
     ///
-    /// TODO: Document the differences to [`Rename`] and [`Exchange`]
+    /// TODO: Document the differences to [`Rename`]
     #[derive(Debug)]
     pub(crate) struct Rename2<'a> {
         #[expect(dead_code)]
@@ -1739,48 +1739,6 @@ mod op {
         }
     }
 
-    /// `MacOS` only: Query extended times (`bkuptime` and `crtime`). Set `fuse_init_out.flags`
-    /// during init to `FUSE_XTIMES` to enable
-    #[cfg(target_os = "macos")]
-    #[derive(Debug)]
-    pub(crate) struct GetXTimes<'a> {
-        header: &'a fuse_in_header,
-    }
-    #[cfg(target_os = "macos")]
-    impl GetXTimes<'_> {
-        pub(crate) fn nodeid(&self) -> INodeNo {
-            INodeNo(self.header.nodeid)
-        }
-    }
-    // API TODO: Consider `rename2(RENAME_EXCHANGE)`
-    /// `MacOS` only (undocumented)
-    #[cfg(target_os = "macos")]
-    #[derive(Debug)]
-    pub(crate) struct Exchange<'a> {
-        #[expect(dead_code)]
-        header: &'a fuse_in_header,
-        arg: &'a fuse_exchange_in,
-        oldname: &'a Path,
-        newname: &'a Path,
-    }
-    #[cfg(target_os = "macos")]
-    impl<'a> Exchange<'a> {
-        pub(crate) fn from(&self) -> FilenameInDir<'a> {
-            FilenameInDir::<'a> {
-                dir: INodeNo(self.arg.olddir),
-                name: self.oldname,
-            }
-        }
-        pub(crate) fn to(&self) -> FilenameInDir<'a> {
-            FilenameInDir::<'a> {
-                dir: INodeNo(self.arg.newdir),
-                name: self.newname,
-            }
-        }
-        pub(crate) fn options(&self) -> u64 {
-            self.arg.options
-        }
-    }
     /// TODO: Document
     #[derive(Debug)]
     pub(crate) struct CuseInit<'a> {
@@ -2059,15 +2017,6 @@ mod op {
                 header,
                 name: data.fetch_str()?,
             }),
-            #[cfg(target_os = "macos")]
-            fuse_opcode::FUSE_GETXTIMES => Operation::GetXTimes(GetXTimes { header }),
-            #[cfg(target_os = "macos")]
-            fuse_opcode::FUSE_EXCHANGE => Operation::Exchange(Exchange {
-                header,
-                arg: data.fetch()?,
-                oldname: data.fetch_str()?.as_ref(),
-                newname: data.fetch_str()?.as_ref(),
-            }),
 
             fuse_opcode::CUSE_INIT => Operation::CuseInit(CuseInit {
                 header,
@@ -2133,10 +2082,6 @@ pub(crate) enum Operation<'a> {
 
     #[cfg(target_os = "macos")]
     SetVolName(SetVolName<'a>),
-    #[cfg(target_os = "macos")]
-    GetXTimes(GetXTimes<'a>),
-    #[cfg(target_os = "macos")]
-    Exchange(Exchange<'a>),
 
     #[allow(dead_code)]
     CuseInit(CuseInit<'a>),
@@ -2318,16 +2263,6 @@ impl fmt::Display for Operation<'_> {
 
             #[cfg(target_os = "macos")]
             Operation::SetVolName(x) => write!(f, "SETVOLNAME name {:?}", x.name()),
-            #[cfg(target_os = "macos")]
-            Operation::GetXTimes(_) => write!(f, "GETXTIMES"),
-            #[cfg(target_os = "macos")]
-            Operation::Exchange(x) => write!(
-                f,
-                "EXCHANGE from {:?}, to {:?}, options {:#x}",
-                x.from(),
-                x.to(),
-                x.options()
-            ),
 
             Operation::CuseInit(_) => write!(f, "CUSE_INIT"),
         }

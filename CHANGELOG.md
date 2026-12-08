@@ -22,6 +22,10 @@ Breaking changes:
   is no longer linked on macOS, so building needs neither macFUSE nor `pkg-config`
 * Remove the `macos-no-mount` feature. It let macOS code be checked on other platforms without
   macFUSE's libfuse, which macOS builds no longer link: check with `--target` alone
+* macOS: remove `Filesystem::getxtimes()`, `Filesystem::exchange()` and `ReplyXTimes`, and stop
+  requesting `InitFlags::FUSE_XTIMES`. macFUSE's FSKit backend never sends either request: it
+  does not offer `FUSE_XTIMES`, and refuses `exchangedata(2)` itself. Creation times come with
+  `getattr()`
 
 New features:
 * Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE, through
