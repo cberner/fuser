@@ -70,11 +70,12 @@
 //!   seconds to answer may fail with ETIMEDOUT, and one whose caller gets a signal fails with
 //!   EINTR at once. The client may still wait for the filesystem's answer: it finishes an
 //!   interrupted read itself, and closing the file waits for that. When the client gives up
-//!   on a request, and sends another in its place, the filesystem is sent `FUSE_INTERRUPT`
-//!   for the request it is running, as by the kernel, and the call begins no more NFS
-//!   operations: one begun finishes, with what it sends to undo a change. No more than 16
-//!   requests run at once: a filesystem holding that many up stalls the mount until it
-//!   answers one.
+//!   on a request, and sends another in its place, the session is sent `FUSE_INTERRUPT` for
+//!   the request it is running, as by the kernel. The session has yet to pass one on to the
+//!   filesystem: it answers that it takes none, and is sent no more, so the request runs
+//!   on. The call begins no more NFS operations, though: one begun finishes, with what it
+//!   sends to undo a change. No more than 16 requests run at once: a filesystem holding
+//!   that many up stalls the mount until it answers one.
 //!
 //! macOS's client cannot send owner or group 0 while it maps ids through its identity service
 //! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC
