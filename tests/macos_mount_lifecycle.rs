@@ -1,0 +1,228 @@
+//! How a mount begins and ends on macOS, with macFUSE's FSKit backend (the default build) and
+//! with the experimental NFS backend: both complete their mounts in the background, and
+//! unmount by the mount point's path.
+#![cfg(target_os = "macos")]
+
+use std::ffi::OsStr;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::UNIX_EPOCH;
+
+use fuser::Config;
+use fuser::Errno;
+use fuser::FileAttr;
+use fuser::FileHandle;
+use fuser::FileType;
+use fuser::Filesystem;
+use fuser::Generation;
+use fuser::INodeNo;
+use fuser::ReplyAttr;
+use fuser::ReplyEntry;
+use fuser::ReplyStatfs;
+use fuser::Request;
+
+const TTL: Duration = Duration::from_secs(1);
+/// Far longer than mounting or unmounting takes
+const FINISHED_WITHIN: Duration = Duration::from_secs(60);
+/// For what follows a mount's appearance in the mount table, such as the return of the call
+/// that made it, which takes a fraction of a second
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// One test mounts at a time: what the system makes of a new volume, and how long it takes
+/// to, is not to depend on what the other tests have mounted
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    // Poisoned by a test that failed, which is no reason for the others to fail
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn attr(ino: u64, kind: FileType) -> FileAttr {
+    // SAFETY: neither can fail
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    FileAttr {
+        ino: INodeNo(ino),
+        size: 0,
+        blocks: 0,
+        atime: UNIX_EPOCH,
+        mtime: UNIX_EPOCH,
+        ctime: UNIX_EPOCH,
+        crtime: UNIX_EPOCH,
+        kind,
+        perm: 0o755,
+        nlink: 1,
+        uid,
+        gid,
+        rdev: 0,
+        flags: 0,
+        blksize: 512,
+    }
+}
+
+/// A root holding one empty file, "file", which opens as files do by default
+struct OneFileFs;
+
+impl Filesystem for OneFileFs {
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        if parent == INodeNo::ROOT && name == "file" {
+            reply.entry(&TTL, &attr(2, FileType::RegularFile), Generation(0));
+        } else {
+            reply.error(Errno::ENOENT);
+        }
+    }
+
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        match ino.0 {
+            1 => reply.attr(&TTL, &attr(1, FileType::Directory)),
+            2 => reply.attr(&TTL, &attr(2, FileType::RegularFile)),
+            _ => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        reply.statfs(0, 0, 0, 0, 0, 512, 255, 0);
+    }
+}
+
+/// A directory to mount on. What a test that failed left mounted on it is unmounted before
+/// it goes, by force
+struct MountDir {
+    path: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for MountDir {
+    fn drop(&mut self) {
+        // Fails where nothing is mounted, as after a test that passed
+        let _ = Command::new("/sbin/umount")
+            .arg("-f")
+            .arg(&self.path)
+            .output();
+    }
+}
+
+/// A directory to mount on, and the path the mount table lists a mount on it by
+fn mountpoint() -> (MountDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let dir = MountDir {
+        path: path.clone(),
+        _dir: dir,
+    };
+    (dir, path)
+}
+
+/// Whether the mount table lists a mount on `mountpoint`
+fn is_mounted(mountpoint: &Path) -> bool {
+    let listed = Command::new("/sbin/mount").output().unwrap();
+    assert!(listed.status.success());
+    let on = format!(" on {} (", mountpoint.display());
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .any(|line| line.contains(&on))
+}
+
+/// Runs `work` on a thread of its own, so that a hang fails the test instead of stalling it
+fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, result) = mpsc::channel();
+    std::thread::spawn(move || sender.send(work()));
+    result
+        .recv_timeout(FINISHED_WITHIN)
+        .expect("hung, or panicked")
+}
+
+/// Both ways of mounting return the error of a mount that fails: here for want of a
+/// directory to mount on
+#[test]
+fn a_mount_that_fails_is_an_error() {
+    let _alone = one_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    // Not a directory, so nothing mounts on it
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+
+    let path = file.clone();
+    let blocking = within(move || {
+        fuser::mount(OneFileFs, &path, &Config::default()).map_err(|err| err.to_string())
+    });
+    assert!(blocking.is_err(), "mount() on a file: {blocking:?}");
+
+    let spawned = within(move || {
+        fuser::spawn_mount(OneFileFs, &file, &Config::default())
+            .map(drop)
+            .map_err(|err| err.to_string())
+    });
+    assert!(spawned.is_err(), "spawn_mount() on a file: {spawned:?}");
+}
+
+#[test]
+fn dropping_the_session_unmounts() {
+    let _alone = one_at_a_time();
+    within(|| {
+        let (_dir, mountpoint) = mountpoint();
+        let session = fuser::spawn_mount(OneFileFs, &mountpoint, &Config::default()).unwrap();
+        assert!(is_mounted(&mountpoint));
+        drop(session);
+        assert!(!is_mounted(&mountpoint));
+    });
+}
+
+/// Waits for a mount made by a session that runs on another thread, which `returned` hears
+/// from when it ends
+fn wait_until_mounted(mountpoint: &Path, returned: &mpsc::Receiver<Result<(), String>>) {
+    let deadline = Instant::now() + FINISHED_WITHIN;
+    while !is_mounted(mountpoint) {
+        assert!(Instant::now() < deadline, "not mounted");
+        if let Ok(ended) = returned.try_recv() {
+            panic!("the session ended before it was mounted: {ended:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(SETTLE);
+}
+
+/// `mount()` returns, without an error, once someone else has unmounted the filesystem
+#[test]
+fn mount_returns_once_unmounted() {
+    let _alone = one_at_a_time();
+    let (_dir, mountpoint) = mountpoint();
+    let (sender, returned) = mpsc::channel();
+    let path = mountpoint.clone();
+    std::thread::spawn(move || {
+        sender
+            .send(fuser::mount(OneFileFs, &path, &Config::default()).map_err(|err| err.to_string()))
+    });
+    wait_until_mounted(&mountpoint, &returned);
+
+    unmount_as_someone_else(&mountpoint);
+    let returned = returned
+        .recv_timeout(FINISHED_WITHIN)
+        .expect("mount() did not return once unmounted");
+    assert_eq!(returned, Ok(()));
+    assert!(!is_mounted(&mountpoint));
+}
+
+/// Unmounts with umount(8), as the user may at any time
+fn unmount_as_someone_else(mountpoint: &Path) {
+    // Others may look at a new volume for a moment, and have it in use meanwhile
+    let deadline = Instant::now() + FINISHED_WITHIN / 2;
+    loop {
+        let unmounted = Command::new("/sbin/umount")
+            .arg(mountpoint)
+            .status()
+            .unwrap();
+        if unmounted.success() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "umount failed: {unmounted}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!is_mounted(mountpoint));
+}
