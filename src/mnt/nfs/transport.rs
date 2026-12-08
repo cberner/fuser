@@ -34,11 +34,7 @@ const INVALIDATED_MAX: usize = 1 << 12;
 /// How long the readers of a closed connection wait for an answer that a request still follows,
 /// with nothing else left to read: about as long as the NFS client waits for an answer itself.
 /// The session could not end otherwise, should the answer never come
-const FOLLOWING_WAIT: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    Duration::from_secs(10)
-};
+const FOLLOWING_WAIT: Duration = Duration::from_secs(10);
 
 /// Who a request is made on behalf of
 #[derive(Debug, Clone, Copy)]
@@ -117,10 +113,22 @@ pub(crate) struct Invalidated {
 }
 
 /// A FUSE connection within the process
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Transport {
     state: Mutex<State>,
     readable: Condvar,
+    /// `FOLLOWING_WAIT`, but where a test has it time out
+    following_wait: Duration,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            readable: Condvar::new(),
+            following_wait: FOLLOWING_WAIT,
+        }
+    }
 }
 
 impl Transport {
@@ -228,7 +236,7 @@ impl Transport {
                 return Err(Errno::ENODEV);
             } else if self
                 .readable
-                .wait_for(&mut state, FOLLOWING_WAIT)
+                .wait_for(&mut state, self.following_wait)
                 .timed_out()
             {
                 // Read all the same, so that the filesystem is told of what follows before
@@ -636,14 +644,17 @@ mod test {
 
     #[test]
     fn an_answer_that_does_not_come_does_not_keep_the_session_from_ending() {
-        let transport = Transport::default();
+        let transport = Transport {
+            following_wait: Duration::from_millis(50),
+            ..Transport::default()
+        };
         close_file(&transport, 7);
         transport.close();
         assert_eq!(next(&transport).unwrap().0, FLUSH);
         // The flush is not answered: its release is read all the same, in the end
         let waiting = std::time::Instant::now();
         assert_eq!(next(&transport).unwrap().0, RELEASE);
-        assert!(waiting.elapsed() >= FOLLOWING_WAIT);
+        assert!(waiting.elapsed() >= transport.following_wait);
         assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
 
         // A session that is to end with an error does not wait
