@@ -48,6 +48,8 @@ New features:
   default implementation still forwards them to
 * macOS: mount with macFUSE's FSKit backend, which needs no kernel extension (macFUSE 5.3.3 or
   later)
+* macOS: allow more than one event loop thread with `Config::n_threads`, which was refused
+  outside Linux. `Config::clone_fd` is still Linux-only
 
 Bug fixes:
 * macOS: with macFUSE's FSKit backend, `spawn_mount()` and `Session::spawn()` return once the

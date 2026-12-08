@@ -14,6 +14,7 @@ use fuser::FileAttr;
 use fuser::FileHandle;
 use fuser::FileType;
 use fuser::Filesystem;
+use fuser::FopenFlags;
 use fuser::INodeNo;
 use fuser::LockOwner;
 use fuser::MountOption;
@@ -22,6 +23,7 @@ use fuser::ReplyAttr;
 use fuser::ReplyData;
 use fuser::ReplyDirectory;
 use fuser::ReplyEntry;
+use fuser::ReplyOpen;
 use fuser::Request;
 
 use crate::common::args::CommonArgs;
@@ -96,14 +98,29 @@ const STATS_PER_THREAD_ATTR: FileAttr = FileAttr {
 };
 
 struct HelloFS {
-    reads_per_thread: Vec<AtomicU64>,
+    requests_per_thread: Vec<AtomicU64>,
     next_thread_index: AtomicUsize,
 }
 
 impl HelloFS {
+    /// Counts a request against the event loop thread handling it
+    fn count_request(&self) {
+        let thread_idx = THREAD_INDEX.with(|idx| match idx.get() {
+            Some(i) => i,
+            None => {
+                let new_idx = self.next_thread_index.fetch_add(1, Ordering::SeqCst);
+                idx.set(Some(new_idx));
+                new_idx
+            }
+        });
+        if thread_idx < self.requests_per_thread.len() {
+            self.requests_per_thread[thread_idx].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn stats_content(&self) -> String {
         let mut content = String::new();
-        for count in &self.reads_per_thread {
+        for count in &self.requests_per_thread {
             // Fixed-width so the file size never changes as the counters grow: readers
             // that observe a size change mid-read can see torn content stitched together
             // from two different snapshots
@@ -115,6 +132,7 @@ impl HelloFS {
 
 impl Filesystem for HelloFS {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        self.count_request();
         if u64::from(parent) == 1 && name.to_str() == Some("hello.txt") {
             reply.entry(&TTL, &HELLO_TXT_ATTR, fuser::Generation(0));
         } else if u64::from(parent) == 1 && name.to_str() == Some("stats-per-thread") {
@@ -129,6 +147,7 @@ impl Filesystem for HelloFS {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        self.count_request();
         match u64::from(ino) {
             1 => reply.attr(&TTL, &HELLO_DIR_ATTR),
             2 => reply.attr(&TTL, &HELLO_TXT_ATTR),
@@ -143,38 +162,50 @@ impl Filesystem for HelloFS {
         }
     }
 
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        self.count_request();
+        // The stats change as requests arrive, and macOS keeps file data cached across
+        // opens, so have each read of them reach the filesystem
+        let flags = if u64::from(ino) == 3 {
+            FopenFlags::FOPEN_DIRECT_IO
+        } else {
+            FopenFlags::empty()
+        };
+        reply.opened(FileHandle(0), flags);
+    }
+
     fn read(
         &self,
         _req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
-        _size: u32,
+        size: u32,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let thread_idx = THREAD_INDEX.with(|idx| match idx.get() {
-            Some(i) => i,
-            None => {
-                let new_idx = self.next_thread_index.fetch_add(1, Ordering::SeqCst);
-                idx.set(Some(new_idx));
-                new_idx
-            }
-        });
-        if thread_idx < self.reads_per_thread.len() {
-            self.reads_per_thread[thread_idx].fetch_add(1, Ordering::Relaxed);
-        }
+        self.count_request();
+        // At most `size` bytes: more fails the read, as with direct I/O the size is the
+        // caller's own
+        let range = |len: usize| {
+            let start = (offset as usize).min(len);
+            start..len.min(start + size as usize)
+        };
         if u64::from(ino) == 2 {
-            reply.data(&HELLO_TXT_CONTENT.as_bytes()[offset as usize..]);
+            let bytes = HELLO_TXT_CONTENT.as_bytes();
+            reply.data(&bytes[range(bytes.len())]);
         } else if u64::from(ino) == 3 {
             let content = self.stats_content();
             let bytes = content.as_bytes();
-            if offset as usize >= bytes.len() {
-                reply.data(&[]);
-            } else {
-                reply.data(&bytes[offset as usize..]);
-            }
+            reply.data(&bytes[range(bytes.len())]);
         } else {
             reply.error(Errno::ENOENT);
         }
@@ -188,6 +219,7 @@ impl Filesystem for HelloFS {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        self.count_request();
         if u64::from(ino) != 1 {
             reply.error(Errno::ENOENT);
             return;
@@ -218,7 +250,7 @@ fn main() {
     cfg.mount_options
         .extend([MountOption::RO, MountOption::FSName("hello".to_string())]);
     let fs = HelloFS {
-        reads_per_thread: (0..args.common_args.n_threads)
+        requests_per_thread: (0..args.common_args.n_threads)
             .map(|_| AtomicU64::new(0))
             .collect(),
         next_thread_index: AtomicUsize::new(0),

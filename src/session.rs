@@ -353,7 +353,7 @@ impl<FS: Filesystem> Session<FS> {
     /// thread with its own request buffer, so filesystem methods may be called concurrently.
     /// With one thread, the default, requests are dispatched one at a time, but a method may
     /// still reply later from a thread of its own. More than one thread is supported on
-    /// Linux only.
+    /// Linux and macOS.
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
@@ -371,10 +371,10 @@ impl<FS: Filesystem> Session<FS> {
 
         let n_threads = config.n_threads.unwrap_or(1);
 
-        if !cfg!(target_os = "linux") && n_threads != 1 {
-            // TODO: check whether it works on macOS/FreeBSD and enable if it works.
+        if !cfg!(any(target_os = "linux", target_os = "macos")) && n_threads != 1 {
+            // TODO: check whether it works on the BSDs and enable if it works.
             return Err(io::Error::other(
-                "n_threads != 1 is only supported on Linux",
+                "n_threads != 1 is only supported on Linux and macOS",
             ));
         }
 
