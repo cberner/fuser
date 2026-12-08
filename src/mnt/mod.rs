@@ -398,14 +398,15 @@ impl Mount {
         true
     }
 
-    pub(crate) fn umount(mut self) -> io::Result<()> {
+    /// Unmounts, and gives up the mount whether or not that unmounted it
+    pub(crate) fn umount(mut self, how: Unmount) -> io::Result<()> {
         match self.mount_impl.take() {
             Some(mut mount) => {
                 if !self.should_unmount() {
                     return Ok(());
                 }
                 info!("Unmounting {}", self.mount_point.display());
-                mount.umount_impl(Unmount::Final)
+                mount.umount_impl(how)
             }
             None => Ok(()),
         }
@@ -811,7 +812,7 @@ mod test {
             fields[3]
         );
 
-        mount.umount().unwrap();
+        mount.umount(Unmount::Final).unwrap();
         ManuallyDrop::into_inner(tmp);
     }
 
@@ -865,7 +866,7 @@ mod test {
         // already gone, on every mount backend (issue #658: the libfuse backends
         // used to fail with EINVAL here and log a spurious warning)
         mount
-            .umount()
+            .umount(Unmount::Final)
             .expect("unmount after external unmount must succeed");
         ManuallyDrop::into_inner(tmp);
     }
@@ -886,7 +887,7 @@ mod test {
         let (file, mount) = Mount::new(&mountpoint, &options, SessionACL::default()).unwrap();
         assert!(is_mounted(&file));
 
-        mount.umount().expect("unmount must succeed");
+        mount.umount(Unmount::Final).expect("unmount must succeed");
         let mnt = cmd_mount();
         assert!(
             !mnt.contains(&*mountpoint.to_string_lossy()),
@@ -919,14 +920,16 @@ mod test {
         assert!(is_mounted(&file_b));
 
         mount_a
-            .umount()
+            .umount(Unmount::Final)
             .expect("unmount after external unmount must succeed");
         assert!(
             is_mounted(&file_b),
             "teardown of the old session must not unmount the replacement filesystem"
         );
 
-        mount_b.umount().expect("replacement unmount must succeed");
+        mount_b
+            .umount(Unmount::Final)
+            .expect("replacement unmount must succeed");
         ManuallyDrop::into_inner(tmp);
     }
 
