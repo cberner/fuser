@@ -10,11 +10,23 @@ use crate::passthrough::BackingId;
 
 /// A raw communication channel to the FUSE kernel driver
 #[derive(Debug, Clone)]
-pub(crate) struct Channel(Arc<DevFuse>);
+pub(crate) struct Channel(Arc<Readers>);
+
+/// The device as the event loops of a session share it, each through its [`Channel`]. It
+/// outlives them where others hold it, as a `BackgroundSession` does: once the last of them
+/// has gone, also by a panic, nothing reads its requests
+#[derive(Debug)]
+struct Readers(Arc<DevFuse>);
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        self.0.readers_gone();
+    }
+}
 
 impl AsFd for Channel {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.device_ref().as_fd()
     }
 }
 
@@ -23,20 +35,25 @@ impl Channel {
     /// given path. The kernel driver will delegate filesystem operations of
     /// the given path to the channel.
     pub(crate) fn new(device: Arc<DevFuse>) -> Self {
-        Self(device)
+        Self(Arc::new(Readers(device)))
+    }
+
+    fn device_ref(&self) -> &Arc<DevFuse> {
+        &self.0.0
     }
 
     /// Receives data up to the capacity of the given buffer (can block).
     fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
+        let device = self.device_ref();
         #[cfg(fuser_macfuse_fskit)]
-        if let Some(channel) = &self.0.mf_channel {
+        if let Some(channel) = &device.mf_channel {
             return channel.receive(buffer);
         }
         #[cfg(any(fuser_mount_impl = "nfs", test))]
-        if let Some(transport) = &self.0.transport {
+        if let Some(transport) = &device.transport {
             return transport.receive(buffer);
         }
-        nix::unistd::read(&self.0, buffer)
+        nix::unistd::read(device, buffer)
     }
 
     /// Receives data up to the capacity of the given buffer (can block),
@@ -57,7 +74,7 @@ impl Channel {
 
     /// Returns the FUSE device of this channel.
     pub(crate) fn device(&self) -> Arc<DevFuse> {
-        self.0.clone()
+        self.device_ref().clone()
     }
 
     /// Returns a sender object for this channel. The sender object can be
@@ -66,7 +83,7 @@ impl Channel {
     pub(crate) fn sender(&self) -> ChannelSender {
         // Since write/writev syscalls are threadsafe, we can simply create
         // a sender by using the same file and use it in other threads.
-        ChannelSender(self.0.clone())
+        ChannelSender(self.device_ref().clone())
     }
 
     /// Clone the FUSE device fd using FUSE_DEV_IOC_CLONE ioctl.
@@ -82,7 +99,7 @@ impl Channel {
 
         let new_dev = DevFuse::open()?;
 
-        let mut source_fd = self.0.as_raw_fd() as u32;
+        let mut source_fd = self.device_ref().as_raw_fd() as u32;
         // SAFETY: fuse_dev_ioc_clone is a valid ioctl for /dev/fuse
         unsafe {
             crate::ll::ioctl::fuse_dev_ioc_clone(new_dev.as_raw_fd(), &mut source_fd)?;

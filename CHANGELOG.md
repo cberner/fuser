@@ -58,6 +58,10 @@ Bug fixes:
   the first request arrived, while the mount point could still show the directory beneath it,
   and a mount that failed later was only logged. Dropping a session whose mount had not yet
   completed hung, as nothing ended the connection: it is now closed
+* macOS: the connection to macFUSE is closed as soon as the session's event loop has ended, also
+  while its `BackgroundSession` is still held, as after a panic in a `Filesystem` method.
+  macFUSE then knows that nothing serves the volume, where requests waited for a session that
+  had gone
 * Fix a read of uninitialized memory when mounting through `fusermount`, reported by
   MemorySanitizer
 * Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`
