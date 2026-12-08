@@ -71,6 +71,12 @@ impl MountImpl {
         self.fskit.wait(MOUNT_WAIT)
     }
 
+    #[cfg(fuser_macfuse_fskit)]
+    pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
+        self.fskit.unmount(&self.mountpoint)
+    }
+
+    #[cfg(not(fuser_macfuse_fskit))]
     pub(crate) fn umount_impl(&mut self) -> io::Result<()> {
         // fuse_unmount_compat22 unfortunately doesn't return a status. Additionally,
         // it attempts to call realpath, which in turn calls into the filesystem. So
@@ -79,14 +85,6 @@ impl MountImpl {
         // directly, which is what osxfuse does anyway, since we already converted
         // to the real path when we first mounted.
         if let Err(err) = crate::mnt::libc_umount(&self.mountpoint) {
-            // The volume is gone already, e.g. unmounted with umount(8), which ends the
-            // session that this unmount is tearing down. Or it is not mounted yet, as when
-            // wait_mounted() timed out: closing the channel ends the mount and the session
-            #[cfg(fuser_macfuse_fskit)]
-            if err == nix::errno::Errno::EINVAL {
-                self.fskit.cancel();
-                return Ok(());
-            }
             // Linux always returns EPERM for non-root users.  We have to go
             // through the setuid-root "fusermount -u" to unmount.
             if err == nix::errno::Errno::EPERM {

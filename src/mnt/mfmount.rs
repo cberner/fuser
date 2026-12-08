@@ -24,6 +24,10 @@ use std::time::Instant;
 
 use nix::errno::Errno;
 
+use crate::mnt::mount_table;
+use crate::mnt::mount_table::Mounted;
+use crate::mnt::mount_table::Presence;
+
 const FRAMEWORK_PATH: &CStr =
     c"/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/MFMount";
 
@@ -187,6 +191,8 @@ impl MfChannel {
         // returns
         let mounting = Arc::clone(&channel.channel);
         let mountpoint = mountpoint.to_owned();
+        let progress = Arc::new(parking_lot::Mutex::new(Progress::Mounting));
+        let returned = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("fuser-mfmount".to_owned())
@@ -208,6 +214,7 @@ impl MfChannel {
                     Err(err) => log::error!("{err}"),
                 }
                 let failed = result.is_err();
+                mount_returned(&MacOs, &returned, &mountpoint, !failed);
                 // Sent before anyone is woken, so that whoever wakes finds the reason
                 let _ = tx.send(result);
                 if failed {
@@ -221,7 +228,7 @@ impl MfChannel {
             match rx.try_recv() {
                 Ok(result) => {
                     return result.map(|()| {
-                        let pending = PendingMount::new(&channel, None);
+                        let pending = PendingMount::new(&channel, None, progress);
                         (channel, pending)
                     });
                 }
@@ -234,7 +241,7 @@ impl MfChannel {
             let ready =
                 unsafe { (api.channel_wait_for_next_message)(channel.channel.as_ptr(), 100) };
             if ready > 0 {
-                let pending = PendingMount::new(&channel, Some(rx));
+                let pending = PendingMount::new(&channel, Some(rx), progress);
                 return Ok((channel, pending));
             }
             if ready < 0 && Errno::last() != Errno::EINTR {
@@ -309,26 +316,162 @@ impl MfChannel {
     }
 }
 
+/// What unmounting asks of the system, which tests answer in its place
+trait System {
+    /// The mount table, if the kernel lists it
+    fn mounts(&self) -> Option<Vec<Mounted>>;
+
+    /// unmount(2)
+    fn unmount(&self, mountpoint: &CStr, force: bool) -> nix::Result<()>;
+}
+
+struct MacOs;
+
+impl System for MacOs {
+    fn mounts(&self) -> Option<Vec<Mounted>> {
+        mount_table::mount_table()
+    }
+
+    fn unmount(&self, mountpoint: &CStr, force: bool) -> nix::Result<()> {
+        mount_table::unmount(mountpoint, force)
+    }
+}
+
+/// How far a mount has come, which its thread and whoever unmounts settle between them
+#[derive(Debug, PartialEq, Eq)]
+enum Progress {
+    /// MFMount() has not returned
+    Mounting,
+    /// Given up before MFMount() returned. A volume that it mounts all the same is unmounted
+    /// by its thread: nothing is going to serve it
+    Cancelled,
+    /// MFMount() mounted the volume: which one, if the mount table listed it
+    Mounted(Option<Mounted>),
+    /// MFMount() failed, or the volume is no longer this session's to unmount
+    Ended,
+}
+
+/// Settles what MFMount() made of the mount, once it has returned
+fn mount_returned(
+    system: &impl System,
+    progress: &parking_lot::Mutex<Progress>,
+    mountpoint: &CStr,
+    mounted: bool,
+) {
+    let mut progress = progress.lock();
+    if !mounted {
+        *progress = Progress::Ended;
+    } else if *progress == Progress::Cancelled {
+        // By force, as nothing orderly can be asked of a volume that is not served
+        match system.unmount(mountpoint, true) {
+            // Gone already
+            Ok(()) | Err(Errno::EINVAL) => {}
+            Err(err) => log::warn!("Unmounting {mountpoint:?}, which nothing serves: {err}"),
+        }
+        *progress = Progress::Ended;
+    } else {
+        // Asked at once: the path names this volume now, and may name another later
+        let mounts = system.mounts().unwrap_or_default();
+        let volume = Mounted::on(&mounts, mountpoint).cloned();
+        if volume.is_none() {
+            log::debug!("The mount table lists nothing on {mountpoint:?}");
+        }
+        *progress = Progress::Mounted(volume);
+    }
+}
+
+/// How a volume came to be unmounted
+#[derive(Debug, PartialEq, Eq)]
+enum Unmounted {
+    /// By this session, just now. macFUSE ends the session, as it does for any unmount
+    Now,
+    /// By someone else, before this session got to it: what its mount point names by now, if
+    /// anything, is not this session's to unmount
+    Before,
+}
+
+/// Unmounts the volume that a session mounted on `mountpoint`, which the mount table listed
+/// as `volume` then, if it listed it.
+///
+/// unmount(2) takes the path alone, and unmounts whatever that names: so the table is asked
+/// first whether it still names the volume
+fn unmount_volume(
+    system: &impl System,
+    mountpoint: &CStr,
+    volume: Option<&Mounted>,
+) -> io::Result<Unmounted> {
+    let presence = volume.zip(system.mounts()).map(|(volume, mounts)| {
+        mount_table::presence(&mounts, mountpoint, |mounted| mounted == volume)
+    });
+    match presence {
+        Some(Presence::Gone) => return Ok(Unmounted::Before),
+        Some(Presence::Covered) => {
+            log::warn!("Not unmounting {mountpoint:?}: another filesystem is mounted over it");
+            return Err(Errno::EBUSY.into());
+        }
+        // A volume that the table cannot tell of is taken to be there
+        Some(Presence::Mounted) | None => {}
+    }
+    match system.unmount(mountpoint, false) {
+        Ok(()) => Ok(Unmounted::Now),
+        // Nothing is mounted there
+        Err(Errno::EINVAL) => Ok(Unmounted::Before),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Unmounts a session's volume, or gives up its mount if that has not completed. Returns
+/// whether the session is left for the caller to end: macFUSE ends it when it unmounts the
+/// volume, which it does not do where there is none, or none that is this session's
+fn end_mount(
+    system: &impl System,
+    progress: &parking_lot::Mutex<Progress>,
+    mountpoint: &CStr,
+) -> io::Result<bool> {
+    let mut progress = progress.lock();
+    let unmounted = match &*progress {
+        // unmount(2) finds nothing mounted yet. The mount fails once the session has ended
+        Progress::Mounting => {
+            *progress = Progress::Cancelled;
+            return Ok(true);
+        }
+        Progress::Cancelled | Progress::Ended => return Ok(true),
+        Progress::Mounted(volume) => unmount_volume(system, mountpoint, volume.as_ref())?,
+    };
+    *progress = Progress::Ended;
+    Ok(unmounted == Unmounted::Before)
+}
+
 /// MFMount()'s result, which comes once the session has answered the volume's first requests
 #[derive(Debug)]
 pub(crate) struct PendingMount {
     /// None once MFMount() has returned
     result: parking_lot::Mutex<Option<mpsc::Receiver<io::Result<()>>>>,
     channel: Arc<ChannelRef>,
+    progress: Arc<parking_lot::Mutex<Progress>>,
 }
 
 impl PendingMount {
-    fn new(channel: &MfChannel, result: Option<mpsc::Receiver<io::Result<()>>>) -> Self {
+    fn new(
+        channel: &MfChannel,
+        result: Option<mpsc::Receiver<io::Result<()>>>,
+        progress: Arc<parking_lot::Mutex<Progress>>,
+    ) -> Self {
         PendingMount {
             result: parking_lot::Mutex::new(result),
             channel: Arc::clone(&channel.channel),
+            progress,
         }
     }
 
-    /// Closes the channel, which ends the session, and a mount not yet complete with it:
-    /// unmount(2) cannot, with nothing mounted yet
-    pub(crate) fn cancel(&self) {
-        self.channel.close();
+    /// Unmounts the volume from `mountpoint`, if that still names it: one that someone else
+    /// unmounted is left alone, with whatever was mounted in its place. A mount that has not
+    /// completed is given up instead. Either way the session ends
+    pub(crate) fn unmount(&self, mountpoint: &CStr) -> io::Result<()> {
+        if end_mount(&MacOs, &self.progress, mountpoint)? {
+            self.channel.close();
+        }
+        Ok(())
     }
 
     /// Waits, for at most `timeout`, for MFMount() to return: the volume is then reachable at
@@ -489,19 +632,217 @@ pub(crate) fn fskit_options(
 
 #[cfg(test)]
 mod test {
+    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::ffi::CStr;
+    use std::ffi::CString;
     use std::io;
     use std::sync::mpsc;
     use std::time::Duration;
     use std::time::Instant;
 
     use nix::errno::Errno;
+    use parking_lot::Mutex;
 
+    use super::Progress;
+    use super::System;
     use super::await_result;
+    use super::end_mount;
     use super::fskit_options;
     use super::mount_result;
+    use super::mount_returned;
     use super::real_mountpoint;
     use crate::MountOption;
     use crate::SessionACL;
+    use crate::mnt::mount_table::Mounted;
+
+    const MOUNTPOINT: &CStr = c"/mnt";
+
+    /// A system with these filesystems mounted, in this order
+    struct Mounts {
+        mounted: RefCell<Vec<Mounted>>,
+        /// Whether the mount table can be read
+        listed: Cell<bool>,
+        /// Whether every filesystem is in use
+        in_use: Cell<bool>,
+        /// The unmounts asked for: of which path, and whether by force
+        unmounts: RefCell<Vec<(CString, bool)>>,
+    }
+
+    impl Mounts {
+        fn of(mounted: &[&Mounted]) -> Mounts {
+            Mounts {
+                mounted: RefCell::new(mounted.iter().map(|&mounted| mounted.clone()).collect()),
+                listed: Cell::new(true),
+                in_use: Cell::new(false),
+                unmounts: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn fsids(&self) -> Vec<i32> {
+            let mounted = self.mounted.borrow();
+            mounted.iter().map(|mounted| mounted.fsid[0]).collect()
+        }
+
+        fn unmounts(&self) -> Vec<(CString, bool)> {
+            self.unmounts.borrow().clone()
+        }
+    }
+
+    impl System for Mounts {
+        fn mounts(&self) -> Option<Vec<Mounted>> {
+            self.listed.get().then(|| self.mounted.borrow().clone())
+        }
+
+        /// As unmount(2): of the last filesystem mounted on the path, whichever that is
+        fn unmount(&self, mountpoint: &CStr, force: bool) -> nix::Result<()> {
+            self.unmounts
+                .borrow_mut()
+                .push((mountpoint.to_owned(), force));
+            let mut mounted = self.mounted.borrow_mut();
+            let last = mounted
+                .iter()
+                .rposition(|mounted| mounted.on.as_c_str() == mountpoint)
+                .ok_or(Errno::EINVAL)?;
+            if self.in_use.get() && !force {
+                return Err(Errno::EBUSY);
+            }
+            mounted.remove(last);
+            Ok(())
+        }
+    }
+
+    fn volume(fsid: i32, on: &CStr) -> Mounted {
+        Mounted {
+            fsid: [fsid, 0],
+            fstype: c"macfuse".to_owned(),
+            on: on.to_owned(),
+            from: c"macfuse".to_owned(),
+        }
+    }
+
+    fn mounted_as(volume: &Mounted) -> Mutex<Progress> {
+        Mutex::new(Progress::Mounted(Some(volume.clone())))
+    }
+
+    #[test]
+    fn a_volume_is_unmounted_from_its_mount_point() {
+        let (root, ours) = (volume(1, c"/"), volume(2, MOUNTPOINT));
+        let system = Mounts::of(&[&root, &ours]);
+        let progress = mounted_as(&ours);
+        // macFUSE ends the session of a volume that it unmounts
+        assert!(!end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        assert_eq!(system.unmounts(), [(MOUNTPOINT.to_owned(), false)]);
+        assert_eq!(system.fsids(), [1]);
+        // Nothing is left to unmount after that
+        assert!(end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        assert_eq!(system.unmounts().len(), 1);
+    }
+
+    /// Unmounted by someone else, as with umount(8), which may have mounted another
+    /// filesystem on the same path since: that one is not this session's to unmount
+    #[test]
+    fn what_was_mounted_since_is_left_alone() {
+        let (root, ours, other) = (
+            volume(1, c"/"),
+            volume(2, MOUNTPOINT),
+            volume(3, MOUNTPOINT),
+        );
+        for mounted_now in [&[&root, &other][..], &[&root]] {
+            let system = Mounts::of(mounted_now);
+            let progress = mounted_as(&ours);
+            // The session is left for the caller to end
+            assert!(end_mount(&system, &progress, MOUNTPOINT).unwrap());
+            assert_eq!(system.unmounts(), []);
+            assert_eq!(*progress.lock(), Progress::Ended);
+        }
+        // Mounted over this session's volume, the other is what the path names
+        let system = Mounts::of(&[&root, &ours, &other]);
+        let progress = mounted_as(&ours);
+        let err = end_mount(&system, &progress, MOUNTPOINT).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(system.unmounts(), []);
+        // Once that one is gone, the volume can be unmounted
+        system.unmount(MOUNTPOINT, false).unwrap();
+        assert!(!end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        assert_eq!(system.fsids(), [1]);
+    }
+
+    #[test]
+    fn a_volume_in_use_stays_mounted_and_can_be_unmounted_later() {
+        let ours = volume(2, MOUNTPOINT);
+        let system = Mounts::of(&[&ours]);
+        system.in_use.set(true);
+        let progress = mounted_as(&ours);
+        let err = end_mount(&system, &progress, MOUNTPOINT).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(system.fsids(), [2]);
+        system.in_use.set(false);
+        assert!(!end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        assert_eq!(system.fsids(), []);
+    }
+
+    /// Without a mount table to go by, the mount point is unmounted as it was before one
+    /// was asked
+    #[test]
+    fn a_volume_that_the_mount_table_does_not_tell_of_is_taken_to_be_mounted() {
+        let ours = volume(2, MOUNTPOINT);
+        // Not listed when it was mounted
+        let system = Mounts::of(&[&ours]);
+        let progress = Mutex::new(Progress::Mounting);
+        system.listed.set(false);
+        mount_returned(&system, &progress, MOUNTPOINT, true);
+        assert_eq!(*progress.lock(), Progress::Mounted(None));
+        assert!(!end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        assert_eq!(system.fsids(), []);
+
+        // Not listed when it is unmounted, and gone by then
+        let system = Mounts::of(&[]);
+        system.listed.set(false);
+        let progress = mounted_as(&ours);
+        assert!(end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        assert_eq!(system.unmounts(), [(MOUNTPOINT.to_owned(), false)]);
+    }
+
+    #[test]
+    fn a_mount_is_told_by_what_its_mount_point_names_once_mounted() {
+        let (beneath, ours) = (volume(2, MOUNTPOINT), volume(3, MOUNTPOINT));
+        let system = Mounts::of(&[&beneath, &ours]);
+        let progress = Mutex::new(Progress::Mounting);
+        mount_returned(&system, &progress, MOUNTPOINT, true);
+        assert_eq!(*progress.lock(), Progress::Mounted(Some(ours)));
+
+        let progress = Mutex::new(Progress::Mounting);
+        mount_returned(&system, &progress, MOUNTPOINT, false);
+        assert_eq!(*progress.lock(), Progress::Ended);
+        assert_eq!(system.unmounts(), []);
+    }
+
+    /// Given up before MFMount() returned, as when the session is dropped without having run:
+    /// there is nothing for unmount(2) to find yet, least of all what the path names instead
+    #[test]
+    fn a_mount_given_up_before_it_completes_is_not_left_mounted() {
+        let (beneath, ours) = (volume(2, MOUNTPOINT), volume(3, MOUNTPOINT));
+        let system = Mounts::of(&[&beneath]);
+        let progress = Mutex::new(Progress::Mounting);
+        assert!(end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        assert_eq!(system.unmounts(), []);
+        // The mount fails for want of its session
+        mount_returned(&system, &progress, MOUNTPOINT, false);
+        assert_eq!(system.unmounts(), []);
+        assert_eq!(*progress.lock(), Progress::Ended);
+
+        // Or completes all the same: nothing serves the volume, which is in use all the
+        // same, by whoever looks at a new volume
+        let progress = Mutex::new(Progress::Mounting);
+        assert!(end_mount(&system, &progress, MOUNTPOINT).unwrap());
+        system.mounted.borrow_mut().push(ours);
+        system.in_use.set(true);
+        mount_returned(&system, &progress, MOUNTPOINT, true);
+        assert_eq!(system.unmounts(), [(MOUNTPOINT.to_owned(), true)]);
+        assert_eq!(system.fsids(), [2]);
+        assert_eq!(*progress.lock(), Progress::Ended);
+    }
 
     /// Longer than a wait that is to end early may take, and than one that is to time out is
     /// given
