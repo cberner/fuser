@@ -24,6 +24,10 @@ use std::time::Instant;
 
 use nix::errno::Errno;
 
+use crate::mnt::mount_table;
+use crate::mnt::mount_table::Mounted;
+use crate::mnt::mount_table::Unmounted;
+
 const FRAMEWORK_PATH: &CStr =
     c"/Library/Filesystems/macfuse.fs/Contents/Frameworks/MFMount.framework/MFMount";
 
@@ -187,6 +191,8 @@ impl MfChannel {
         // returns
         let mounting = Arc::clone(&channel.channel);
         let mountpoint = mountpoint.to_owned();
+        let progress = Arc::new(parking_lot::Mutex::new(Progress::Mounting));
+        let returned = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("fuser-mfmount".to_owned())
@@ -208,6 +214,7 @@ impl MfChannel {
                     Err(err) => log::error!("{err}"),
                 }
                 let failed = result.is_err();
+                mount_returned(&returned, &mountpoint, !failed);
                 // Sent before anyone is woken, so that whoever wakes finds the reason
                 let _ = tx.send(result);
                 if failed {
@@ -221,7 +228,7 @@ impl MfChannel {
             match rx.try_recv() {
                 Ok(result) => {
                     return result.map(|()| {
-                        let pending = PendingMount::new(&channel, None);
+                        let pending = PendingMount::new(&channel, None, progress);
                         (channel, pending)
                     });
                 }
@@ -234,7 +241,7 @@ impl MfChannel {
             let ready =
                 unsafe { (api.channel_wait_for_next_message)(channel.channel.as_ptr(), 100) };
             if ready > 0 {
-                let pending = PendingMount::new(&channel, Some(rx));
+                let pending = PendingMount::new(&channel, Some(rx), progress);
                 return Ok((channel, pending));
             }
             if ready < 0 && Errno::last() != Errno::EINTR {
@@ -309,26 +316,83 @@ impl MfChannel {
     }
 }
 
+/// How far a mount has come, which its thread and whoever unmounts settle between them
+#[derive(Debug, PartialEq, Eq)]
+enum Progress {
+    /// MFMount() has not returned
+    Mounting,
+    /// MFMount() mounted the volume: which one, if the mount table listed it
+    Mounted(Option<Mounted>),
+    /// MFMount() failed, the mount was given up, or the volume was unmounted
+    Ended,
+}
+
+/// Settles what MFMount() made of the mount, once it has returned
+fn mount_returned(progress: &parking_lot::Mutex<Progress>, mountpoint: &CStr, mounted: bool) {
+    let mut progress = progress.lock();
+    let given_up = *progress == Progress::Ended;
+    *progress = Progress::Ended;
+    if !mounted {
+        return;
+    }
+    // Asked at once: the path names this volume now, and may name another later
+    let volume = mount_table::mounts().and_then(|all| Mounted::on(&all, mountpoint).cloned());
+    if !given_up {
+        *progress = Progress::Mounted(volume);
+    } else if volume.is_some() {
+        // Given up before MFMount() returned, which mounted the volume all the same. By
+        // force, as nothing orderly can be asked of a volume that nothing serves
+        if let Err(err) = nix::mount::unmount(mountpoint, nix::mount::MntFlags::MNT_FORCE) {
+            log::warn!("Unmounting {mountpoint:?}, which nothing serves: {err}");
+        }
+    }
+}
+
 /// MFMount()'s result, which comes once the session has answered the volume's first requests
 #[derive(Debug)]
 pub(crate) struct PendingMount {
     /// None once MFMount() has returned
     result: parking_lot::Mutex<Option<mpsc::Receiver<io::Result<()>>>>,
     channel: Arc<ChannelRef>,
+    progress: Arc<parking_lot::Mutex<Progress>>,
 }
 
 impl PendingMount {
-    fn new(channel: &MfChannel, result: Option<mpsc::Receiver<io::Result<()>>>) -> Self {
+    fn new(
+        channel: &MfChannel,
+        result: Option<mpsc::Receiver<io::Result<()>>>,
+        progress: Arc<parking_lot::Mutex<Progress>>,
+    ) -> Self {
         PendingMount {
             result: parking_lot::Mutex::new(result),
             channel: Arc::clone(&channel.channel),
+            progress,
         }
     }
 
-    /// Closes the channel, which ends the session, and a mount not yet complete with it:
-    /// unmount(2) cannot, with nothing mounted yet
-    pub(crate) fn cancel(&self) {
-        self.channel.close();
+    /// Unmounts the volume from `mountpoint`, if that still names it: one that someone else
+    /// unmounted is left alone, with whatever was mounted in its place. A mount that has not
+    /// completed is given up instead. Either way the session ends
+    pub(crate) fn unmount(&self, mountpoint: &CStr) -> io::Result<()> {
+        let mut progress = self.progress.lock();
+        let unmounted = match &*progress {
+            Progress::Mounted(volume) => {
+                // The volume as the mount table listed it, if it did
+                let is_it = volume
+                    .as_ref()
+                    .map(|volume| move |mounted: &Mounted| mounted == volume);
+                mount_table::unmount_filesystem(mountpoint, is_it)?
+            }
+            // unmount(2) finds nothing mounted yet. The mount fails once the session has ended
+            Progress::Mounting | Progress::Ended => Unmounted::Before,
+        };
+        *progress = Progress::Ended;
+        // macFUSE ends the session of a volume that it unmounts. Where it did not, as there
+        // was none, or none that is this session's, the session is ended here
+        if unmounted == Unmounted::Before {
+            self.channel.close();
+        }
+        Ok(())
     }
 
     /// Waits, for at most `timeout`, for MFMount() to return: the volume is then reachable at

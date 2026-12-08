@@ -21,6 +21,8 @@ mod fuse_pure;
 #[cfg(fuser_macfuse_fskit)]
 pub(crate) mod mfmount;
 pub(crate) mod mount_options;
+#[cfg(any(fuser_macfuse_fskit, fuser_mount_impl = "nfs"))]
+pub(crate) mod mount_table;
 #[cfg(any(fuser_mount_impl = "nfs", test))]
 pub(crate) mod nfs;
 
@@ -137,6 +139,7 @@ fn libfuse_call<T>(
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 use std::ffi::CStr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -420,9 +423,11 @@ impl Drop for Mount {
     }
 }
 
+// On macOS a filesystem is unmounted by `mount_table::unmount_filesystem`, once it is known
+// to be the one that was mounted
+#[cfg(not(target_os = "macos"))]
 fn libc_umount(mnt: &CStr) -> nix::Result<()> {
     #[cfg(any(
-        target_os = "macos",
         target_os = "freebsd",
         target_os = "dragonfly",
         target_os = "openbsd",
