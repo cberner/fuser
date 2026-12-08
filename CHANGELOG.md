@@ -58,6 +58,10 @@ Bug fixes:
   they do with `EBUSY` on macOS and the BSDs for a filesystem in use. The failed attempt gave
   up the mount: another returned `Ok(())` without unmounting, and neither did the session
   once it ended
+* macOS: a mount point is resolved to its absolute path, without symbolic links, before
+  macFUSE is asked to mount on it. A relative one was passed on as it was, to a service of
+  macFUSE's that has another working directory, and the filesystem was later unmounted by
+  whatever that path named in the directory the process was in by then
 * macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
   passed to macFUSE, which has no such options. `MountOption::AutoUnmount` is ignored with a
   warning, as nothing unmounts for a process that has exited there, and is no longer refused

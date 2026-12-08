@@ -11,6 +11,8 @@ use std::ffi::c_char;
 use std::ffi::c_void;
 use std::io;
 use std::io::IoSlice;
+use std::path::Path;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -417,6 +419,31 @@ impl Drop for MfChannel {
     }
 }
 
+/// The mount point as the mount table names what is mounted on it: absolute, and without
+/// symbolic links. MFMount() hands the path to a service of macFUSE's, to which a relative one
+/// means another place, and the volume is later unmounted by it, wherever the process has
+/// gone since.
+///
+/// A mount point that does not exist is macFUSE's to create, as one in `/Volumes` may be: the
+/// directory it is to be in is resolved instead
+pub(crate) fn real_mountpoint(mountpoint: &Path) -> io::Result<PathBuf> {
+    let named = |err| crate::mnt::context(format_args!("mountpoint {}", mountpoint.display()), err);
+    let missing = match std::fs::canonicalize(mountpoint) {
+        Ok(real) => return Ok(real),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => err,
+        Err(err) => return Err(named(err)),
+    };
+    let (Some(parent), Some(name)) = (mountpoint.parent(), mountpoint.file_name()) else {
+        return Err(named(missing));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    Ok(std::fs::canonicalize(parent).map_err(named)?.join(name))
+}
+
 /// The mount options for MFMount(): `options` and the session's ACL, selecting the FSKit
 /// backend. A backend other than FSKit is refused: macFUSE's kernel extension is not supported.
 ///
@@ -472,6 +499,7 @@ mod test {
     use super::await_result;
     use super::fskit_options;
     use super::mount_result;
+    use super::real_mountpoint;
     use crate::MountOption;
     use crate::SessionACL;
 
@@ -540,6 +568,37 @@ mod test {
         Errno::EINVAL.set();
         let err = mount_result(-1).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_mount_point_is_named_as_the_mount_table_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(real.join("mnt")).unwrap();
+        std::os::unix::fs::symlink(real.join("mnt"), real.join("link")).unwrap();
+        assert_eq!(
+            real_mountpoint(&real.join("link")).unwrap(),
+            real.join("mnt")
+        );
+        assert_eq!(
+            real_mountpoint(&real.join("mnt/../link/.")).unwrap(),
+            real.join("mnt")
+        );
+        // One that macFUSE is to create, in a directory that is there
+        assert_eq!(
+            real_mountpoint(&real.join("link/new")).unwrap(),
+            real.join("mnt/new")
+        );
+        let err = real_mountpoint(&real.join("missing/new")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Relative to where the process is now
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(real_mountpoint(".".as_ref()).unwrap(), here);
+        assert_eq!(
+            real_mountpoint("not-there".as_ref()).unwrap(),
+            here.join("not-there")
+        );
     }
 
     #[test]

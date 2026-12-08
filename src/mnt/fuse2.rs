@@ -31,11 +31,13 @@ impl MountImpl {
         options: &[MountOption],
         acl: SessionACL,
     ) -> io::Result<(Arc<DevFuse>, MountImpl)> {
-        let mountpoint = CString::new(mountpoint.as_os_str().as_bytes()).unwrap();
         // On macOS, only macFUSE's FSKit backend is supported, not its kernel extension. FSKit
         // volumes have no device fd, which is all libfuse's fuse_mount_compat25() can return
         #[cfg(fuser_macfuse_fskit)]
         {
+            let mountpoint = crate::mnt::mfmount::real_mountpoint(mountpoint)?;
+            let mountpoint = CString::new(mountpoint.as_os_str().as_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             let options = crate::mnt::mfmount::fskit_options(options, acl)?;
             let (channel, pending) = crate::mnt::mfmount::MfChannel::mount(&mountpoint, &options)?;
             Ok((
@@ -48,6 +50,7 @@ impl MountImpl {
         }
         #[cfg(not(fuser_macfuse_fskit))]
         with_fuse_args(options, acl, |args| {
+            let mountpoint = CString::new(mountpoint.as_os_str().as_bytes()).unwrap();
             let fd = libfuse_call(
                 "fuse_mount_compat25",
                 || unsafe { fuse_mount_compat25(mountpoint.as_ptr(), args) },
