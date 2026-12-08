@@ -49,7 +49,8 @@ Bug fixes:
   filesystem is reachable at the mount point, and fail if the mount does. They returned once
   the first request arrived, while the mount point could still show the directory beneath it,
   and a mount that failed later was only logged. Dropping a session whose mount had not yet
-  completed hung, as nothing ended the connection: it is now closed
+  completed hung, as nothing ended the connection: it is now closed, and a mount that
+  completes all the same is undone before the drop returns
 * macOS: `mount()` and `Session::run()` return the error of a mount that fails once the
   session runs, as `spawn_mount()` does. They returned `Ok(())` as if the filesystem had been
   unmounted. A mount that fails before then reports why, where it could report only that the

@@ -612,7 +612,7 @@ impl<FS: Filesystem> Session<FS> {
         }
     }
 
-    /// Unmount the filesystem
+    /// Unmount the filesystem, as [`SessionUnmounter::unmount()`] does
     ///
     /// # Errors
     /// The unmount's error if it failed: see [`SessionUnmounter::unmount()`].
@@ -645,6 +645,10 @@ pub struct SessionUnmounter {
 
 impl SessionUnmounter {
     /// Unmount the filesystem
+    ///
+    /// On macOS a mount completes only once the session runs. One that has not completed
+    /// is given up by this, which ends the session: should the filesystem be mounted all
+    /// the same, it is unmounted, by force if it is in use.
     ///
     /// # Errors
     /// The unmount's error if it failed, as it does with `EBUSY` for a filesystem in use

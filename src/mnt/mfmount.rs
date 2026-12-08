@@ -449,6 +449,9 @@ impl PendingMount {
     pub(crate) fn unmount(&self, mountpoint: &CStr, how: Unmount) -> io::Result<()> {
         if end_mount(&MacOs, &self.progress, mountpoint, how)? {
             self.channel.close();
+            // A mount that was given up is undone by its thread, should it complete all the
+            // same: before this returns, as the process may exit next
+            given_up(&self.result, ENDED_WAIT);
         }
         Ok(())
     }
@@ -466,6 +469,23 @@ impl PendingMount {
         let result = await_result(pending, ended, timeout, ENDED_WAIT)?;
         *receiver = None;
         result
+    }
+}
+
+/// Waits for the MFMount() of a session that has ended to return: its thread sends the
+/// result once it has settled what became of the mount. For no longer than `wait`
+fn given_up(result: &parking_lot::Mutex<Option<mpsc::Receiver<io::Result<()>>>>, wait: Duration) {
+    let mut receiver = result.lock();
+    let Some(pending) = receiver.as_ref() else {
+        return;
+    };
+    match pending.recv_timeout(wait) {
+        // Whatever it returned: nobody is left to tell
+        Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => *receiver = None,
+        Err(mpsc::RecvTimeoutError::Timeout) => log::warn!(
+            "MFMount() has not returned: what it mounts yet is unmounted once it does, if \
+             this process is still there"
+        ),
     }
 }
 
@@ -649,6 +669,7 @@ mod test {
     use super::end_mount;
     use super::filtered_acl;
     use super::fskit_options;
+    use super::given_up;
     use super::mount_result;
     use super::mount_returned;
     use super::real_mountpoint;
@@ -832,6 +853,31 @@ mod test {
             assert_eq!(system.fsids(), [2]);
             assert_eq!(*progress.lock(), Progress::Ended);
         }
+    }
+
+    /// Whoever gives up a mount may exit next: its thread is given a moment to undo it first
+    #[test]
+    fn a_mount_that_was_given_up_is_waited_for() {
+        let (sender, pending) = mpsc::channel();
+        let result = Mutex::new(Some(pending));
+        let begun = Instant::now();
+        let returning = std::thread::spawn(move || {
+            std::thread::sleep(SHORT);
+            sender.send(Err(io::Error::other("failed"))).unwrap();
+        });
+        given_up(&result, LONG);
+        assert!(begun.elapsed() >= SHORT && begun.elapsed() < LONG);
+        assert!(result.lock().is_none());
+        returning.join().unwrap();
+        // It has returned, and is not waited for again
+        given_up(&result, LONG);
+        assert!(begun.elapsed() < LONG);
+
+        // One that does not return is not waited for without end
+        let (_sender, pending) = mpsc::channel();
+        let result = Mutex::new(Some(pending));
+        given_up(&result, SHORT);
+        assert!(result.lock().is_some());
     }
 
     /// Longer than a wait that is to end early may take, and than one that is to time out is
