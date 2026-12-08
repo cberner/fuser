@@ -1481,6 +1481,12 @@ fn answers_the_kernel_would_not_take_are_errors() {
     mounted.finish();
 }
 
+/// As it must of the kernel, to be asked for locks: here it is asked for them either way
+#[test]
+fn a_filesystem_may_ask_for_posix_locks() {
+    mount_with(InitFlags::FUSE_POSIX_LOCKS, SessionACL::Owner).finish();
+}
+
 #[test]
 fn a_filesystem_is_asked_once_for_what_it_does_not_have() {
     let mounted = mount();
