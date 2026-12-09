@@ -69,8 +69,9 @@ use session::TakenSlot;
 use session::request_digest;
 use state::State;
 
-/// What clients are told the lease lasts, in seconds, though client ids never expire. A client
-/// renews it twice in that time, which shows it that the server is still there
+/// What clients are told the lease lasts, in seconds. A client renews it twice in that time,
+/// which shows it that the server is still there. One that lets it run out is still served, and
+/// is forgotten only to make room for another client
 pub(crate) const LEASE_TIME: u32 = 90;
 /// The largest offset FUSE carries: its offsets are signed
 const OFFSET_MAX: u64 = i64::MAX as u64;
@@ -497,7 +498,7 @@ impl Nfs4 {
             OP_FREE_STATEID => self.free_stateid(args, context),
             OP_DELEGRETURN => self.delegreturn(args, context),
             // Clients and sessions
-            OP_EXCHANGE_ID => self.exchange_id(args, out, context),
+            OP_EXCHANGE_ID => self.exchange_id(args, out),
             OP_CREATE_SESSION => self.create_session(args, out),
             OP_DESTROY_SESSION => self.destroy_session(args),
             OP_BIND_CONN_TO_SESSION => self.bind_conn_to_session(args, out),
