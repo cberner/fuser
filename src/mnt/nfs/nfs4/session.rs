@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::super::fuse::PendingCall;
 use super::super::rpc::MAX_RECORD;
+use super::super::rpc::QUEUE_DEPTH;
 use super::super::rpc::WORKERS;
 use super::super::transport::Caller;
 use super::super::xdr::Reader;
@@ -23,11 +24,12 @@ const EXCHGID4_FLAG_UPD_CONFIRMED_REC_A: u32 = 0x4000_0000;
 const EXCHGID4_FLAG_CONFIRMED_R: u32 = 0x8000_0000;
 const CREATE_SESSION4_FLAG_CONN_BACK_CHAN: u32 = 2;
 
-/// Slots in a session's table: requests a client may have outstanding at once. No more than
-/// there are threads to answer them, so that requests the filesystem is slow to answer do not
-/// hold up the others
-const MAX_SLOTS: u32 = 16;
-const _: () = assert!(MAX_SLOTS as usize <= WORKERS);
+/// Slots in a session's table: requests a client may have outstanding at once. More than
+/// there are threads to answer requests that wait on the filesystem, so that a client whose
+/// requests all wait has a slot left to renew its lease with, which has priority. No
+/// more than are read while those wait, so that the renewal is read
+const MAX_SLOTS: u32 = 32;
+const _: () = assert!(MAX_SLOTS as usize > WORKERS && MAX_SLOTS as usize <= QUEUE_DEPTH);
 /// Operations in a COMPOUND
 const MAX_OPS: u32 = 128;
 /// Replies cached even when the client did not ask, as they are small
@@ -42,6 +44,16 @@ const SEQUENCE_RESULT: usize = 8 + 16 + 5 * 4;
 /// The smallest that a session's requests and replies may be limited to: less would not hold
 /// a COMPOUND of SEQUENCE and little else
 const SMALLEST_MESSAGE: u32 = 512;
+/// Operations that, alone in a COMPOUND, are answered without the filesystem, and without
+/// waiting on anything that may: see `Program::is_priority`. SEQUENCE alone only waits for a
+/// retransmitted request, which is then such a one too
+pub(super) const PRIORITY_OPERATIONS: &[u32] = &[
+    OP_SEQUENCE,
+    OP_EXCHANGE_ID,
+    OP_CREATE_SESSION,
+    OP_DESTROY_SESSION,
+    OP_BIND_CONN_TO_SESSION,
+];
 /// What a COMPOUND without SEQUENCE may do, alone
 pub(super) const SESSIONLESS: &[u32] = &[
     OP_EXCHANGE_ID,

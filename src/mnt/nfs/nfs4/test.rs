@@ -535,9 +535,9 @@ impl Harness {
         // Not persistent; the backchannel taken
         assert_eq!(reader.u32(), Ok(2));
         // The fore channel: no padding, the sizes asked for, no more operations than 128 and
-        // slots than 16
+        // slots than 32
         let fore: Vec<u32> = (0..6).map(|_| reader.u32().unwrap()).collect();
-        assert_eq!(fore, [0, 1 << 20, 1 << 20, 1 << 16, 32, 16]);
+        assert_eq!(fore, [0, 1 << 20, 1 << 20, 1 << 16, 32, 32]);
         // A retransmitted CREATE_SESSION gets the same reply
         let again = sessionless(self, &[(OP_CREATE_SESSION, out)]);
         assert_eq!(again, body);
@@ -1264,6 +1264,37 @@ fn every_client_is_served() {
     assert_eq!((status, &body[4..]), (0, &file[..]));
     // The first is served as before
     harness.attrs(&file, &[FATTR4_TYPE]);
+    harness.finish();
+}
+
+/// What the filesystem has no part in is answered apart from what waits on it: so a client
+/// whose other calls all wait can still renew its lease
+#[test]
+fn calls_without_the_filesystem_have_priority() {
+    let mut harness = start(false);
+    harness.start_session();
+    let ids = Some((test_user().uid, test_user().gid));
+    let nfs = harness.nfs.clone();
+    let is_priority = |call: &[u8]| rpc::is_priority(&*nfs, call);
+    assert!(is_priority(&call_message_as(1, NFS, 4, 0, &[], None)));
+    // SEQUENCE alone, which a client renews its lease with, and what sets sessions up
+    let sequence = harness.next_sequence(false);
+    let alone = [
+        sequence.clone(),
+        (OP_EXCHANGE_ID, exchange_id_args(b"another", [1; 8])),
+    ];
+    for op in alone {
+        assert!(is_priority(&harness.compound_call(1, &[op], ids)));
+    }
+    // Not with another operation, nor what does not decode
+    let more = [sequence, (OP_PUTROOTFH, Vec::new())];
+    assert!(!is_priority(&harness.compound_call(1, &more, ids)));
+    assert!(!is_priority(&harness.compound_call(1, &[], ids)));
+    let mut cut_short = harness.compound_call(1, &more[..1], ids);
+    cut_short.truncate(cut_short.len() - more[0].1.len() - 4);
+    assert!(!is_priority(&cut_short));
+    // What is not a COMPOUND of this program is answered without it
+    assert!(is_priority(&call_message_as(2, NFS, 3, 1, &[], ids)));
     harness.finish();
 }
 
