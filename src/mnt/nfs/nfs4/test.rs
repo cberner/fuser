@@ -23,6 +23,7 @@ use super::Nfs4;
 use super::lock::ByteRange;
 use super::lock::LockType;
 use super::session::MAX_CLIENTS;
+use super::session::MAX_SESSIONS;
 use crate::INodeNo;
 use crate::InitFlags;
 use crate::SessionACL;
@@ -73,6 +74,7 @@ const NOTDIR: u32 = 20;
 const ISDIR: u32 = 21;
 const INVAL: u32 = 22;
 const FBIG: u32 = 27;
+const NOSPC: u32 = 28;
 const ROFS: u32 = 30;
 const NAMETOOLONG: u32 = 63;
 const NOTEMPTY: u32 = 66;
@@ -82,7 +84,9 @@ const NOTSUPP: u32 = 10004;
 const TOOSMALL: u32 = 10005;
 const BADTYPE: u32 = 10007;
 const DENIED: u32 = 10010;
+const STALE_CLIENTID: u32 = 10022;
 const BAD_STATEID: u32 = 10025;
+const NOT_SAME: u32 = 10027;
 const LOCKS_HELD: u32 = 10037;
 const NOFILEHANDLE: u32 = 10020;
 const BADXDR: u32 = 10036;
@@ -562,10 +566,15 @@ impl Harness {
 
 /// EXCHANGE_ID's arguments for a client `owner`, with SP4_NONE and an implementation id
 fn exchange_id_args(owner: &[u8], verifier: [u8; 8]) -> Vec<u8> {
+    exchange_id_flagged(owner, verifier, 0)
+}
+
+/// EXCHANGE_ID's arguments as `exchange_id_args` makes them, with `flags`
+fn exchange_id_flagged(owner: &[u8], verifier: [u8; 8], flags: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.put_fixed(&verifier);
     out.put_opaque(owner);
-    out.put_u32(0);
+    out.put_u32(flags);
     out.put_u32(0);
     out.put_u32(1);
     out.put_opaque(b"example.com");
@@ -1299,44 +1308,134 @@ fn calls_without_the_filesystem_have_priority() {
 }
 
 #[test]
-fn an_exchange_id_outside_a_session_makes_a_new_client() {
+fn clients_are_known_by_their_owner() {
     let mut harness = start(false);
     let (clientid, session) = harness.new_session(b"test client");
-    // Its owner and verifier once more: clients are not looked up by them
-    let repeated = [(OP_EXCHANGE_ID, exchange_id_args(b"test client", [1; 8]))];
-    let (status, body) = compound_result(&repeated, &harness.compound_raw(1, &repeated));
+    // Its owner and verifier once more, as from a client that lost its session or the reply:
+    // the client as it was, confirmed, told the sequence id of its next CREATE_SESSION
+    let again = [(OP_EXCHANGE_ID, exchange_id_args(b"test client", [1; 8]))];
+    let (status, body) = compound_result(&again, &harness.compound_raw(1, &again));
     assert_eq!(status, 0);
-    assert_ne!(body[..8], clientid.to_be_bytes());
-    // Not pNFS, and not confirmed
-    assert_eq!(body[12..16], 0x0001_0000u32.to_be_bytes());
-    // The first is still there, and in its session is told its id again, as confirmed
+    let confirmed = [clientid.to_be_bytes(), [0, 0, 0, 2, 0x80, 1, 0, 0]].concat();
+    assert_eq!(body[..16], confirmed);
+    // With which it makes a session, as the macOS client does
+    let create = create_session_args(clientid, 2, [0, 1 << 20, 1 << 20, 0, 32, 4]);
+    assert_eq!(harness.sessionless(OP_CREATE_SESSION, create).0, 0);
+    // And so in a session of its own, for its next CREATE_SESSION
     harness.session = Some(session);
-    let body = harness.ok(&repeated);
+    let body = harness.ok(&again);
+    assert_eq!(
+        body[..16],
+        [clientid.to_be_bytes(), [0, 0, 0, 3, 0x80, 1, 0, 0]].concat()
+    );
+    // An update of its record leaves it as it was. Not so one of another verifier, as from
+    // what the client was before it started over, or one of an owner not confirmed
+    let update = |owner: &[u8], verifier| {
+        [(
+            OP_EXCHANGE_ID,
+            exchange_id_flagged(owner, verifier, 0x4000_0000),
+        )]
+    };
+    let body = harness.ok(&update(b"test client", [1; 8]));
     assert_eq!(body[..8], clientid.to_be_bytes());
-    assert_eq!(body[12..16], 0x8001_0000u32.to_be_bytes());
-    // Not so one of another verifier, or of another owner, which is another client
-    for (owner, verifier) in [(&b"test client"[..], [2; 8]), (b"another", [1; 8])] {
-        let another = [(OP_EXCHANGE_ID, exchange_id_args(owner, verifier))];
-        let body = harness.ok(&another);
-        assert_ne!(body[..8], clientid.to_be_bytes());
-        assert_eq!(body[12..16], 0x0001_0000u32.to_be_bytes());
+    assert_eq!(harness.status(&update(b"test client", [2; 8])), NOT_SAME);
+    assert_eq!(harness.status(&update(b"another", [1; 8])), NOENT);
+    // A client sets none of the flags but those it may: not CONFIRMED_R, which is the
+    // server's, nor one not defined
+    for flags in [0x8000_0000, 4] {
+        let flagged = [(
+            OP_EXCHANGE_ID,
+            exchange_id_flagged(b"another", [1; 8], flags),
+        )];
+        assert_eq!(harness.status(&flagged), INVAL);
     }
+    // A client not yet confirmed that asks again gets a new id, in place of the one it had
+    let (first, sequence) = harness.new_client(b"another");
+    let (second, _) = harness.new_client(b"another");
+    assert_ne!(first, second);
+    let create = create_session_args(first, sequence, [0, 1 << 20, 1 << 20, 0, 32, 4]);
+    assert_eq!(
+        harness.sessionless(OP_CREATE_SESSION, create).0,
+        STALE_CLIENTID
+    );
     // A client names itself in no more than NFS4_OPAQUE_LIMIT bytes
     let long = [(OP_EXCHANGE_ID, exchange_id_args(&[b'a'; 1025], [1; 8]))];
     assert_eq!(
         compound_result(&long, &harness.compound_raw(1, &long)).0,
         BADXDR
     );
-    // No more clients are kept than the server takes, with the four there are by now: the
-    // next is told to ask again, until one has gone
-    harness.session = None;
-    let others: Vec<u64> = (4..MAX_CLIENTS)
-        .map(|_| harness.new_client(b"one more").0)
+    harness.finish();
+}
+
+#[test]
+fn a_client_that_started_over_replaces_what_it_was() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let file = harness.make_file("file", 0o644);
+    let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
+    let (status, _) = harness.open(&file, open_args(clientid, b"owner", 1, None, None));
+    assert_eq!((status, open_handles(&harness)), (0, 1));
+    // Its owner with another verifier: a new client, not yet confirmed
+    let restarted = [(OP_EXCHANGE_ID, exchange_id_args(b"test client", [2; 8]))];
+    let (status, body) = compound_result(&restarted, &harness.compound_raw(1, &restarted));
+    assert_eq!(status, 0);
+    let new_client = u64::from_be_bytes(body[..8].try_into().unwrap());
+    assert_ne!(new_client, clientid);
+    assert_eq!(body[8..16], [0, 0, 0, 1, 0, 1, 0, 0]);
+    // What it was is there until the new one is confirmed
+    harness.ok(&[(OP_PUTROOTFH, Vec::new())]);
+    let create = create_session_args(new_client, 1, [0, 1 << 20, 1 << 20, 0, 32, 4]);
+    let (status, body) = harness.sessionless(OP_CREATE_SESSION, create);
+    assert_eq!(status, 0);
+    // And then goes, with its session and its opens
+    assert_eq!(harness.status(&[(OP_PUTROOTFH, Vec::new())]), BADSESSION);
+    await_releases(&harness.fuse);
+    assert_eq!(open_handles(&harness), 0);
+    harness.session = Some(body[..16].try_into().unwrap());
+    harness.sequence = 0;
+    harness.ok(&[(OP_PUTROOTFH, Vec::new())]);
+    harness.finish();
+}
+
+#[test]
+fn a_client_whose_lease_ran_out_makes_room_for_another() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let file = harness.make_file("file", 0o644);
+    let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
+    let (status, _) = harness.open(&file, open_args(clientid, b"owner", 1, None, None));
+    assert_eq!((status, open_handles(&harness)), (0, 1));
+    // As many clients as are kept, each heard from within its lease: the next is told to ask
+    // again
+    let owners: Vec<Vec<u8>> = (1..MAX_CLIENTS)
+        .map(|i| format!("client {i}").into_bytes())
         .collect();
-    assert_eq!(harness.status(&repeated), DELAY);
-    let destroy = (OP_DESTROY_CLIENTID, args(|out| out.put_u64(others[0])));
-    harness.ok(&[destroy]);
-    harness.new_client(b"one more");
+    for owner in &owners {
+        harness.new_client(owner);
+    }
+    let one_more = [(OP_EXCHANGE_ID, exchange_id_args(b"one more", [1; 8]))];
+    let status =
+        |harness: &mut Harness| compound_result(&one_more, &harness.compound_raw(1, &one_more)).0;
+    assert_eq!(status(&mut harness), DELAY);
+    // Once the leases have run out, and all but the session's client asked again, that one
+    // makes room: it goes, with its session and its opens
+    harness.nfs.lapse_leases();
+    let others: Vec<(u64, u32)> = owners
+        .iter()
+        .map(|owner| harness.new_client(owner))
+        .collect();
+    assert_eq!(status(&mut harness), 0);
+    assert_eq!(harness.status(&[(OP_PUTROOTFH, Vec::new())]), BADSESSION);
+    await_releases(&harness.fuse);
+    assert_eq!(open_handles(&harness), 0);
+    // A record not confirmed within a lease is forgotten, rather than confirmed
+    harness.nfs.lapse_leases();
+    let (first, sequence) = others[0];
+    let create = create_session_args(first, sequence, [0, 1 << 20, 1 << 20, 0, 32, 4]);
+    assert_eq!(
+        harness.sessionless(OP_CREATE_SESSION, create).0,
+        STALE_CLIENTID
+    );
     harness.finish();
 }
 
@@ -2217,6 +2316,61 @@ fn notifications_have_clients_drop_what_they_invalidate() {
 }
 
 #[test]
+fn sessions_are_made_room_for_as_clients_are() {
+    let mut harness = start(false);
+    let create = |clientid, sequence| {
+        create_session_args(clientid, sequence, [0, 1 << 20, 1 << 20, 0, 32, 4])
+    };
+    // Sessions of the client starting at its CREATE_SESSION `first`, as many as `count`
+    let make = |harness: &mut Harness, clientid, first, count| -> Vec<[u8; 16]> {
+        (first..first + count)
+            .map(|sequence| {
+                let (status, body) =
+                    harness.sessionless(OP_CREATE_SESSION, create(clientid, sequence));
+                assert_eq!(status, 0);
+                body[..16].try_into().unwrap()
+            })
+            .collect()
+    };
+    let in_session = |harness: &mut Harness, session: [u8; 16]| {
+        harness.session = Some(session);
+        harness.sequence = 0;
+        harness.status(&[(OP_PUTROOTFH, Vec::new())])
+    };
+    // As many as are kept, of a client heard from within its lease: one more is refused
+    let (clientid, sequence) = harness.new_client(b"test client");
+    let max = MAX_SESSIONS as u32;
+    let before = make(&mut harness, clientid, sequence, max);
+    let (other, other_sequence) = harness.new_client(b"another");
+    let status = harness
+        .sessionless(OP_CREATE_SESSION, create(other, other_sequence))
+        .0;
+    assert_eq!(status, NOSPC);
+    // Once the client starts over, its first session has the room of those it replaces
+    let restarted = [(OP_EXCHANGE_ID, exchange_id_args(b"test client", [2; 8]))];
+    let (status, body) = compound_result(&restarted, &harness.compound_raw(1, &restarted));
+    assert_eq!(status, 0);
+    let clientid = u64::from_be_bytes(body[..8].try_into().unwrap());
+    let sequence = u32::from_be_bytes(body[8..12].try_into().unwrap());
+    let after = make(&mut harness, clientid, sequence, max);
+    assert_eq!(in_session(&mut harness, before[0]), BADSESSION);
+    // Once its lease has run out, another client's session takes the room of its sessions:
+    // never one of its own
+    harness.nfs.lapse_leases();
+    let status = harness
+        .sessionless(OP_CREATE_SESSION, create(clientid, sequence + max))
+        .0;
+    assert_eq!(status, NOSPC);
+    let (other, other_sequence) = harness.new_client(b"a third");
+    let status = harness
+        .sessionless(OP_CREATE_SESSION, create(other, other_sequence))
+        .0;
+    assert_eq!(status, 0);
+    assert_eq!(in_session(&mut harness, after[0]), BADSESSION);
+    harness.finish();
+}
+
+#[test]
 fn a_retransmission_waits_for_the_request_it_repeats() {
     let mut harness = start(false);
     harness.start_session();
@@ -2278,6 +2432,49 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     harness.counters.answer_held_reads();
     reading.join().unwrap();
     assert_eq!(reads(&harness), 3);
+    harness.finish();
+}
+
+#[test]
+fn a_retransmission_waiting_in_a_session_that_went_is_answered() {
+    let mut harness = start(false);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let large = large_file(&mut harness);
+    // A read that the filesystem has yet to answer, sent again
+    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    let ids = Some((test_user().uid, test_user().gid));
+    let slow = read_large_file(&mut harness, &large);
+    let call = harness.compound_call(1, &slow, ids);
+    let send = |harness: &Harness| {
+        let (nfs, call) = (harness.nfs.clone(), call.clone());
+        std::thread::spawn(move || send_compound(&nfs, &call))
+    };
+    let reading = send(&harness);
+    harness.counters.wait_for_held_reads(1);
+    let retransmitted = send(&harness);
+    while !harness.nfs.has_waiting_retransmission(&session) {
+        std::thread::yield_now();
+    }
+    // The client starts over, and its first session replaces the one the retransmission
+    // waits in: which it is told, though the read is still being answered
+    let restarted = [(OP_EXCHANGE_ID, exchange_id_args(b"test client", [2; 8]))];
+    let (status, body) = compound_result(&restarted, &harness.compound_raw(1, &restarted));
+    assert_eq!(status, 0);
+    let clientid = u64::from_be_bytes(body[..8].try_into().unwrap());
+    let create = create_session_args(clientid, 1, [0, 1 << 20, 1 << 20, 0, 32, 4]);
+    assert_eq!(harness.sessionless(OP_CREATE_SESSION, create).0, 0);
+    let started = std::time::Instant::now();
+    while !retransmitted.is_finished() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let told = retransmitted.is_finished();
+    harness.counters.hold_reads.store(false, Ordering::SeqCst);
+    harness.counters.answer_held_reads();
+    assert!(told, "the retransmission waited on for the read");
+    let refused = retransmitted.join().unwrap();
+    assert_eq!(compound_result(&slow, &refused).0, BADSESSION);
+    reading.join().unwrap();
     harness.finish();
 }
 

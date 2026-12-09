@@ -1,7 +1,10 @@
 //! Clients and sessions: EXCHANGE_ID, CREATE_SESSION, SEQUENCE and the reply cache of each
 //! session's slots.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use super::super::fuse::PendingCall;
 use super::super::rpc::MAX_RECORD;
@@ -12,16 +15,22 @@ use super::super::xdr::Reader;
 use super::super::xdr::Writer;
 use super::Context;
 use super::Error;
+use super::LEASE_TIME;
 use super::Nfs4;
 use super::Result;
 use super::attr::Bitmap;
 use super::proto::*;
 use super::random;
+use super::state::EndedOpen;
+use super::state::State;
 
 // EXCHANGE_ID and CREATE_SESSION flags
 const EXCHGID4_FLAG_USE_NON_PNFS: u32 = 0x0001_0000;
 const EXCHGID4_FLAG_UPD_CONFIRMED_REC_A: u32 = 0x4000_0000;
 const EXCHGID4_FLAG_CONFIRMED_R: u32 = 0x8000_0000;
+/// What a client may set of EXCHANGE_ID's flags: SUPP_MOVED_REFER, SUPP_MOVED_MIGR,
+/// BIND_PRINC_STATEID, the pNFS roles, and UPD_CONFIRMED_REC_A
+const EXCHGID4_FLAG_MASK_A: u32 = 0x4007_0103;
 const CREATE_SESSION4_FLAG_CONN_BACK_CHAN: u32 = 2;
 
 /// Slots in a session's table: requests a client may have outstanding at once. More than
@@ -36,7 +45,9 @@ const MAX_OPS: u32 = 128;
 const SMALL_REPLY: usize = 4096;
 /// Clients and sessions kept at once: a mount needs one client, and a session or two
 pub(super) const MAX_CLIENTS: usize = 64;
-const MAX_SESSIONS: usize = 64;
+pub(super) const MAX_SESSIONS: usize = 64;
+/// How long a client's lease lasts
+const LEASE: Duration = Duration::from_secs(LEASE_TIME as u64);
 /// NFS4_OPAQUE_LIMIT: the longest name a client or an owner may give itself
 pub(super) const OPAQUE_LIMIT: usize = 1024;
 /// What SEQUENCE answers with: the operation and its status, the session's id and five words
@@ -46,7 +57,9 @@ const SEQUENCE_RESULT: usize = 8 + 16 + 5 * 4;
 const SMALLEST_MESSAGE: u32 = 512;
 /// Operations that, alone in a COMPOUND, are answered without the filesystem, and without
 /// waiting on anything that may: see `Program::is_priority`. SEQUENCE alone only waits for a
-/// retransmitted request, which is then such a one too
+/// retransmitted request, which is then such a one too. EXCHANGE_ID and CREATE_SESSION may
+/// release what a client they forget held, which can wait on the filesystem: but that holds up
+/// only the client setting itself up
 pub(super) const PRIORITY_OPERATIONS: &[u32] = &[
     OP_SEQUENCE,
     OP_EXCHANGE_ID,
@@ -68,10 +81,21 @@ pub(super) const SESSIONLESS: &[u32] = &[
 pub(super) struct Client {
     owner: Vec<u8>,
     verifier: [u8; 8],
+    /// A CREATE_SESSION has confirmed it
+    confirmed: bool,
+    /// When it was last heard from: recorded, or making or naming a session
+    renewed: Instant,
     /// The csa_sequence the next CREATE_SESSION carries
     sequence: u32,
     /// The reply to the last CREATE_SESSION, for its retransmission
     create_session_reply: Option<Vec<u8>>,
+}
+
+impl Client {
+    /// Whether its lease has run out, since it was last heard from
+    fn has_lapsed(&self) -> bool {
+        self.renewed.elapsed() > LEASE
+    }
 }
 
 #[derive(Debug)]
@@ -311,6 +335,12 @@ impl Nfs4 {
         let digest = context.request_digest;
         let mut waited = false;
         let mut state = self.state.lock();
+        // Naming a session renews its client's lease, whatever comes of the request
+        if let Some(clientid) = state.sessions.get(&id).map(|session| session.clientid) {
+            if let Some(client) = state.clients.get_mut(&clientid) {
+                client.renewed = Instant::now();
+            }
+        }
         let highest_slot = loop {
             let session = state.sessions.get_mut(&id).ok_or(NFS4ERR_BADSESSION)?;
             if count > session.max_ops {
@@ -416,6 +446,14 @@ impl Nfs4 {
         given_up
     }
 
+    /// Has every client's lease run out, as though none had been heard from in that time
+    #[cfg(test)]
+    pub(super) fn lapse_leases(&self) {
+        for client in self.state.lock().clients.values_mut() {
+            client.renewed -= LEASE + Duration::from_secs(1);
+        }
+    }
+
     /// Whether a retransmission waits for the request that slot 0 of `session` is answering
     #[cfg(test)]
     pub(super) fn has_waiting_retransmission(&self, session: &[u8; 16]) -> bool {
@@ -435,17 +473,19 @@ impl Nfs4 {
 impl Nfs4 {
     /// EXCHANGE_ID: a client says who it is, and gets the id it makes sessions with.
     ///
-    /// Clients are not looked up by the owner they name, which keeps them simple: each
-    /// EXCHANGE_ID makes a new client, but for one that a session's client sends in that
-    /// session, which is told its id again. A client that started over would thus leave behind
-    /// the one it was, with what that holds, until the server stops. None has reason to: a
-    /// client starts over once its server has forgotten it, which this one never does
-    pub(super) fn exchange_id(
-        &self,
-        args: &mut Reader<'_>,
-        out: &mut Vec<u8>,
-        context: &Context,
-    ) -> Result {
+    /// Clients are looked up by the owner they name, as RFC 8881 18.35.4 has it, though not
+    /// by principal, which AUTH_SYS proves nothing of. The owner's confirmed record, of the
+    /// verifier named, is the client as it was, which is told its id again: a client that lost
+    /// its session, or the reply, asks once more. It is told the sequence id of its next
+    /// CREATE_SESSION, which is what the macOS client sends one with. Another verifier is the
+    /// client started over, which gets a new record, as a new owner does, in place of any the
+    /// owner had that was not confirmed. Its CREATE_SESSION confirms it, and only then is what
+    /// it was before forgotten, with what that held.
+    ///
+    /// A client whose lease runs out is still served, but forgotten to make room for another:
+    /// with as many clients as are kept, the one heard from least recently of those whose
+    /// lease ran out goes. With none, the new one is told to ask again
+    pub(super) fn exchange_id(&self, args: &mut Reader<'_>, out: &mut Vec<u8>) -> Result {
         let verifier: [u8; 8] = args.fixed(8)?.try_into().expect("8 bytes");
         let owner = args.opaque()?;
         if owner.len() > OPAQUE_LIMIT {
@@ -475,28 +515,46 @@ impl Nfs4 {
             }
             _ => return Err(Error::BadXdr),
         }
+        // A client sets only the flags it may: not CONFIRMED_R, which is the server's, nor one
+        // not defined
+        if flags & !EXCHGID4_FLAG_MASK_A != 0 {
+            return Err(NFS4ERR_INVAL.into());
+        }
         let update = flags & EXCHGID4_FLAG_UPD_CONFIRMED_REC_A != 0;
+        let mut forgotten = Vec::new();
         let (clientid, sequence, confirmed) = {
             let mut state = self.state.lock();
-            // The client of the session this came in, if it is the one named
-            let own = context.clientid.filter(|id| {
-                state
-                    .clients
-                    .get(id)
-                    .is_some_and(|client| client.owner == owner && client.verifier == verifier)
-            });
-            let clientid = match own {
-                Some(id) => id,
-                // There is no record for this one to update
+            let known = state
+                .clients
+                .iter()
+                .find(|(_, client)| client.confirmed && client.owner == owner)
+                .map(|(id, client)| (*id, client.verifier == verifier));
+            let clientid = match known {
+                // The client as it was, or updating what it said, none of which is kept
+                Some((id, true)) => id,
+                // A client that started over, updating the record of what it was before
+                Some((_, false)) if update => return Err(NFS4ERR_NOT_SAME.into()),
+                // There is no record to update
                 None if update => return Err(NFS4ERR_NOENT.into()),
-                None if state.clients.len() >= MAX_CLIENTS => return Err(NFS4ERR_DELAY.into()),
-                None => {
+                // A new client, or one that started over
+                _ => {
+                    state
+                        .clients
+                        .retain(|_, client| client.confirmed || client.owner != owner);
+                    if state.clients.len() >= MAX_CLIENTS {
+                        forgotten =
+                            forget_lapsed_client(&mut state, |_| true).ok_or(NFS4ERR_DELAY)?;
+                        // A retransmission waiting on a slot of its sessions has none left
+                        self.slot_changed.notify_all();
+                    }
                     let id = state.next_id();
                     state.clients.insert(
                         id,
                         Client {
                             owner: owner.to_vec(),
                             verifier,
+                            confirmed: false,
+                            renewed: Instant::now(),
                             sequence: 1,
                             create_session_reply: None,
                         },
@@ -504,11 +562,16 @@ impl Nfs4 {
                     id
                 }
             };
-            (clientid, state.clients[&clientid].sequence, own.is_some())
+            let client = state
+                .clients
+                .get_mut(&clientid)
+                .expect("the client is kept");
+            client.renewed = Instant::now();
+            (clientid, client.sequence, client.confirmed)
         };
+        self.release_opens(forgotten);
         out.put_u64(clientid);
         out.put_u32(sequence);
-        // Confirmed: it has a session, the one this came in
         let confirmed = if confirmed {
             EXCHGID4_FLAG_CONFIRMED_R
         } else {
@@ -529,6 +592,7 @@ impl Nfs4 {
         Ok(())
     }
 
+    /// CREATE_SESSION, the first of a client's confirming it: see [`Nfs4::exchange_id`]
     pub(super) fn create_session(&self, args: &mut Reader<'_>, out: &mut Vec<u8>) -> Result {
         let clientid = args.u64()?;
         let sequence = args.u32()?;
@@ -537,11 +601,12 @@ impl Nfs4 {
         let back_channel = ChannelAttrs::decode(args)?;
         decode_callback(args)?;
         let mut state = self.state.lock();
-        let sessions = state.sessions.len();
-        let client = state
-            .clients
-            .get_mut(&clientid)
-            .ok_or(NFS4ERR_STALE_CLIENTID)?;
+        let client = state.clients.get(&clientid).ok_or(NFS4ERR_STALE_CLIENTID)?;
+        // A record not confirmed within a lease is forgotten, as RFC 8881 18.35.4 would have it
+        if !client.confirmed && client.has_lapsed() {
+            state.clients.remove(&clientid);
+            return Err(NFS4ERR_STALE_CLIENTID.into());
+        }
         if fore_channel.max_request < SMALLEST_MESSAGE
             || fore_channel.max_response < SMALLEST_MESSAGE
         {
@@ -557,9 +622,43 @@ impl Nfs4 {
         if sequence != client.sequence {
             return Err(NFS4ERR_SEQ_MISORDERED.into());
         }
-        if sessions >= MAX_SESSIONS {
-            return Err(NFS4ERR_NOSPC.into());
-        }
+        // What the client was before it started over, which its first session replaces
+        let replaced: Vec<u64> = if client.confirmed {
+            Vec::new()
+        } else {
+            state
+                .clients
+                .iter()
+                .filter(|(id, other)| {
+                    **id != clientid && other.confirmed && other.owner == client.owner
+                })
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        // Room for the session. The sessions of what it replaces go with that; should that
+        // leave none, those of another client go, heard from least recently of those holding
+        // sessions whose lease ran out
+        let holders: HashSet<u64> = state
+            .sessions
+            .values()
+            .map(|session| session.clientid)
+            .filter(|holder| !replaced.contains(holder))
+            .collect();
+        let kept = state
+            .sessions
+            .values()
+            .filter(|session| !replaced.contains(&session.clientid))
+            .count();
+        let forgotten = if kept >= MAX_SESSIONS {
+            let may_go = |id| id != clientid && holders.contains(&id);
+            forget_lapsed_client(&mut state, may_go).ok_or(NFS4ERR_NOSPC)?
+        } else {
+            Vec::new()
+        };
+        let client = state
+            .clients
+            .get_mut(&clientid)
+            .expect("the client is kept");
         // Random, so that no other session has it
         let id: [u8; 16] = random();
         // No header padding, and no more than this server takes
@@ -582,6 +681,8 @@ impl Nfs4 {
         out.extend_from_slice(&reply);
         client.sequence = client.sequence.wrapping_add(1);
         client.create_session_reply = Some(reply);
+        client.renewed = Instant::now();
+        client.confirmed = true;
         state.sessions.insert(
             id,
             Session {
@@ -592,6 +693,14 @@ impl Nfs4 {
                 max_cached: fore_channel.max_cached as usize,
             },
         );
+        let mut ended = forgotten;
+        for before in replaced {
+            ended.extend(state.remove_client(before));
+        }
+        drop(state);
+        // A retransmission waiting on a slot of a session that went has none left to wait in
+        self.slot_changed.notify_all();
+        self.release_opens(ended);
         Ok(())
     }
 
@@ -652,4 +761,17 @@ impl Nfs4 {
         self.release_opens(ended_opens);
         Ok(())
     }
+}
+
+/// Forgets, to make room for another client or session, the client heard from least recently
+/// of those whose lease ran out and that `may_go`: returns its opens, to be released. None if
+/// there is no such client
+fn forget_lapsed_client(state: &mut State, may_go: impl Fn(u64) -> bool) -> Option<Vec<EndedOpen>> {
+    let lapsed = state
+        .clients
+        .iter()
+        .filter(|(id, client)| client.has_lapsed() && may_go(**id))
+        .min_by_key(|(_, client)| client.renewed)
+        .map(|(id, _)| *id)?;
+    Some(state.remove_client(lapsed))
 }

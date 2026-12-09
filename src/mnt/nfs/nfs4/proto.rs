@@ -82,6 +82,7 @@ pub(super) const NFS4ERR_NOFILEHANDLE: Status = Status(10020);
 pub(super) const NFS4ERR_MINOR_VERS_MISMATCH: Status = Status(10021);
 pub(super) const NFS4ERR_STALE_CLIENTID: Status = Status(10022);
 pub(super) const NFS4ERR_BAD_STATEID: Status = Status(10025);
+pub(super) const NFS4ERR_NOT_SAME: Status = Status(10027);
 pub(super) const NFS4ERR_SYMLINK: Status = Status(10029);
 pub(super) const NFS4ERR_ATTRNOTSUPP: Status = Status(10032);
 pub(super) const NFS4ERR_NO_GRACE: Status = Status(10033);
