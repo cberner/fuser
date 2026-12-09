@@ -2140,6 +2140,47 @@ fn a_request_given_up_on_is_interrupted_and_goes_no_further() {
 }
 
 #[test]
+fn an_open_given_up_on_is_closed() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let file = harness.make_file("file", 0o644);
+    harness.attrs(&file, &[FATTR4_TYPE]);
+    let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
+    assert_eq!(open_handles(&harness), 0);
+    // An OPEN whose lookup the filesystem takes its time over
+    *harness.counters.held_name.lock() = Some("file".into());
+    let open = vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&root)),
+        (
+            OP_OPEN,
+            open_args(clientid, b"owner", 1, None, Some(b"file")),
+        ),
+    ];
+    let opening = harness.send_from_thread(&open);
+    harness.counters.wait_for_held_lookup();
+    // The client gives up on it for the slot's next request, and so never learns of the open
+    // it is answered with
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    assert_eq!(compound_result(&next, &harness.compound_raw(1, &next)).0, 0);
+    // The filesystem answers the lookup all the same, and then opens the file: the open is
+    // made, and ended, which closes its handle
+    harness.counters.answer_held_lookup();
+    assert_eq!(compound_result(&open, &opening.join().unwrap()).0, 0);
+    await_releases(&harness.fuse);
+    assert_eq!(open_handles(&harness), 0);
+    // An open the client knows of is kept
+    let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 1, None, None));
+    assert_eq!((status, open_handles(&harness)), (0, 1));
+    harness.ok(&[
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_CLOSE, close_args(&stateid)),
+    ]);
+    harness.finish();
+}
+
+#[test]
 fn notifications_have_clients_drop_what_they_invalidate() {
     let mut harness = start(false);
     harness.start_session();

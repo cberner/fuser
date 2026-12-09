@@ -194,10 +194,12 @@ impl<'a> SlotGuard<'a> {
         Self { nfs, taken: None }
     }
 
-    pub(super) fn finish(mut self, reply: &[u8]) {
-        if let Some(taken) = self.taken.take() {
-            self.nfs.free_slot(&taken, Some(reply));
-        }
+    /// Gives the slot back once the request is answered with `reply`. Returns whether the
+    /// client gave the request up meanwhile, so that the reply never reaches it
+    pub(super) fn finish(mut self, reply: &[u8]) -> bool {
+        self.taken
+            .take()
+            .is_some_and(|taken| self.nfs.free_slot(&taken, Some(reply)))
     }
 }
 
@@ -387,26 +389,31 @@ impl Nfs4 {
     }
 
     /// Frees a slot once its request is answered. The reply is kept if the client asked, if it
-    /// is small, or if the request was retransmitted meanwhile
-    fn free_slot(&self, taken: &TakenSlot, reply: Option<&[u8]>) {
+    /// is small, or if the request was retransmitted meanwhile. Returns whether the client gave
+    /// the request up, for another that took the slot meanwhile
+    fn free_slot(&self, taken: &TakenSlot, reply: Option<&[u8]>) -> bool {
         let mut state = self.state.lock();
-        // Gone if the COMPOUND destroyed its session, and another's if a request came for the
-        // slot meanwhile
+        // Gone if the COMPOUND destroyed its session
         let slot = state
             .sessions
             .get_mut(&taken.session)
-            .and_then(|session| session.slots.get_mut(taken.slot as usize))
-            .filter(|slot| slot.sequence == taken.sequence && slot.digest == taken.digest);
-        if let Some(slot) = slot {
-            let should_cache = |reply: &&[u8]| {
-                let cacheable = taken.cache_reply || reply.len() <= SMALL_REPLY;
-                slot.retransmitted || (cacheable && reply.len() <= taken.max_cached)
-            };
-            slot.reply = reply.filter(should_cache).map(<[u8]>::to_vec);
-            slot.busy = false;
-            slot.call = None;
-        }
+            .and_then(|session| session.slots.get_mut(taken.slot as usize));
+        let given_up = match slot {
+            Some(slot) if slot.sequence == taken.sequence && slot.digest == taken.digest => {
+                let should_cache = |reply: &&[u8]| {
+                    let cacheable = taken.cache_reply || reply.len() <= SMALL_REPLY;
+                    slot.retransmitted || (cacheable && reply.len() <= taken.max_cached)
+                };
+                slot.reply = reply.filter(should_cache).map(<[u8]>::to_vec);
+                slot.busy = false;
+                slot.call = None;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
         self.slot_changed.notify_all();
+        given_up
     }
 
     /// Whether a retransmission waits for the request that slot 0 of `session` is answering

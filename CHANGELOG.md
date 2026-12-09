@@ -35,13 +35,13 @@ New features:
   and `Session` work as before. The NFS server is fuser's own, with no dependencies. Requests carry
   the caller's uid and gid, and opens and byte-range locks reach the filesystem; supplementary
   groups and extended attributes are not supported, and notifications only invalidate what the
-  client cached, within a second. As with FUSE, calls wait for the filesystem however long it
-  takes, unless a termination signal interrupts them; a call the client gives up on asks no
-  more of the filesystem, and the request it waits for is interrupted. Calls to the mount of a
-  process that has gone wait too, until `umount -f`, or until macOS unmounts it about a minute
-  after it is next used with `MountOption::AutoUnmount`. The client's lease is renewed even
-  while the filesystem holds every request, so a busy filesystem is not taken for a dead server.
-  Linux still uses FUSE
+  client cached, within a second. As with FUSE, calls wait for the filesystem however long it takes,
+  unless a termination signal interrupts them; a call the client gives up on asks no more of the
+  filesystem, the request it waits for is interrupted, and a file it opened is closed again. Calls
+  to the mount of a process that has gone wait too, until `umount -f`, or until macOS unmounts it
+  about a minute after it is next used with `MountOption::AutoUnmount`. The client's lease is
+  renewed even while the filesystem holds every request, so a busy filesystem is not taken for a
+  dead server. Linux still uses FUSE
 * Add `Filesystem::interrupt()`, called with `FUSE_INTERRUPT` when the process waiting on a
   request was signalled. The default answers `ENOSYS`, after which the kernel sends no more
 * Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()` to reply with

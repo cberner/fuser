@@ -149,6 +149,9 @@ struct Context {
     /// The call, which SEQUENCE has its slot remember, for a later request on the slot to give
     /// it up
     call: Arc<PendingCall>,
+    /// The opens OPEN made, which are ended should the client give the call up: it never
+    /// learns of them, so would never close them
+    new_opens: Vec<u64>,
 }
 
 impl Context {
@@ -393,7 +396,9 @@ impl Nfs4 {
         reply.put_opaque(tag);
         reply.put_u32(ops.len() as u32);
         reply.extend_from_slice(&results);
-        slot.finish(&reply);
+        if slot.finish(&reply) {
+            self.end_new_opens(&context.new_opens);
+        }
         Ok(reply)
     }
 
