@@ -79,10 +79,10 @@
 //!   request, and sends another in its place, the session is sent `FUSE_INTERRUPT` for the request
 //!   it is running, as by the kernel, which reaches `Filesystem::interrupt()`. Unlike the kernel,
 //!   an interrupt answered with `EAGAIN` is not sent again. The call begins no more NFS operations:
-//!   one begun finishes, with what it sends to undo a change. No more than 16 requests run at once:
-//!   a filesystem holding that many up stalls the mount until it answers one. The client can still
-//!   renew its lease meanwhile, which is answered apart, so that it does not take the server for
-//!   gone.
+//!   one begun finishes, with what it sends to undo a change, and a file it opened is closed again,
+//!   as the client never learns of the open. No more than 16 requests run at once: a filesystem
+//!   holding that many up stalls the mount until it answers one. The client can still renew its
+//!   lease meanwhile, which is answered apart, so that it does not take the server for gone.
 //!
 //! macOS's client cannot send owner or group 0 while it maps ids through its identity service
 //! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC

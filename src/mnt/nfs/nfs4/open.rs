@@ -300,6 +300,9 @@ impl Nfs4 {
             attrset,
         } = self.resolve_target(current, &args)?;
         let (id, seqid) = self.grant_open(node, &args.owner, flags, created_handle)?;
+        if seqid == 1 {
+            context.new_opens.push(id);
+        }
         if let Some(size) = truncate {
             self.truncate_after_open(node, id, size)?;
         }
@@ -553,14 +556,25 @@ impl Nfs4 {
             .open_handle(Some(id), node)
             .and_then(|open| self.set_attrs(node, &attrs, open.as_deref()));
         if truncated.is_err() {
-            let ended = {
-                let mut state = self.state.lock();
-                let is_new = state.opens.get(&id).is_some_and(|open| open.seqid == 1);
-                is_new.then(|| state.end_open(id)).flatten()
-            };
-            self.release_opens(ended.into_iter().collect());
+            self.end_new_opens(&[id]);
         }
         truncated
+    }
+
+    /// Ends those of the opens `ids` that their client never learned of: an OPEN that made one
+    /// was not answered, and no other OPEN has been given it since, which would have counted
+    /// its seqid up. Their handles are closed, and the locks taken through them dropped
+    pub(super) fn end_new_opens(&self, ids: &[u64]) {
+        let mut ended = Vec::new();
+        {
+            let mut state = self.state.lock();
+            for id in ids {
+                if state.opens.get(id).is_some_and(|open| open.seqid == 1) {
+                    ended.extend(state.end_open(*id));
+                }
+            }
+        }
+        self.release_opens(ended);
     }
 
     /// Gives an owner its open of a file, as [`try_grant_open`] does, with `new_handle` the handle it may
