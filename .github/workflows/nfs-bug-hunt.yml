@@ -1,0 +1,324 @@
+name: NFS bug hunt
+
+# Conformance and stress suites run against the experimental macOS NFS backend, to look for bugs
+# in it. Not part of the usual CI: this runs only when started by hand or on pushes to bug-hunt
+# branches, and no suite's failures fail the job. Each step lists what failed, for triage.
+#
+# The suites test the `simple` example mounted through macOS's own NFSv4.1 client: fsx,
+# Connectathon (cthon04) and nfstest_posix through the mount, pynfs against the same server as
+# a second client, and a build of fuser on the mount as a real workload
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "claude/nfs-bug-hunt-*"
+
+permissions:
+  contents: read
+
+jobs:
+  suites:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      FEATURES: --features experimental-macos-nfs
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.rustup/toolchains/
+            target/
+          key: ${{ runner.os }}-${{ runner.arch }}-nfs-bug-hunt-v1-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Install packages
+        # groff for cthon04's general tests, which run tbl and nroff
+        run: brew install socat groff
+
+      - name: Build
+        run: cargo build --release $FEATURES --example simple
+
+      - name: Mount
+        run: |
+          DATA_DIR=$(mktemp -d)
+          # Canonical, as the mount table lists it (/var is a symlink to /private/var)
+          MOUNT_DIR=$(cd "$(mktemp -d)" && pwd -P)
+          SIMPLE_LOG=$RUNNER_TEMP/simple.log
+          nohup target/release/examples/simple -vv --suid --data-dir "$DATA_DIR" \
+            --mount-point "$MOUNT_DIR" > "$SIMPLE_LOG" 2>&1 &
+          SERVER_PID=$!
+          for _ in $(seq 1 300); do
+            mount | grep -q " on $MOUNT_DIR (" && break
+            sleep 0.1
+          done
+          LINE=$(mount | grep " on $MOUNT_DIR (")
+          echo "$LINE"
+          # The mount's source is <socket>:export
+          SOURCE=${LINE%% on "$MOUNT_DIR" (*}
+          SOCKET=${SOURCE#<}
+          SOCKET=${SOCKET%%>:*}
+          EXPORT=${SOURCE##*>:}
+          echo "socket $SOCKET, export $EXPORT"
+          # Were the server to go, the suites would carry on in the directory beneath the mount
+          MOUNTED=$RUNNER_TEMP/mounted
+          printf '#!/bin/sh\nmount | grep -q " on %s (" || { echo "::error::%s"; exit 1; }\n' \
+            "$MOUNT_DIR" "the mount has gone" > "$MOUNTED"
+          chmod +x "$MOUNTED"
+          "$MOUNTED"
+          {
+            echo "MOUNT_DIR=$MOUNT_DIR"
+            echo "SOCKET=$SOCKET"
+            echo "EXPORT=$EXPORT"
+            echo "SIMPLE_LOG=$SIMPLE_LOG"
+            echo "SERVER_PID=$SERVER_PID"
+            echo "MOUNTED=$MOUNTED"
+          } >> "$GITHUB_ENV"
+
+      - name: fsx
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          "$MOUNTED"
+          curl -fsSL -o "$RUNNER_TEMP/fsx.c" \
+            https://raw.githubusercontent.com/freebsd/freebsd-src/main/tools/regression/fsx/fsx.c
+          # XNU refuses an msync of length 0, which FreeBSD takes as all of the mapping
+          perl -pi -e 's/msync\(p, 0, /msync(p, file_size, /' "$RUNNER_TEMP/fsx.c"
+          grep -q "msync(p, file_size, MS_SYNC | MS_INVALIDATE)" "$RUNNER_TEMP/fsx.c"
+          cc -O2 -include stdint.h -include time.h -o "$RUNNER_TEMP/fsx" "$RUNNER_TEMP/fsx.c"
+          LOGS=$RUNNER_TEMP/fsxlog
+          mkdir -p "$MOUNT_DIR/fsx" "$LOGS"
+          cd "$MOUNT_DIR/fsx"
+          status=0
+          run() {
+            name=$1
+            shift
+            echo "::group::fsx $name: $*"
+            if "$RUNNER_TEMP/fsx" -q -P "$LOGS" "$@" "$name"; then
+              echo "fsx $name passed"
+            else
+              status=1
+              echo "::error::fsx $name failed"
+              tail -n 60 "$LOGS/$name.fsxlog"
+            fi
+            echo "::endgroup::"
+          }
+          run mapped -N 20000 -S 1
+          run unmapped -N 20000 -S 2 -R -W
+          run reopen -N 10000 -S 3 -c 50
+          run invalidate -N 10000 -S 4 -i 50
+          run aligned -N 10000 -S 5 -r 4096 -w 4096 -t 4096
+          run large -N 2000 -S 6 -l 16777216 -o 1048576
+          # Several at once, each on a file of its own
+          pids=
+          for i in 1 2 3 4; do
+            "$RUNNER_TEMP/fsx" -q -N 5000 -S "1$i" -P "$LOGS" "parallel$i" \
+              > "$LOGS/parallel$i.out" 2>&1 &
+            pids="$pids $!"
+          done
+          for pid in $pids; do
+            wait "$pid" || { status=1; echo "::error::a parallel fsx failed"; }
+          done
+          tail -n 40 "$LOGS"/parallel*.out
+          exit $status
+
+      - name: Connectathon (cthon04)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          "$MOUNTED"
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 https://github.com/linux-nfs/cthon04
+          cd cthon04
+          git log -1 --format='cthon04 %h %cd'
+          # Old C, which current compilers otherwise refuse. Without STDARG, messages are
+          # printed through K&R functions that take int arguments, which cuts pointers short
+          CFLAGS="-DMACOSX -DNATIVE64 -DLARGE_LOCKS -DSTDARG -DMMAP -std=gnu89 -w \
+            -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
+            -Wno-error=int-conversion -Wno-error=incompatible-pointer-types \
+            -Wno-error=incompatible-function-pointer-types"
+          # The tests without tools, whose dirdmp.c does not build on macOS. OS is taken only
+          # with FSTYPE, and without it the tests would not find their programs in PATH
+          for target in domount getopt basic general special lock; do
+            if [ -d "$target" ]; then
+              make -C "$target" CFLAGS="$CFLAGS" >> make.log 2>&1
+            else
+              make FSTYPE=nfs OS=MacOSX CFLAGS="$CFLAGS" "$target" >> make.log 2>&1
+            fi || { tail -n 80 make.log; echo "::error::cthon04 $target did not build"; }
+          done
+          # The general tests run tbl and nroff, which are Homebrew's, and a makefile that
+          # depends on headers, which are the SDK's
+          BREW_BIN=$(brew --prefix)/bin
+          perl -pi -e "s|^(PATH=.*):\\.\$|\$1:$BREW_BIN:.|" tests.init
+          grep -q "^PATH=.*:$BREW_BIN:\.\$" tests.init || echo "::error::cthon04's PATH is not as expected"
+          SDK=$(xcrun --show-sdk-path)
+          perl -pi -e "s|/usr/include/|$SDK/usr/include/|g" general/makefile.tst
+          ls "$SDK/usr/include/stdio.h"
+          status=0
+          for suite in -b -g -s -l; do
+            echo "::group::cthon04 $suite"
+            if ./runtests $suite -t "$MOUNT_DIR/cthon$suite"; then
+              echo "cthon04 $suite passed"
+            else
+              status=1
+              echo "::error::cthon04 $suite failed"
+              # What the directory holds, as the mount shows it now
+              ls -la "$MOUNT_DIR/cthon$suite" | head -n 60
+            fi
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: nfstest_posix
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          "$MOUNTED"
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 https://github.com/kofemann/nfstest
+          cd nfstest
+          git log -1 --format='nfstest %h %cd'
+          # Made to run on macOS: without the packet trace it only takes, which would need root
+          # and could not see a mount over a Unix socket; without O_NOATIME; with macOS's
+          # struct dirent; without the fallocate that macOS's libc lacks; reading a mapping for
+          # its length, not up to a NUL that the test's data does not have, past the end of a
+          # file that fills its last page; and without opens for O_WRONLY|O_RDWR, which macOS
+          # refuses with EINVAL before any filesystem is asked. fcntl is not run: ctypes passes
+          # variadic arguments as arm64 macOS does not take them. Nor are sync and fdatasync,
+          # which macOS lacks as they are called
+          python3 - <<'EOF'
+          import platform, re, sys
+          def patch(path, pattern, replacement):
+              text = open(path).read()
+              text, count = re.subn(pattern, replacement, text, flags=re.S)
+              assert count, pattern
+              open(path, "w").write(text)
+          posix = "test/nfstest_posix"
+          patch(posix, r"\bx\.trace_(start|stop)\(\)", "pass")
+          patch(posix, r"\n *posix\.O_NOATIME(:[^\n]*)?,", "")
+          patch(posix, r"posix\.O_NOATIME in flags", "False")
+          # As readdir has it on arm64, and as the symbol without $INODE64 has it on x86_64
+          if platform.machine() == "arm64":
+              dirent = [("d_ino", "uint64"), ("d_seekoff", "uint64"), ("d_reclen", "uint16"),
+                        ("d_namlen", "uint16"), ("d_type", "uint8"), ("d_name", "char*1024")]
+          else:
+              dirent = [("d_ino", "uint32"), ("d_reclen", "uint16"), ("d_type", "uint8"),
+                        ("d_namlen", "uint8"), ("d_name", "char*256")]
+          fields = "\n        ".join(f'("{name}", ctypes.c_{ctype}),' for name, ctype in dirent)
+          if sys.platform == "darwin":
+              patch(posix, r'\("d_ino",.*?\("d_name", *ctypes\.c_char\*256\),', fields)
+          # Only files with deallocated holes call it
+          patch("nfstest/test_util.py", r"\n( +)(self\.libc\.fallocate\.argtypes[^\n]*\n) +",
+                r"\n\1if hasattr(self.libc, 'fallocate'):\n\1    \2\1    ")
+          patch(posix, r"\bptr\.value\[:(\w+)\]", r"ctypes.string_at(addr, \1)")
+          patch(posix, r"list\(itertools\.combinations\(flag_list, i\)\)",
+                "[f for f in itertools.combinations(flag_list, i)"
+                " if not {posix.O_WRONLY, posix.O_RDWR} <= set(f)]")
+          EOF
+          mkdir -p "$MOUNT_DIR/nfstest"
+          # Its status, which a crash would otherwise leave unseen
+          status=0
+          PYTHONPATH=$PWD python3 -W ignore test/nfstest_posix --server 127.0.0.1 --export "$EXPORT" \
+            --mtpoint "$MOUNT_DIR" --nomount --datadir nfstest --runtest '^fcntl,fdatasync,sync' \
+            > "$RUNNER_TEMP/nfstest_posix.out" 2>&1 || status=$?
+          grep -E "FAIL|ERROR|WARN|Traceback|^[0-9]+ tests" "$RUNNER_TEMP/nfstest_posix.out" \
+            | head -n 300
+          tail -n 40 "$RUNNER_TEMP/nfstest_posix.out"
+          [ "$status" = 0 ] || { echo "::error::nfstest_posix exited with $status"; exit 1; }
+
+      - name: pynfs (NFSv4.1 server tests)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          "$MOUNTED"
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 https://github.com/kofemann/pynfs
+          git -C pynfs log -1 --format='pynfs %h %cd'
+          python3 -m venv venv
+          source venv/bin/activate
+          pip install --quiet setuptools ply xdrlib3
+          cd pynfs
+          python3 setup.py build > build.log 2>&1 || { tail -n 60 build.log; exit 1; }
+          # pynfs speaks NFS over TCP; the server listens only on its Unix-domain socket
+          socat TCP-LISTEN:2049,bind=127.0.0.1,reuseaddr,fork "UNIX-CONNECT:$SOCKET" &
+          sleep 1
+          cd nfs4.1
+          # COUR7 makes more clients than the server keeps, which fails every test after it
+          python3 testserver.py "127.0.0.1:2049$EXPORT" --minorversion=1 --maketree --rundeps \
+            --uid="$(id -u)" --gid="$(id -g)" --json="$RUNNER_TEMP/pynfs.json" all noCOUR7 \
+            > "$RUNNER_TEMP/pynfs.out" 2>&1 || true
+          grep -A4 -E ": (FAILURE|WARNING)" "$RUNNER_TEMP/pynfs.out" | head -n 600
+          tail -n 12 "$RUNNER_TEMP/pynfs.out"
+
+      - name: Build fuser on the mount
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 60
+        run: |
+          "$MOUNTED"
+          # What the build and the server are doing, every ten minutes the build takes
+          (
+            for round in 1 2 3 4 5; do
+              sleep 600 > /dev/null 2>&1
+              echo "::group::$((round * 10)) minutes in"
+              ps -axo pid,stat,time,etime,command | grep -E "[c]argo |[r]ustc |[e]xamples/simple" \
+                | cut -c1-160
+              sudo sample "$SERVER_PID" 5 -file "$RUNNER_TEMP/simple-$round.sample" > /dev/null 2>&1
+              grep -m 1 -A 40 "^Call graph:" "$RUNNER_TEMP/simple-$round.sample" | cut -c1-160
+              echo "::endgroup::"
+            done
+          ) &
+          WATCHDOG=$!
+          trap 'kill "$WATCHDOG" 2> /dev/null || true' EXIT
+          git clone --quiet "$GITHUB_WORKSPACE" "$MOUNT_DIR/fuser"
+          cd "$MOUNT_DIR/fuser"
+          git fsck --full
+          git status --short
+          diff -r --exclude=.git --exclude=target "$GITHUB_WORKSPACE" . && echo "the copy matches"
+          export CARGO_TARGET_DIR=$MOUNT_DIR/target
+          cargo build --all-targets
+          cargo test --lib -- --skip mnt::test
+          "$MOUNTED"
+
+      - name: Unmount
+        if: ${{ always() }}
+        run: |
+          umount "$MOUNT_DIR" || umount -f "$MOUNT_DIR" || true
+          sleep 2
+          pgrep -fl "examples/simple" || echo "simple has exited"
+
+      - name: Server warnings and errors
+        if: ${{ always() }}
+        run: |
+          grep -E " (WARN|ERROR) |panicked" "$SIMPLE_LOG" | sed -E 's/^\[[^ ]+ //' | sort | uniq -c \
+            | sort -rn | head -n 150 || true
+          tail -n 40 "$SIMPLE_LOG"
+
+      - name: Kernel NFS messages
+        if: ${{ always() }}
+        run: |
+          log show --last 3h --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS[c] "nfs"' \
+            | tail -n 300
+
+      - name: Upload logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nfs-bug-hunt-logs
+          path: |
+            ${{ runner.temp }}/simple.log
+            ${{ runner.temp }}/pynfs.json
+            ${{ runner.temp }}/pynfs.out
+            ${{ runner.temp }}/nfstest_posix.out
+            ${{ runner.temp }}/fsxlog/
+            ${{ runner.temp }}/simple-*.sample
+          if-no-files-found: ignore
