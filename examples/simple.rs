@@ -581,7 +581,7 @@ impl From<InodeAttributes> for fuser::FileAttr {
 /// example with a different layout, such as one from before it stored records with MessagePack
 /// - is reported as EIO rather than taken down the filesystem with it
 fn read_record<T: for<'de> Deserialize<'de>>(file: File, inode: INodeNo) -> Result<T, Errno> {
-    rmp_serde::from_read(file).map_err(|error| {
+    rmp_serde::from_read(BufReader::new(file)).map_err(|error| {
         error!("Unreadable record for inode {inode}: {error}");
         Errno::EIO
     })
