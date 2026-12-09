@@ -1579,6 +1579,72 @@ fn names_are_checked() {
 }
 
 #[test]
+fn entries_are_asked_of_directories_only() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let dir = harness.make_dir(&root, "dir", 0o755);
+    let file = harness.make_file("file", 0o644);
+    // As the kernel asks the filesystem, which may count on it
+    let in_file = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let mkdir = create_args(NF4DIR, &[], b"x", None);
+    let readdir = readdir_args(0, 4096, &[FATTR4_TYPE]);
+    assert_eq!(
+        harness.status(&in_file(OP_LOOKUP, opaque_args(b"x"))),
+        NOTDIR
+    );
+    assert_eq!(harness.status(&in_file(OP_CREATE, mkdir)), NOTDIR);
+    assert_eq!(harness.status(&in_file(OP_READDIR, readdir)), NOTDIR);
+    assert_eq!(harness.status(&remove_ops(&file, b"x")), NOTDIR);
+    assert_eq!(
+        harness.status(&rename_ops(&file, b"x", &root, b"y")),
+        NOTDIR
+    );
+    assert_eq!(
+        harness.status(&rename_ops(&root, b"dir", &file, b"y")),
+        NOTDIR
+    );
+    let mut link = saved_and_current(&file, &file);
+    link.push((OP_LINK, opaque_args(b"x")));
+    assert_eq!(harness.status(&link), NOTDIR);
+    for create in [None, Some((0, 0o644))] {
+        let open = open_args(clientid, b"owner", 1, create, Some(b"x"));
+        assert_eq!(harness.status(&in_file(OP_OPEN, open)), NOTDIR);
+    }
+    // Nor is a directory given a second name
+    let mut link = saved_and_current(&dir, &root);
+    link.push((OP_LINK, opaque_args(b"x")));
+    assert_eq!(harness.status(&link), PERM);
+    harness.finish();
+}
+
+#[test]
+fn renames_are_checked_as_the_kernel_checks() {
+    let mut harness = start(false);
+    harness.start_session();
+    let root = handle_of(ROOT);
+    harness.make_dir(&root, "dir", 0o755);
+    harness.make_dir(&root, "empty", 0o755);
+    harness.make_file("file", 0o644);
+    harness.make_file("replaced", 0o644);
+    let other = harness.make_file("other", 0o644);
+    // What is renamed replaces only its like
+    let rename = |from: &[u8], to: &[u8]| rename_ops(&root, from, &root, to);
+    assert_eq!(harness.status(&rename(b"dir", b"file")), NOTDIR);
+    assert_eq!(harness.status(&rename(b"file", b"dir")), ISDIR);
+    harness.ok(&rename(b"dir", b"empty"));
+    harness.ok(&rename(b"file", b"replaced"));
+    // A file renamed to another of its names keeps both
+    let mut link = saved_and_current(&other, &root);
+    link.push((OP_LINK, opaque_args(b"link")));
+    harness.ok(&link);
+    harness.ok(&rename(b"other", b"link"));
+    assert_eq!(harness.lookup(&root, "other"), other);
+    assert_eq!(harness.lookup(&root, "link"), other);
+    harness.finish();
+}
+
+#[test]
 fn read_only_refuses_changes() {
     let mut harness = start(true);
     harness.start_session();
