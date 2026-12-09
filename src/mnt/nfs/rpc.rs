@@ -3,7 +3,8 @@
 //!
 //! Whoever can reach the socket can connect, and is answered: where the socket is decides who
 //! that is. Each connection's calls are answered on a few threads of its own, as answering one
-//! may block.
+//! may block, and those the program gives priority on others again, so that they are not
+//! held up behind calls that block.
 //!
 //! A procedure that panics fails its own call, which is answered with SYSTEM_ERR, and no
 //! other: the server goes on.
@@ -66,10 +67,15 @@ const AUTH_SYS: u32 = 1;
 const LAST_FRAGMENT: u32 = 1 << 31;
 /// The largest record taken: a call carrying 1 MiB of data, with room for its headers
 pub(crate) const MAX_RECORD: usize = 1024 * 1024 + 64 * 1024;
-/// Threads answering a connection's calls: as many calls as a client may have outstanding
+/// Threads answering a connection's calls that may block
 pub(crate) const WORKERS: usize = 16;
-/// Calls read from a connection before reading waits for them to be answered
-const QUEUE_DEPTH: usize = WORKERS;
+/// Calls that may block read from a connection, beyond those being answered, before reading
+/// waits for them to be answered. A client with more outstanding has the calls it sends next
+/// wait to be read, priority ones too
+pub(crate) const QUEUE_DEPTH: usize = 2 * WORKERS;
+/// Threads answering a connection's priority calls, and the calls queued for them
+const PRIORITY_WORKERS: usize = 2;
+const PRIORITY_QUEUE_DEPTH: usize = 2 * PRIORITY_WORKERS;
 /// Connections served at once: a client needs one, and another while it replaces that
 const MAX_CONNECTIONS: usize = 16;
 /// A call that takes longer than this is logged as a warning: a client may give up on it
@@ -95,6 +101,12 @@ pub(crate) trait Program: Send + Sync + 'static {
         args: &[u8],
         caller: Option<AuthSys>,
     ) -> Result<Vec<u8>, CallError>;
+
+    /// Whether a call to `procedure` with `args` has priority: it is answered without waiting
+    /// on anything slow, so it has threads of its own, and calls that block do not hold it up
+    fn is_priority(&self, _procedure: u32, _args: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Who AUTH_SYS credentials (RFC 5531, appendix A) say made a call. Their supplementary
@@ -165,6 +177,39 @@ pub(crate) fn answer<P: Program>(program: &P, call: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether a call message has priority: one that `program` gives priority, and one that is
+/// answered without it, if at all
+pub(crate) fn is_priority<P: Program>(program: &P, call: &[u8]) -> bool {
+    match procedure_call::<P>(call) {
+        Some((procedure, args)) => program.is_priority(procedure, args),
+        None => true,
+    }
+}
+
+/// The procedure that a call message calls of `P`, and its arguments. None for a message that
+/// is no such call
+fn procedure_call<P: Program>(call: &[u8]) -> Option<(u32, &[u8])> {
+    let message = &mut Reader::new(call);
+    // The xid, then the message type, RPC's version, the program and its version
+    message.u32().ok()?;
+    let header = [
+        message.u32().ok()?,
+        message.u32().ok()?,
+        message.u32().ok()?,
+        message.u32().ok()?,
+    ];
+    if header != [CALL, RPC_VERSION, P::PROGRAM, P::VERSION] {
+        return None;
+    }
+    let procedure = message.u32().ok()?;
+    // The credentials, then the verifier
+    message.u32().ok()?;
+    message.opaque().ok()?;
+    message.u32().ok()?;
+    message.opaque().ok()?;
+    Some((procedure, message.rest()))
+}
+
 /// Whom credentials name: no one unless they are AUTH_SYS ones that parse
 fn auth_sys(flavor: u32, body: &[u8]) -> Option<AuthSys> {
     if flavor != AUTH_SYS {
@@ -224,7 +269,7 @@ struct Connection {
 /// A call, and when it was read
 type QueuedCall = (Instant, Vec<u8>);
 
-/// The threads that answer a connection's calls
+/// Threads that answer a connection's calls
 struct Workers {
     /// Where the calls read are queued for them
     calls: mpsc::SyncSender<QueuedCall>,
@@ -243,10 +288,12 @@ impl Connection {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
-    /// Reads calls and queues them for the threads that answer them, until the connection
-    /// closes and what it sent is answered
+    /// Reads calls and queues them for the threads that answer them, priority ones apart,
+    /// until the connection closes and what it sent is answered
     fn serve<P: Program>(self: &Arc<Self>, program: &Arc<P>) {
-        let Some(Workers { calls, threads }) = self.start_workers(program) else {
+        let workers = self.start_workers(program, WORKERS, QUEUE_DEPTH);
+        let priority_workers = self.start_workers(program, PRIORITY_WORKERS, PRIORITY_QUEUE_DEPTH);
+        let (Some(workers), Some(priority_workers)) = (workers, priority_workers) else {
             warn!("RPC server: no threads to answer a connection's calls");
             self.close();
             return;
@@ -255,7 +302,12 @@ impl Connection {
         loop {
             match read_record(&mut input) {
                 Ok(call) => {
-                    if calls.send((Instant::now(), call)).is_err() {
+                    let lane = if is_priority(&**program, &call) {
+                        &priority_workers.calls
+                    } else {
+                        &workers.calls
+                    };
+                    if lane.send((Instant::now(), call)).is_err() {
                         break;
                     }
                 }
@@ -268,17 +320,25 @@ impl Connection {
             }
         }
         // The workers end once they have answered what was read
-        drop(calls);
-        for thread in threads {
-            let _ = thread.join();
+        for Workers { calls, threads } in [workers, priority_workers] {
+            drop(calls);
+            for thread in threads {
+                let _ = thread.join();
+            }
         }
     }
 
-    /// Starts the threads that answer the connection's calls. None if there is none to be had
-    fn start_workers<P: Program>(self: &Arc<Self>, program: &Arc<P>) -> Option<Workers> {
-        let (calls, queue) = mpsc::sync_channel::<QueuedCall>(QUEUE_DEPTH);
+    /// Starts up to `count` threads that answer calls queued for them, `depth` of which may
+    /// wait. None if there is none to be had
+    fn start_workers<P: Program>(
+        self: &Arc<Self>,
+        program: &Arc<P>,
+        count: usize,
+        depth: usize,
+    ) -> Option<Workers> {
+        let (calls, queue) = mpsc::sync_channel::<QueuedCall>(depth);
         let queue = Arc::new(Mutex::new(queue));
-        let threads: Vec<_> = (0..WORKERS)
+        let threads: Vec<_> = (0..count)
             .filter_map(|_| {
                 let (program, connection, queue) = (program.clone(), self.clone(), queue.clone());
                 std::thread::Builder::new()
@@ -528,6 +588,9 @@ mod test {
     struct Echo {
         waiting: Mutex<Waiting>,
         changed: parking_lot::Condvar,
+        /// Whether calls that wait to be let go may go
+        let_go: Mutex<bool>,
+        go: parking_lot::Condvar,
     }
 
     impl Echo {
@@ -550,6 +613,19 @@ mod test {
                 waiting.together = false;
             }
             together
+        }
+
+        /// Waits up to `patience` to be let go. Returns whether it was
+        fn wait_to_go(&self, patience: Duration) -> bool {
+            let deadline = Instant::now() + patience;
+            let mut let_go = self.let_go.lock();
+            while !*let_go && !self.go.wait_until(&mut let_go, deadline).timed_out() {}
+            *let_go
+        }
+
+        fn let_go(&self) {
+            *self.let_go.lock() = true;
+            self.go.notify_all();
         }
     }
 
@@ -576,8 +652,14 @@ mod test {
                 // Whether it was answered together with others, however long they take to come
                 2 => vec![self.wait_together(Duration::from_secs(30)).into()],
                 3 => panic!("a procedure gone wrong"),
+                // Whether it was let go, however long that takes
+                4 => vec![self.wait_to_go(Duration::from_secs(30)).into()],
                 _ => return Err(CallError::NoProcedure),
             })
+        }
+
+        fn is_priority(&self, procedure: u32, _args: &[u8]) -> bool {
+            procedure == 0
         }
     }
 
@@ -666,11 +748,17 @@ mod test {
     /// A server of the test program, running. Returns where its socket is, what stops it, and
     /// its thread
     fn serve() -> (SocketDir, StopHandle, JoinHandle<()>) {
+        let (socket_dir, stop_handle, running, _) = serve_echo();
+        (socket_dir, stop_handle, running)
+    }
+
+    /// As `serve`, and the program it serves
+    fn serve_echo() -> (SocketDir, StopHandle, JoinHandle<()>, Arc<Echo>) {
         let socket_dir = SocketDir::create().unwrap();
         let server = Server::bind(Echo::default(), socket_dir.socket()).unwrap();
-        let stop_handle = server.stop_handle();
+        let (stop_handle, echo) = (server.stop_handle(), server.program());
         let running = std::thread::spawn(move || server.run());
-        (socket_dir, stop_handle, running)
+        (socket_dir, stop_handle, running, echo)
     }
 
     /// Calls `procedure` over `stream`, without credentials. Returns what it answered
@@ -693,6 +781,36 @@ mod test {
         }
         // The connection is served still
         assert_eq!(call_over(&mut stream, 1).unwrap()[4..], *b"args");
+        stop_handle.stop();
+        running.join().unwrap();
+    }
+
+    #[test]
+    fn priority_calls_are_answered_while_the_others_wait() {
+        let (socket_dir, stop_handle, running, echo) = serve_echo();
+        let mut stream = UnixStream::connect(socket_dir.socket()).unwrap();
+        // As many calls that wait as are answered and queued at once
+        let waiting = (WORKERS + QUEUE_DEPTH) as u32;
+        for xid in 0..waiting {
+            write_record(&mut stream, &call(xid, 400_000, 7, 4, None)).unwrap();
+        }
+        // A priority one is answered all the same, and before any of them
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write_record(&mut stream, &call(waiting, 400_000, 7, 0, None)).unwrap();
+        let (stat, results) = accepted(&read_record(&mut stream).unwrap(), waiting);
+        assert_eq!((stat, results.len()), (SUCCESS, 0));
+        echo.let_go();
+        let mut xids: Vec<u32> = (0..waiting)
+            .map(|_| {
+                let reply = read_record(&mut stream).unwrap();
+                assert!(reply.ends_with(&[1]));
+                u32::from_be_bytes(reply[..4].try_into().unwrap())
+            })
+            .collect();
+        xids.sort_unstable();
+        assert!(xids.into_iter().eq(0..waiting));
         stop_handle.stop();
         running.join().unwrap();
     }

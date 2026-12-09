@@ -62,6 +62,7 @@ use super::xdr;
 use super::xdr::Reader;
 use super::xdr::Writer;
 use proto::*;
+use session::PRIORITY_OPERATIONS;
 use session::SESSIONLESS;
 use session::SlotGuard;
 use session::TakenSlot;
@@ -253,6 +254,24 @@ impl Program for Nfs4 {
                 _ => Err(CallError::NoProcedure),
             })
         })
+    }
+
+    /// NULL, and a COMPOUND of one operation that the server's own state answers, without the
+    /// filesystem: such as SEQUENCE alone, with which a client renews its lease. A client
+    /// whose other calls all wait on the filesystem thus does not take the server for gone
+    fn is_priority(&self, procedure: u32, args: &[u8]) -> bool {
+        let is_priority_compound = || -> xdr::Result<bool> {
+            let args = &mut Reader::new(args);
+            // The tag and minor version
+            args.opaque()?;
+            args.u32()?;
+            Ok(args.u32()? == 1 && PRIORITY_OPERATIONS.contains(&args.u32()?))
+        };
+        match procedure {
+            0 => true,
+            1 => is_priority_compound().unwrap_or(false),
+            _ => false,
+        }
     }
 }
 
