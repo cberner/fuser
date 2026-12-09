@@ -30,8 +30,10 @@ pub(super) fn validate(options: &[MountOption], acl: SessionACL) -> io::Result<(
 /// Attributes are cached for a second, as FUSE does by default: with none cached, each
 /// operation costs the client several calls to revalidate every directory on the way.
 /// `MountOption::CUSTOM("actimeo=0")` turns it off, for a filesystem that changes behind the
-/// client's back. Missing names are not cached. Soft and interruptible, so that a session which
-/// stopped answering fails calls rather than hanging them.
+/// client's back. Missing names are not cached. Hard and interruptible, as a FUSE mount is: a
+/// call waits for the filesystem however long it takes, unless a termination signal
+/// interrupts its caller. A soft mount would fail calls that take more than some seconds,
+/// though the filesystem goes on to do what they asked, and may drop data written behind.
 pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
     let mut nfs_options: Vec<String> = [
         "vers=4.1",
@@ -41,7 +43,7 @@ pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
         &format!("wsize={MAX_IO}"),
         "actimeo=1",
         "nonegnamecache",
-        "soft",
+        "hard",
         "intr",
         // Keep Finder and Spotlight from crawling it
         "nobrowse",
@@ -51,7 +53,8 @@ pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
     let mut add = |option: &str| nfs_options.push(option.to_string());
     if is_read_only(options) {
         add("rdonly");
-        // Soft read-only mounts get locallocks by default, which NFSv4 refuses
+        // Read-only mounts made soft, as `MountOption::CUSTOM("soft")` may, get locallocks by
+        // default, which NFSv4 refuses
         add("nolocallocks");
     }
     // Neither devices nor set-user-ID files unless asked for, as for any FUSE mount
@@ -66,8 +69,9 @@ pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
             MountOption::NoExec => add("noexec"),
             MountOption::NoAtime => add("noatime"),
             MountOption::Sync => add("sync"),
-            // Best effort: macOS unmounts a mount whose server has not answered for this long
-            // after a call to it timed out, as happens once this process has gone
+            // Best effort: macOS unmounts a mount, hard or soft, whose server has not answered
+            // for this long after it was found unresponsive, as happens once this process has
+            // gone
             MountOption::AutoUnmount => add(&format!("deadtimeout={DEAD_TIMEOUT}")),
             // The server answers NFSv4.1 only
             MountOption::CUSTOM(value) if is_version(value) => {
@@ -208,6 +212,8 @@ mod test {
         };
         let plain = mount_nfs(&[]);
         assert!(!has(&plain, "rdonly") && !has(&plain, "nolocallocks"));
+        // Hard, as FUSE mounts are: calls wait for the filesystem
+        assert!(has(&plain, "hard") && !has(&plain, "soft"));
         // Neither devices nor set-user-ID files, unless asked for
         assert!(has(&plain, "nodev") && has(&plain, "nosuid"));
         let trusting = mount_nfs(&[MountOption::Dev, MountOption::Suid]);

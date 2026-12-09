@@ -89,7 +89,8 @@ pub(super) struct Session {
 ///
 /// That is the protocol, which has a client wait for a request's reply before it uses the slot
 /// again. The macOS client does not wait once it has given up on a request: after an
-/// interrupt it sends the next one, and after a timeout another under the same sequence id.
+/// interrupt it sends the next one, and after a reconnection, or one of the few requests it
+/// lets time out, another under the same sequence id.
 /// Refusing those, as the protocol allows, leaves that client out of step with the slot for
 /// good, since it never looks for where the server is. So the slot's request is whichever came
 /// last: only one that is the same as it, to the byte and from the same caller, is a

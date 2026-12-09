@@ -31,8 +31,10 @@
 //! gives a process nothing that its user, who runs the filesystem, lacks.
 //!
 //! Should the process die without unmounting, the mount stays, with nothing to answer it,
-//! and so does the directory. `MountOption::AutoUnmount` has macOS drop such a mount after a
-//! minute.
+//! and so does the directory: calls to it wait until a termination signal interrupts them,
+//! or until `umount -f` unmounts it, and macOS reports the server as not responding.
+//! `MountOption::AutoUnmount` has macOS drop such a mount about a minute after it is next
+//! used, which that use waits for.
 //!
 //! Each call's AUTH_SYS credentials are passed on as the FUSE request's uid and gid, so the
 //! filesystem checks permissions against the user who made the call, and `ACCESS` asks it
@@ -66,17 +68,21 @@
 //!   attribute of the file or directory, which has the client drop what it cached of it once
 //!   it next asks for attributes: within a second, rather than at once. Data stored with
 //!   `Notifier::store` is not cached: the file is invalidated instead.
-//! - The mount is soft and interruptible: a request the filesystem takes more than some ten
-//!   seconds to answer may fail with ETIMEDOUT, and one whose caller gets a signal fails with
-//!   EINTR at once. The client may still wait for the filesystem's answer: it finishes an
-//!   interrupted read itself, and closing the file waits for that. When the client gives up
-//!   on a request, and sends another in its place, the session is sent `FUSE_INTERRUPT` for
-//!   the request it is running, as by the kernel, which reaches `Filesystem::interrupt()`.
-//!   Unlike the kernel, an interrupt answered with `EAGAIN` is not sent again. The call begins
-//!   no more NFS operations: one begun finishes, with what it sends to undo a change. No more
-//!   than 16 requests run at once: a filesystem holding that many up stalls the mount until it
-//!   answers one. The client can still renew its lease meanwhile, which is answered apart,
-//!   so that it does not take the server for gone.
+//! - The mount is hard and interruptible, as a FUSE mount is: a request waits for the filesystem
+//!   however long it takes, but one whose caller gets a termination signal (SIGINT, SIGTERM,
+//!   SIGHUP, SIGQUIT or SIGKILL) fails with EINTR within a moment. Only `statfs`, which the client
+//!   asks with a timeout of its own, fails with ETIMEDOUT after some seconds. A request that takes
+//!   the filesystem some seconds, while nothing else is answered, has macOS report the server as
+//!   not responding, as for any hard NFS mount, which may bring up the system's alert offering to
+//!   disconnect it. The client may still wait for the filesystem's answer: it finishes an
+//!   interrupted read itself, and closing the file waits for that. When the client gives up on a
+//!   request, and sends another in its place, the session is sent `FUSE_INTERRUPT` for the request
+//!   it is running, as by the kernel, which reaches `Filesystem::interrupt()`. Unlike the kernel,
+//!   an interrupt answered with `EAGAIN` is not sent again. The call begins no more NFS operations:
+//!   one begun finishes, with what it sends to undo a change. No more than 16 requests run at once:
+//!   a filesystem holding that many up stalls the mount until it answers one. The client can still
+//!   renew its lease meanwhile, which is answered apart, so that it does not take the server for
+//!   gone.
 //!
 //! macOS's client cannot send owner or group 0 while it maps ids through its identity service
 //! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC

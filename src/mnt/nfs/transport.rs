@@ -32,8 +32,8 @@ use crate::ll::fuse_abi::fuse_out_header;
 const INVALIDATED_MAX: usize = 1 << 12;
 
 /// How long the readers of a closed connection wait for an answer that a request still follows,
-/// with nothing else left to read: about as long as the NFS client waits for an answer itself.
-/// The session could not end otherwise, should the answer never come
+/// with nothing else left to read. The session could not end otherwise, should the answer
+/// never come
 const FOLLOWING_WAIT: Duration = Duration::from_secs(10);
 
 /// Who a request is made on behalf of

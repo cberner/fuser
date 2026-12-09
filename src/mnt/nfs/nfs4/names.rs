@@ -35,7 +35,8 @@ use super::put_change_info;
 const NAME_MAX: usize = 255;
 
 /// How long a listing may spend looking its entries up before it answers with those it has:
-/// clients give up on calls that take seconds
+/// its caller waits, and clients take a server that is seconds over a call for one that is not
+/// responding
 const READDIR_BUDGET: Duration = Duration::from_millis(100);
 
 /// How long a listing may go on finding nothing to answer with, where the filesystem lists
