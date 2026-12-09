@@ -251,7 +251,7 @@ impl Nfs4 {
         out: &mut Vec<u8>,
         context: &mut Context,
     ) -> Result {
-        let node = context.file()?;
+        let node = self.regular_file(context)?;
         let lock_type = LockType::decode(args)?;
         // reclaim: there is nothing to reclaim
         args.bool()?;
@@ -273,7 +273,7 @@ impl Nfs4 {
 
     /// LOCKT: whether a lock could be taken, by an owner that need not be known
     pub(super) fn lockt(&self, args: &mut Reader<'_>, context: &Context) -> Result {
-        let node = context.file()?;
+        let node = self.regular_file(context)?;
         let lock_type = LockType::decode(args)?;
         let offset = args.u64()?;
         let length = args.u64()?;

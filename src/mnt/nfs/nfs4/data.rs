@@ -3,6 +3,8 @@
 //! I/O that names an open goes through that open's FUSE handle. With the anonymous stateid it
 //! goes through a handle the FUSE side keeps for the purpose.
 
+use std::sync::Arc;
+
 use super::super::MAX_IO;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
@@ -10,6 +12,8 @@ use super::Context;
 use super::Nfs4;
 use super::OFFSET_MAX;
 use super::Result;
+use super::check_regular;
+use super::open::Handle;
 use super::proto::NFS4ERR_FBIG;
 
 // stable_how4
@@ -29,7 +33,7 @@ impl Nfs4 {
         let count = args.u32()?.min(MAX_IO);
         // No further than FUSE's signed offsets reach
         let count = u64::from(count).min(OFFSET_MAX.saturating_sub(offset)) as u32;
-        let open = self.open_handle(stateid, node)?;
+        let open = self.file_open_handle(stateid, node)?;
         let (data, eof) = match &open {
             // Where they end, and beyond, no file has data
             _ if offset >= OFFSET_MAX => (Vec::new(), true),
@@ -58,7 +62,7 @@ impl Nfs4 {
         if offset > OFFSET_MAX - data.len() as u64 {
             return Err(NFS4ERR_FBIG.into());
         }
-        let open = self.open_handle(stateid, node)?;
+        let open = self.file_open_handle(stateid, node)?;
         let open = open.filter(|handle| handle.file.writable());
         // As it is before the write: should what is written be lost before this is answered,
         // the COMMIT's differs from it
@@ -79,6 +83,17 @@ impl Nfs4 {
         out.put_u32(if sync { FILE_SYNC4 } else { UNSTABLE4 });
         out.put_fixed(&verifier);
         Ok(())
+    }
+
+    /// The open that READ or WRITE names, as `open_handle` finds it. An open is of a regular
+    /// file, but a special stateid names none, and may come with a node of any type, which
+    /// is refused as `check_regular` has it
+    fn file_open_handle(&self, id: Option<u64>, node: u64) -> Result<Option<Arc<Handle>>> {
+        let open = self.open_handle(id, node)?;
+        if open.is_none() {
+            check_regular(self.fuse.file_type(node))?;
+        }
+        Ok(open)
     }
 
     /// What WRITE and COMMIT answer with, for a client to tell that writes it has yet to commit
@@ -103,7 +118,7 @@ impl Nfs4 {
         // The range to commit: all of the file is
         args.u64()?;
         args.u32()?;
-        let node = context.file()?;
+        let node = self.regular_file(context)?;
         let opened = self.writable_handles(node);
         for handle in &opened {
             self.fuse.fsync_with(node, handle.file)?;

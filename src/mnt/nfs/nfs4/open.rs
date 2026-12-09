@@ -13,10 +13,7 @@ use log::warn;
 use super::super::fuse::Fuse;
 use super::super::fuse::FuseResult;
 use super::super::fuse::OpenFile;
-use super::super::fuse::S_IFDIR;
-use super::super::fuse::S_IFLNK;
 use super::super::fuse::S_IFMT;
-use super::super::fuse::S_IFREG;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
 use super::Context;
@@ -27,6 +24,7 @@ use super::attr::Bitmap;
 use super::attr::FATTR4_SIZE;
 use super::attr::NewAttrs;
 use super::attr::SetAttrArgs;
+use super::check_regular;
 use super::names::NameUse;
 use super::names::checked_name;
 use super::next_seqid;
@@ -498,12 +496,7 @@ impl Nfs4 {
                 _,
             ) => Err(NFS4ERR_EXIST.into()),
             (Ok((node, mode)), create, _) => {
-                match mode & S_IFMT {
-                    S_IFREG => {}
-                    S_IFDIR => return Err(NFS4ERR_ISDIR.into()),
-                    S_IFLNK => return Err(NFS4ERR_SYMLINK.into()),
-                    _ => return Err(NFS4ERR_WRONG_TYPE.into()),
-                }
+                check_regular(mode & S_IFMT)?;
                 // Of what a create would have set on a new file, one that is there gets
                 // nothing but the size 0: this is how it is truncated
                 let asked_size = create.as_ref().and_then(|create| create.setattr.attrs.size);

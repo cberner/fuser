@@ -10,6 +10,7 @@ use super::super::fuse::ROOT;
 use super::super::fuse::S_IFBLK;
 use super::super::fuse::S_IFCHR;
 use super::super::fuse::S_IFIFO;
+use super::super::fuse::S_IFLNK;
 use super::super::fuse::S_IFSOCK;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
@@ -209,8 +210,13 @@ impl Nfs4 {
         Ok(())
     }
 
+    /// READLINK, of symlinks alone, as RFC 8881 has it and as the kernel asks a filesystem
     pub(super) fn readlink(&self, out: &mut Vec<u8>, context: &Context) -> Result {
-        out.put_opaque(&self.fuse.readlink(context.file()?)?);
+        let node = context.file()?;
+        if self.fuse.file_type(node) != S_IFLNK {
+            return Err(NFS4ERR_WRONG_TYPE.into());
+        }
+        out.put_opaque(&self.fuse.readlink(node)?);
         Ok(())
     }
 
