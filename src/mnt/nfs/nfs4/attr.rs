@@ -465,6 +465,14 @@ impl Nfs4 {
         let Some(mut arg) = attrs.to_setattr_in() else {
             return Ok(());
         };
+        // Only a regular file is given a size, as truncate(2) has it
+        if attrs.size.is_some() {
+            match self.fuse.file_type(node) {
+                S_IFREG => {}
+                S_IFDIR => return Err(NFS4ERR_ISDIR.into()),
+                _ => return Err(NFS4ERR_INVAL.into()),
+            }
+        }
         let truncate_handle = open.filter(|handle| attrs.size.is_some() && handle.file.writable());
         if let Some(handle) = truncate_handle {
             arg.fh = handle.file.fh;

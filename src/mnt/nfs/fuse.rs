@@ -192,6 +192,9 @@ struct Inner {
     handles: HandleCache,
     /// The parent of each directory looked up, for "..", which FUSE filesystems need not answer
     parents: Mutex<HashMap<u64, u64>>,
+    /// The type of each node an entry was answered for that is neither a directory nor a
+    /// regular file: what the kernel knows of a node from its inode. See `Fuse::file_type`
+    special: Mutex<HashMap<u64, u32>>,
     /// The directories locked by the requests that are changing their entries: see
     /// `Fuse::lock_dirs`
     locked_dirs: Mutex<HashSet<u64>>,
@@ -290,6 +293,7 @@ impl Fuse {
             initialized: Condvar::new(),
             handles: HandleCache::default(),
             parents: Mutex::default(),
+            special: Mutex::default(),
             locked_dirs: Mutex::default(),
             dir_unlocked: Condvar::new(),
             moving: Mutex::default(),
@@ -470,7 +474,8 @@ impl Fuse {
         DirLock { fuse: self, dirs }
     }
 
-    /// Sends a request that is answered with an entry, recording a directory's parent
+    /// Sends a request that is answered with an entry, recording a directory's parent, or the
+    /// type of a node that is not a regular file
     fn call_for_entry(
         &self,
         opcode: fuse_opcode,
@@ -480,8 +485,14 @@ impl Fuse {
         let is_lookup = matches!(opcode, fuse_opcode::FUSE_LOOKUP);
         let entry: fuse_entry_out = decode(&self.call(opcode, dir, args)?)?;
         check_entry(&entry, is_lookup)?;
-        if entry.attr.mode & S_IFMT == S_IFDIR {
-            self.0.parents.lock().insert(entry.nodeid, dir);
+        match entry.attr.mode & S_IFMT {
+            S_IFDIR => {
+                self.0.parents.lock().insert(entry.nodeid, dir);
+            }
+            S_IFREG => {}
+            file_type => {
+                self.0.special.lock().insert(entry.nodeid, file_type);
+            }
         }
         self.track_attr(entry.nodeid, &entry.attr);
         Ok(entry)
@@ -507,6 +518,18 @@ impl Fuse {
     /// Whether the node is a directory: the root, or one an entry was answered for
     pub(crate) fn is_dir(&self, nodeid: u64) -> bool {
         nodeid == ROOT || self.0.parents.lock().contains_key(&nodeid)
+    }
+
+    /// The node's type, of `S_IFMT`, as the entry it was found by gave it. The kernel asks a
+    /// filesystem for data, locks and a size of regular files alone, and for the target of
+    /// symlinks alone, by the type its inode has. A node no entry was answered for, which
+    /// only a handle a client made up could name, is taken for a regular file
+    pub(crate) fn file_type(&self, nodeid: u64) -> u32 {
+        if self.is_dir(nodeid) {
+            return S_IFDIR;
+        }
+        let special = self.0.special.lock().get(&nodeid).copied();
+        special.unwrap_or(S_IFREG)
     }
 
     /// Fails with ENOTDIR unless the node is a directory: the filesystem is asked of the

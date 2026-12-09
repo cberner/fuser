@@ -49,6 +49,9 @@ use parking_lot::Mutex;
 use super::MAX_IO;
 use super::fuse::Fuse;
 use super::fuse::PendingCall;
+use super::fuse::S_IFDIR;
+use super::fuse::S_IFLNK;
+use super::fuse::S_IFREG;
 use super::fuse::as_caller;
 use super::fuse::within_call;
 use super::random;
@@ -545,6 +548,14 @@ impl Nfs4 {
         Ok(())
     }
 
+    /// The current filehandle's node, which must be a regular file: only those have data and
+    /// byte-range locks. See `check_regular`
+    fn regular_file(&self, context: &Context) -> Result<u64> {
+        let node = context.file()?;
+        check_regular(self.fuse.file_type(node))?;
+        Ok(node)
+    }
+
     /// SECINFO and SECINFO_NO_NAME: AUTH_SYS only. Both consume the current filehandle
     fn secinfo(
         &self,
@@ -572,6 +583,19 @@ impl Nfs4 {
         context.current = None;
         context.stateid = None;
         Ok(())
+    }
+}
+
+/// Fails unless `file_type`, of `S_IFMT`, is a regular file's, as RFC 8881 has it of opens,
+/// I/O and byte-range locks: with NFS4ERR_ISDIR for a directory, NFS4ERR_SYMLINK for a
+/// symlink and NFS4ERR_WRONG_TYPE for anything else. So the filesystem is asked for these of
+/// regular files alone, as the kernel asks
+fn check_regular(file_type: u32) -> Result {
+    match file_type {
+        S_IFREG => Ok(()),
+        S_IFDIR => Err(NFS4ERR_ISDIR.into()),
+        S_IFLNK => Err(NFS4ERR_SYMLINK.into()),
+        _ => Err(NFS4ERR_WRONG_TYPE.into()),
     }
 }
 

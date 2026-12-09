@@ -87,6 +87,7 @@ const DENIED: u32 = 10010;
 const STALE_CLIENTID: u32 = 10022;
 const BAD_STATEID: u32 = 10025;
 const NOT_SAME: u32 = 10027;
+const SYMLINK: u32 = 10029;
 const LOCKS_HELD: u32 = 10037;
 const NOFILEHANDLE: u32 = 10020;
 const BADXDR: u32 = 10036;
@@ -1615,6 +1616,59 @@ fn entries_are_asked_of_directories_only() {
     let mut link = saved_and_current(&dir, &root);
     link.push((OP_LINK, opaque_args(b"x")));
     assert_eq!(harness.status(&link), PERM);
+    harness.finish();
+}
+
+#[test]
+fn data_locks_and_targets_are_asked_of_their_kind_only() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let dir = harness.make_dir(&root, "dir", 0o755);
+    let file = harness.make_file("file", 0o644);
+    let symlink = create_args(NF4LNK, &opaque_args(b"target"), b"link", None);
+    let fifo = create_args(NF4FIFO, &[], b"fifo", Some(0o600));
+    for create in [symlink, fifo] {
+        harness.ok(&[(OP_PUTFH, opaque_args(&root)), (OP_CREATE, create)]);
+    }
+    let link = harness.lookup(&root, "link");
+    let fifo = harness.lookup(&root, "fifo");
+    let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(10));
+    let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+        out.put_u32(0);
+        out.put_opaque(b"data");
+    });
+    let lock = lock_args(&ANONYMOUS_STATEID, clientid, b"owner", 0, 1);
+    let truncate = setattr_args(FATTR4_SIZE, &0u64.to_be_bytes());
+    // Data, locks and sizes are of regular files alone, as the kernel asks the filesystem for
+    // them, and only a symlink has a target
+    for (node, refused, resized) in [
+        (&dir, ISDIR, ISDIR),
+        (&link, SYMLINK, INVAL),
+        (&fifo, WRONG_TYPE, INVAL),
+    ] {
+        let on = |op, args| [(OP_PUTFH, opaque_args(node)), (op, args)];
+        assert_eq!(harness.status(&on(OP_READ, read.clone())), refused);
+        assert_eq!(harness.status(&on(OP_WRITE, write.clone())), refused);
+        assert_eq!(harness.status(&on(OP_COMMIT, commit_args())), refused);
+        assert_eq!(harness.status(&on(OP_LOCK, lock.clone())), refused);
+        assert_eq!(
+            harness.status(&lockt_ops(node, clientid, b"owner")),
+            refused
+        );
+        assert_eq!(harness.status(&on(OP_SETATTR, truncate.clone())), resized);
+    }
+    for node in [&dir, &file, &fifo] {
+        let readlink = [(OP_PUTFH, opaque_args(node)), (OP_READLINK, Vec::new())];
+        assert_eq!(harness.status(&readlink), WRONG_TYPE);
+    }
+    assert_eq!(harness.counters.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.counters.largest_write.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 0);
+    // While the regular file is asked
+    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, truncate)]);
+    harness.ok(&lockt_ops(&file, clientid, b"owner"));
     harness.finish();
 }
 
