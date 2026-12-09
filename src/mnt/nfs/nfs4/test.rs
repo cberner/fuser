@@ -2280,6 +2280,43 @@ fn an_open_given_up_on_is_closed() {
 }
 
 #[test]
+fn an_open_whose_client_went_meanwhile_is_not_made() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let file = harness.make_file("file", 0o644);
+    harness.attrs(&file, &[FATTR4_TYPE]);
+    let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
+    // An OPEN whose lookup the filesystem takes its time over
+    *harness.counters.held_name.lock() = Some("file".into());
+    let open = vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&root)),
+        (
+            OP_OPEN,
+            open_args(clientid, b"owner", 1, None, Some(b"file")),
+        ),
+    ];
+    let opening = harness.send_from_thread(&open);
+    harness.counters.wait_for_held_lookup();
+    // Meanwhile its client starts over, which ends what it was
+    let restarted = [(OP_EXCHANGE_ID, exchange_id_args(b"test client", [2; 8]))];
+    let (status, body) = compound_result(&restarted, &harness.compound_raw(1, &restarted));
+    assert_eq!(status, 0);
+    let new_client = u64::from_be_bytes(body[..8].try_into().unwrap());
+    let create = create_session_args(new_client, 1, [0, 1 << 20, 1 << 20, 0, 32, 4]);
+    assert_eq!(harness.sessionless(OP_CREATE_SESSION, create).0, 0);
+    // The OPEN goes on once the filesystem answers, and fails: no one is left to close what
+    // it would have opened
+    harness.counters.answer_held_lookup();
+    let opened = opening.join().unwrap();
+    assert_eq!(compound_result(&open, &opened).0, STALE_CLIENTID);
+    await_releases(&harness.fuse);
+    assert_eq!(open_handles(&harness), 0);
+    harness.finish();
+}
+
+#[test]
 fn notifications_have_clients_drop_what_they_invalidate() {
     let mut harness = start(false);
     harness.start_session();
