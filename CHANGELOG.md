@@ -3,134 +3,61 @@
 ## Unreleased
 
 Breaking changes:
-* `Filesystem::destroy()` takes `&self` and runs before `FUSE_DESTROY` is answered, as in libfuse.
-  On a `fuseblk` mount, `umount` and the release of the block device now wait for it, where they
-  previously completed first. Elsewhere it still runs when the session ends. It waits for requests
-  being handled to return, and requests that arrive after it are answered with `EIO` instead of
-  being dispatched. Cleanup that needs `&mut self` belongs in `Drop`
-* macOS: filesystems are no longer advertised as case-insensitive by default. One that is
-  requests `InitFlags::FUSE_CASE_INSENSITIVE` with `KernelConfig::add_capabilities()`
-* macOS: `InitFlags` only defines the flags macFUSE has. Linux's flags from bit 7 up are gone
-  there: bits 23 to 31 mean something else to macFUSE, so requesting `FUSE_NO_OPENDIR_SUPPORT`,
-  for example, enabled `FUSE_NODE_RWLOCK` and stopped the kernel serializing operations on a
-  node. `FUSE_ACCESS_EXTENDED` and `FUSE_NODE_RWLOCK` are added. `FUSE_MAX_PAGES` (macFUSE's
-  `FUSE_PAYLOAD_BUF`) and `FUSE_INIT_EXT` (macFUSE's `FUSE_VOL_RENAME`) are no longer requested
-  on macOS, and `KernelConfig::set_request_timeout()` is Linux-only
-* macOS: macFUSE's kernel extension is no longer supported, and fuser always mounts with
-  macFUSE's FSKit backend. A `backend=` mount option other than `backend=fskit` is refused.
-  fuser could not mount the kernel extension with macFUSE 5.3 and later anyway (#752). libfuse
-  is no longer linked on macOS, so building needs neither macFUSE nor `pkg-config`
-* Remove the `macos-no-mount` feature. It let macOS code be checked on other platforms without
-  macFUSE's libfuse, which macOS builds no longer link: check with `--target` alone
-* macOS: remove `Filesystem::getxtimes()`, `Filesystem::exchange()` and `ReplyXTimes`, and stop
-  requesting `InitFlags::FUSE_XTIMES`. macFUSE's FSKit backend never sends either request: it
-  does not offer `FUSE_XTIMES`, and refuses `exchangedata(2)` itself. Creation times come with
-  `getattr()`
+* `Filesystem::destroy()` takes `&self`, and is called before `FUSE_DESTROY` is answered, as in
+  libfuse. Requests that arrive after it fail with `EIO`
+* macOS: filesystems are no longer case-insensitive by default. Request
+  `InitFlags::FUSE_CASE_INSENSITIVE` to enable it
+* macOS: `InitFlags` only contains flags supported by macFUSE. Linux-only flags previously enabled
+  unrelated macFUSE flags
+* macOS: require macFUSE's FSKit backend, on macOS 27 or later. The kernel extension is no longer
+  supported, and libfuse is no longer linked
+* Remove the `macos-no-mount` feature flag
+* macOS: remove `Filesystem::getxtimes()`, `Filesystem::exchange()` and `ReplyXTimes`, which the
+  FSKit backend never sends
 
 New features:
-* Experimental, macOS only: the `experimental-macos-nfs` feature mounts without macFUSE, through
-  macOS's own NFSv4.1 client (macOS 27 or later). fuser serves NFSv4.1 from within the
-  process, on a Unix-domain socket that only the user running the filesystem can reach, and
-  translates each call into FUSE requests for the unchanged session, so `mount()`, `spawn_mount()`
-  and `Session` work as before. The NFS server is fuser's own, with no dependencies. Requests carry
-  the caller's uid and gid, and opens and byte-range locks reach the filesystem; supplementary
-  groups and extended attributes are not supported, and notifications only invalidate what the
-  client cached, within a second. As with FUSE, calls wait for the filesystem however long it takes,
-  unless a termination signal interrupts them; a call the client gives up on asks no more of the
-  filesystem, the request it waits for is interrupted, and a file it opened is closed again. Calls
-  to the mount of a process that has gone wait too, until `umount -f`, or until macOS unmounts it
-  about a minute after it is next used with `MountOption::AutoUnmount`. The client's lease is
-  renewed even while the filesystem holds every request, so a busy filesystem is not taken for a
-  dead server. Linux still uses FUSE
-* Add `Filesystem::interrupt()`, called with `FUSE_INTERRUPT` when the process waiting on a
-  request was signalled. The default answers `ENOSYS`, after which the kernel sends no more
-* Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()` to reply with
-  distinct entry and attribute TTLs, as `ReplyEntry::entry_with_ttls()` does
-* Add `ReplyData::data_vectored()` to reply with data from several buffers without first copying
-  them into one
-* Add `KernelConfig::set_request_timeout()`, which has the kernel abort the connection when a
-  request goes unanswered for too long (`FUSE_REQUEST_TIMEOUT`, Linux 6.14)
-* Add `Filesystem::flock()` for BSD `flock(2)` locks, sent once `InitFlags::FUSE_FLOCK_LOCKS` is
-  negotiated. They previously reached `setlk()` indistinguishable from POSIX locks, which the
-  default implementation still forwards them to
-* macOS: mount with macFUSE's FSKit backend, which needs no kernel extension. Only the latest
-  macFUSE release is supported, on the latest macOS release: macOS 27 or later
-* macOS: allow more than one event loop thread with `Config::n_threads`, which was refused
-  outside Linux. `Config::clone_fd` is still Linux-only
+* Add the `experimental-macos-nfs` feature, which mounts via the macOS NFS client instead of
+  macFUSE (macOS 27 or later)
+* Add `Filesystem::interrupt()` for `FUSE_INTERRUPT`
+* Add `Filesystem::flock()` for BSD `flock(2)` locks
+* Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()`
+* Add `ReplyData::data_vectored()`
+* Add `KernelConfig::set_request_timeout()` for `FUSE_REQUEST_TIMEOUT` (Linux 6.14)
+* Add `InitFlags::FUSE_ACCESS_EXTENDED` and `InitFlags::FUSE_NODE_RWLOCK` on macOS
+* macOS: support `Config::n_threads`
 
 Bug fixes:
-* macOS: with macFUSE's FSKit backend, `spawn_mount()` and `Session::spawn()` return once the
-  filesystem is reachable at the mount point, and fail if the mount does. They returned once
-  the first request arrived, while the mount point could still show the directory beneath it,
-  and a mount that failed later was only logged. Dropping a session whose mount had not yet
-  completed hung, as nothing ended the connection: it is now closed
-* macOS: `mount()` and `Session::run()` return the error of a mount that fails once the
-  session runs, as `spawn_mount()` does. They returned `Ok(())` as if the filesystem had been
-  unmounted. A mount that fails before then reports why, where it could report only that the
-  connection had ended, and a failure that macFUSE gives no reason for no longer reads as
-  "Resource temporarily unavailable"
-* `SessionUnmounter::unmount()` and `Session::unmount()` can be tried again after they fail, as
-  they do with `EBUSY` on macOS and the BSDs for a filesystem in use. The failed attempt gave
-  up the mount: another returned `Ok(())` without unmounting, and neither did the session
-  once it ended
-* macOS: a mount point is resolved to its absolute path, without symbolic links, before
-  macFUSE is asked to mount on it. A relative one was passed on as it was, to a service of
-  macFUSE's that has another working directory, and the filesystem was later unmounted by
-  whatever that path named in the directory the process was in by then
-* macOS: a session only unmounts the filesystem that it mounted. The mount point was
-  unmounted by its path, whatever was mounted there by then: another filesystem, if the
-  session's own had been unmounted by someone else and its `BackgroundSession` was dropped
-  later, or the one that the mount point was in, if the mount had not completed
-* macOS: a filesystem that cannot be unmounted in order, as one that is still in use, is
-  unmounted by force when its session is dropped, by `BackgroundSession::umount_and_join()`,
-  and when a session that has ended is torn down, as after a panic in a `Filesystem` method.
-  These gave up with the error, which left the filesystem mounted with nothing to serve it
-  once the process had exited. Whatever is using it fails from then on. Force is only used on
-  a filesystem that the mount table shows to be the session's own, and not on one of the
-  session's own threads. `SessionUnmounter::unmount()` and `Session::unmount()` still leave a
-  filesystem in use mounted, and served
-* macOS: the connection to macFUSE is closed as soon as the session's event loop has ended, also
-  while its `BackgroundSession` is still held, as after a panic in a `Filesystem` method.
-  macFUSE then knows that nothing serves the volume, where requests waited for a session that
-  had gone
-* Fix a read of uninitialized memory when mounting through `fusermount`, reported by
-  MemorySanitizer
+* macOS: `spawn_mount()` and `Session::spawn()` wait for the mount to complete, and return an
+  error if it fails
+* macOS: fix a hang when dropping a session before its mount completed
+* macOS: fix `mount()` and `Session::run()` returning `Ok(())` when the mount fails
+* macOS: improve mount error messages
+* Fix `SessionUnmounter::unmount()` and `Session::unmount()` so they can be retried after failing
+* macOS: fix relative mount points
+* macOS: fix unmounting an unrelated filesystem mounted at the same path
+* macOS: force unmount a filesystem that is still in use when its session ends, instead of leaving
+  it mounted with nothing to serve it
+* macOS: close the macFUSE connection as soon as the session's event loop ends
+* Fix a read of uninitialized memory when mounting through `fusermount`
 * Fix "Failed to send FUSE reply" errors logged for interrupted requests with `clone_fd`
-* Fix the kernel sending `FUSE_INTERRUPT` for every interrupted request on a session not
-  owned by root
-* Raise the minimum versions of dependencies to ones fuser is tested with. Some could not be
-  resolved together, such as `libc` 0.2.51 with `nix`
-* Fix building for Android without the `libfuse` feature, which now uses the pure-Rust backend
-* Say that `MountOption::AutoUnmount` is what needs a FUSE mount helper when none is found
-* Document that `Session::from_fd()` is not supported on macOS, and that `Session::as_fd()`
-  returns a placeholder there, as macOS has no FUSE device
-* macOS: allow `MountOption::AutoUnmount` with `SessionACL::Owner`, which was refused for want
-  of a `fusermount3` macOS does not have. It has no effect with macFUSE's FSKit backend, which
-  leaves the mount in place once the process has gone, and is documented and logged as such
-* Document that `SessionACL::RootAndOwner` is enforced in userspace, so anything the kernel has
-  cached is visible to every user, as is all file data once `open()` replies `ENOSYS`. Use
-  `MountOption::DefaultPermissions` to have the kernel check every access
-* Fix building for NetBSD, DragonFly and OpenBSD. On OpenBSD, `Errno::ENOLINK` and
-  `Errno::EMULTIHOP` are not defined, since it has no such errors
-* Fix a request hanging forever on NetBSD when its reply did not yet fit in perfused's socket
-  buffer. The reply is now retried instead of dropped
+* Fix the kernel sending `FUSE_INTERRUPT` for every interrupted request on sessions not owned by
+  root
+* Fix a request hanging forever on NetBSD when its reply did not fit in perfused's socket buffer
+* Fix building for Android without the `libfuse` feature
+* Fix building for NetBSD, DragonFly and OpenBSD
+* Raise the minimum versions of dependencies to ones that are tested
 * Allow `MountOption::AutoUnmount` with `SessionACL::Owner` when running as root, or with
-  fusermount3 3.15 or later. It is still refused with older helpers for other users, since they
-  leave the mount in place
-* macOS: the INIT reply is sized for the protocol version both sides speak, rather than the
-  peer's alone, and RENAME is parsed with macFUSE's extended layout only when `FUSE_RENAME_SWAP`
-  was negotiated, as macFUSE's libfuse does
-* macOS: `SessionACL::Owner` and `SessionACL::RootAndOwner` keep other users out with macFUSE's
-  FSKit backend, which says who makes a request on macOS 27 or later. `SessionACL::Owner`
-  allows root's requests there too, as those that macFUSE makes itself read as root's. Before
-  macOS 27, where every request does, mounting with either fails: only `SessionACL::All` can
-  be mounted there
-* macOS: `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync` are not
-  passed to macFUSE, which has no such options
-* macOS: fix a panic of the session thread on a `setattr` whose `crtime`, `chgtime` or
-  `bkuptime` is before 1970. Only the one such `crtime` that macOS itself sends was handled
-* Document that FUSE-T is not supported on macOS
-* Document that only the latest macFUSE release is supported, on the latest macOS release
+  fusermount3 3.15 or later
+* Improve the error message when `MountOption::AutoUnmount` requires a missing mount helper
+* macOS: enforce `SessionACL::Owner` and `SessionACL::RootAndOwner`
+* macOS: ignore `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync`,
+  which macFUSE does not support
+* macOS: fix the INIT reply size and RENAME parsing to match the negotiated protocol
+* macOS: fix a panic in `setattr()` with a `crtime`, `chgtime` or `bkuptime` before 1970
+* Document that `SessionACL::RootAndOwner` is enforced in userspace, and does not protect data
+  cached by the kernel
+* Document that `Session::from_fd()` and `Session::as_fd()` are not supported on macOS
+* Document that FUSE-T is not supported
 
 ## 0.19.0 - 2026-11-20
 
