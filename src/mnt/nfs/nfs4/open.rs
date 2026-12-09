@@ -589,11 +589,17 @@ impl Nfs4 {
         // A handle is opened without the lock held, and what to grant then decided again, as
         // the owner's CLOSE or another OPEN may have come meanwhile
         let granted = loop {
-            let flags_needed =
-                match try_grant_open(&mut self.state.lock(), node, owner, flags, &mut new_handle) {
-                    Ok(granted) => break granted,
-                    Err(flags_needed) => flags_needed,
-                };
+            let mut state = self.state.lock();
+            // Or its client gone, with the opens it had: one made now would be held by none
+            if !state.clients.contains_key(&owner.clientid) {
+                return Err(NFS4ERR_STALE_CLIENTID.into());
+            }
+            let flags_needed = match try_grant_open(&mut state, node, owner, flags, &mut new_handle)
+            {
+                Ok(granted) => break granted,
+                Err(flags_needed) => flags_needed,
+            };
+            drop(state);
             // In place of one that does not fit, which is closed
             let file = self.fuse.open_file(node, flags_needed)?;
             new_handle = Some(Handle::new(&self.fuse, node, file));
