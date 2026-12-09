@@ -31,8 +31,7 @@ use fuser::ReplyEntry;
 use fuser::Request;
 
 const TTL: Duration = Duration::from_secs(1);
-/// Longer than anything here should take, and shorter than the client takes to give up on its
-/// own
+/// Longer than anything here should take
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How soon an interrupted read fails: at once, rather than once the filesystem answers
 const INTERRUPTED_WITHIN: Duration = Duration::from_secs(2);

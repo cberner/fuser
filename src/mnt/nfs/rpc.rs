@@ -78,7 +78,7 @@ const PRIORITY_WORKERS: usize = 2;
 const PRIORITY_QUEUE_DEPTH: usize = 2 * PRIORITY_WORKERS;
 /// Connections served at once: a client needs one, and another while it replaces that
 const MAX_CONNECTIONS: usize = 16;
-/// A call that takes longer than this is logged as a warning: a client may give up on it
+/// A call that takes longer than this is logged as a warning: its caller waits for it
 pub(crate) const SLOW_CALL: Duration = Duration::from_secs(1);
 
 /// Why a call is answered with an RPC error rather than procedure results

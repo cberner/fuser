@@ -104,11 +104,13 @@ Unix-domain socket that only the user running it can reach, and mounts it with m
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
 carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
-notifications only invalidate what the client cached, within a second. The mount is soft: a
-request that takes the filesystem more than about ten seconds may fail with `ETIMEDOUT`. With
-`MountOption::AutoUnmount`, macOS unmounts the filesystem of a process that has gone, after
-about a minute. macOS's client cannot give a file the owner or group 0 while it maps ids
-through its identity service: `chown` fails with "No space left on device".
+notifications only invalidate what the client cached, within a second. As with FUSE, a request
+waits for the filesystem however long it takes, unless a termination signal interrupts the
+caller; one that takes some seconds may have macOS report the server as not responding. Calls to
+the mount of a process that has gone wait likewise, until `umount -f`; with
+`MountOption::AutoUnmount`, macOS unmounts it about a minute after it is next used. macOS's
+client cannot give a file the owner or group 0 while it maps ids through its identity service:
+`chown` fails with "No space left on device".
 `sudo sysctl vfs.generic.nfs.client.idmap_ctrl=0` has it map them itself. See `src/mnt/nfs/mod.rs`
 for the details.
 

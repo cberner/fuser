@@ -1,6 +1,7 @@
 //! macOS mount tests
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -58,6 +59,21 @@ const HELLO: &str = "Hello World!\n";
 struct Hello {
     process: Child,
     log_dir: CanonicalTempDir,
+    mount_path: PathBuf,
+}
+
+/// Kills hello and unmounts what it leaves, by force, as after a test that failed: a mount
+/// that nothing serves would otherwise hold up whatever looks at it, such as the removal of
+/// the directory it is on
+impl Drop for Hello {
+    fn drop(&mut self) {
+        let _ = self.process.start_kill();
+        // Fails where nothing is mounted, as after a test that passed
+        let _ = std::process::Command::new("/sbin/umount")
+            .arg("-f")
+            .arg(&self.mount_path)
+            .output();
+    }
 }
 
 impl Hello {
@@ -78,7 +94,11 @@ impl Hello {
             .kill_on_drop(true)
             .spawn()
             .context("Failed to start hello example")?;
-        Ok(Self { process, log_dir })
+        Ok(Self {
+            process,
+            log_dir,
+            mount_path: mount_path.to_owned(),
+        })
     }
 
     /// Shows what hello logged if `result` is a failure
