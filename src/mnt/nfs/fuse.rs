@@ -494,17 +494,29 @@ impl Fuse {
         dir: u64,
         args: &[&[u8]],
     ) -> FuseResult<fuse_entry_out> {
+        self.check_dir(dir)?;
         let _lock = self.lock_dir(dir);
         self.call_for_entry(opcode, dir, args)
     }
 
     pub(crate) fn lookup(&self, dir: u64, name: &[u8]) -> FuseResult<fuse_entry_out> {
+        self.check_dir(dir)?;
         self.call_for_entry(fuse_opcode::FUSE_LOOKUP, dir, &[name, b"\0"])
     }
 
     /// Whether the node is a directory: the root, or one an entry was answered for
     pub(crate) fn is_dir(&self, nodeid: u64) -> bool {
         nodeid == ROOT || self.0.parents.lock().contains_key(&nodeid)
+    }
+
+    /// Fails with ENOTDIR unless the node is a directory: the filesystem is asked of the
+    /// entries of directories only, as the kernel asks
+    fn check_dir(&self, nodeid: u64) -> FuseResult<()> {
+        if self.is_dir(nodeid) {
+            Ok(())
+        } else {
+            Err(libc::ENOTDIR)
+        }
     }
 
     /// The directory that a directory was last looked up in: its "..", which the filesystem
@@ -585,8 +597,11 @@ impl Fuse {
         self.make_entry(fuse_opcode::FUSE_MKNOD, dir, &[arg.as_bytes(), name, b"\0"])
     }
 
-    /// Makes `name` in `dir` another name of `nodeid`
+    /// Makes `name` in `dir` another name of `nodeid`, which a directory cannot have
     pub(crate) fn link(&self, nodeid: u64, dir: u64, name: &[u8]) -> FuseResult<fuse_entry_out> {
+        if self.is_dir(nodeid) {
+            return Err(libc::EPERM);
+        }
         let arg = fuse_link_in { oldnodeid: nodeid };
         self.make_entry(fuse_opcode::FUSE_LINK, dir, &[arg.as_bytes(), name, b"\0"])
     }
@@ -594,6 +609,7 @@ impl Fuse {
     /// Removes the entry `name` of `dir`, if the caller may: see `check_sticky`. It is looked
     /// up for that, and to tell a directory, which FUSE removes with RMDIR, from a file
     pub(crate) fn remove(&self, dir: u64, name: &[u8]) -> FuseResult<()> {
+        self.check_dir(dir)?;
         let _lock = self.lock_dir(dir);
         let entry = self.lookup(dir, name)?;
         self.check_sticky(dir, &entry.attr)?;
@@ -605,7 +621,9 @@ impl Fuse {
     }
 
     /// Renames `from` in `from_dir` to `to` in `to_dir`, once checked as the kernel checks
-    /// before it asks the filesystem: a directory is not moved into itself or below, and a
+    /// before it asks the filesystem: both are directories, a directory is not moved into
+    /// itself or below, and what is renamed replaces only its like, a directory a directory and
+    /// anything else anything but one. Two names of the same node are left as they are. A
     /// directory with the sticky bit lets its entries go only to those it should. A directory
     /// moved to another one has its parent recorded anew, for ".."
     pub(crate) fn rename(
@@ -615,28 +633,35 @@ impl Fuse {
         to_dir: u64,
         to: &[u8],
     ) -> FuseResult<()> {
+        self.check_dir(from_dir)?;
+        self.check_dir(to_dir)?;
         let moves = from_dir != to_dir;
         let _moving = moves.then(|| self.0.moving.lock());
         let _lock = self.lock_dirs(from_dir, to_dir);
-        let is_sticky = |dir: u64| self.0.sticky.lock().contains_key(&dir);
-        // What is renamed is looked up only where a check needs it
-        let mut moved_dir = None;
-        if moves || is_sticky(from_dir) {
-            let source = self.lookup(from_dir, from)?;
-            self.check_sticky(from_dir, &source.attr)?;
-            if moves && source.attr.mode & S_IFMT == S_IFDIR {
-                if self.is_within(to_dir, source.nodeid) {
-                    return Err(libc::EINVAL);
-                }
-                moved_dir = Some(source.nodeid);
-            }
+        let source = self.lookup(from_dir, from)?;
+        let is_dir = |attr: &fuse_attr| attr.mode & S_IFMT == S_IFDIR;
+        let moved_dir = (moves && is_dir(&source.attr)).then_some(source.nodeid);
+        if moved_dir.is_some_and(|moved_dir| self.is_within(to_dir, moved_dir)) {
+            return Err(libc::EINVAL);
         }
         // What the rename would replace is removed by it
-        if is_sticky(to_dir) {
-            match self.lookup(to_dir, to) {
-                Ok(replaced) => self.check_sticky(to_dir, &replaced.attr)?,
-                Err(libc::ENOENT) => {}
-                Err(errno) => return Err(errno),
+        let replaced = match self.lookup(to_dir, to) {
+            Ok(replaced) => Some(replaced),
+            Err(libc::ENOENT) => None,
+            Err(errno) => return Err(errno),
+        };
+        if replaced
+            .as_ref()
+            .is_some_and(|replaced| replaced.nodeid == source.nodeid)
+        {
+            return Ok(());
+        }
+        self.check_sticky(from_dir, &source.attr)?;
+        if let Some(replaced) = replaced {
+            match (is_dir(&source.attr), is_dir(&replaced.attr)) {
+                (true, false) => return Err(libc::ENOTDIR),
+                (false, true) => return Err(libc::EISDIR),
+                _ => self.check_sticky(to_dir, &replaced.attr)?,
             }
         }
         let arg = fuse_rename_in { newdir: to_dir };
@@ -833,6 +858,7 @@ impl Fuse {
         mode: u32,
         exclusive: bool,
     ) -> FuseResult<(fuse_entry_out, Option<OpenFile>)> {
+        self.check_dir(dir)?;
         let mode = S_IFREG | (mode & 0o7777);
         if self.0.no_create.load(Ordering::Relaxed) {
             return Ok((self.mknod(dir, name, mode, 0)?, None));
@@ -1183,6 +1209,7 @@ impl Fuse {
         cookie: u64,
         mut accept: impl FnMut(&[u8]) -> bool,
     ) -> FuseResult<(Vec<DirEntry>, bool)> {
+        self.check_dir(dir)?;
         let opened = match self.open(fuse_opcode::FUSE_OPENDIR, dir, libc::O_RDONLY) {
             Ok(opened) => Some(opened),
             // As the kernel does, carry on without opening
