@@ -160,6 +160,8 @@ pub(crate) struct Counters {
     pub(crate) slow_flushes: AtomicBool,
     /// Each file handle that a flush was done with, and with `true` each one released
     pub(crate) closes: Mutex<Vec<(u64, bool)>>,
+    /// Requests the kernel would not have sent, having checked first
+    pub(crate) violations: Mutex<Vec<String>>,
     pub(crate) destroyed: AtomicBool,
     /// The file handles that were open when the filesystem was destroyed
     pub(crate) open_when_destroyed: AtomicU64,
@@ -215,6 +217,18 @@ fn answer_lookup(reply: ReplyEntry, found: Result<FileAttr, Errno>) {
         Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
         Err(errno) => reply.error(errno),
     }
+}
+
+fn is_dir(kind: FileType) -> bool {
+    kind == FileType::Directory
+}
+
+fn is_file(kind: FileType) -> bool {
+    kind == FileType::RegularFile
+}
+
+fn is_link(kind: FileType) -> bool {
+    kind == FileType::Symlink
 }
 
 /// Just enough of a filesystem to answer what the NFS procedures send
@@ -344,6 +358,73 @@ impl MemFs {
         nodes.get_mut(&parent).unwrap().children.remove(name);
         Ok(())
     }
+
+    /// Records a request the kernel would not have sent, having checked first
+    fn unexpected(&self, request: String) {
+        eprintln!("KERNEL CONTRACT: {request}");
+        self.counters.violations.lock().push(request);
+    }
+
+    fn kind(&self, ino: u64) -> Option<FileType> {
+        self.nodes.lock().get(&ino).map(|node| node.attr.kind)
+    }
+
+    fn child(&self, parent: u64, name: &OsStr) -> Option<(u64, FileType)> {
+        let nodes = self.nodes.lock();
+        let ino = *nodes.get(&parent)?.children.get(name)?;
+        Some((ino, nodes.get(&ino)?.attr.kind))
+    }
+
+    /// Checks that a node a request names is of a kind the kernel sends it for
+    fn expect(&self, op: &str, ino: u64, ok: impl Fn(FileType) -> bool) {
+        if let Some(kind) = self.kind(ino) {
+            if !ok(kind) {
+                self.unexpected(format!("{op} on node {ino}, a {kind:?}"));
+            }
+        }
+    }
+
+    fn expect_child(&self, op: &str, parent: u64, name: &OsStr, ok: impl Fn(FileType) -> bool) {
+        if let Some((ino, kind)) = self.child(parent, name) {
+            if !ok(kind) {
+                self.unexpected(format!("{op} of {name:?}, node {ino}, a {kind:?}"));
+            }
+        }
+    }
+
+    fn expect_rename(&self, parent: u64, name: &OsStr, newparent: u64, newname: &OsStr) {
+        self.expect("rename from", parent, is_dir);
+        self.expect("rename to", newparent, is_dir);
+        let Some((ino, kind)) = self.child(parent, name) else {
+            return;
+        };
+        if let Some((replaced, replaced_kind)) = self.child(newparent, newname) {
+            if replaced == ino {
+                self.unexpected(format!(
+                    "rename of {name:?} onto {newname:?}, the same node {ino}"
+                ));
+            } else if is_dir(kind) != is_dir(replaced_kind) {
+                self.unexpected(format!(
+                    "rename of {name:?}, a {kind:?}, onto {newname:?}, a {replaced_kind:?}"
+                ));
+            }
+        }
+        if is_dir(kind) {
+            let nodes = self.nodes.lock();
+            let mut dir = newparent;
+            for _ in 0..nodes.len() {
+                if dir == ino {
+                    drop(nodes);
+                    self.unexpected(format!("rename of directory {name:?} below itself"));
+                    return;
+                }
+                match nodes.get(&dir) {
+                    Some(node) if node.parent != dir => dir = node.parent,
+                    _ => break,
+                }
+            }
+        }
+    }
 }
 
 impl Filesystem for MemFs {
@@ -363,6 +444,7 @@ impl Filesystem for MemFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        self.expect("lookup", parent.0, is_dir);
         let nodes = self.nodes.lock();
         let Some(dir) = nodes.get(&parent.0) else {
             reply.error(Errno::ENOENT);
@@ -423,6 +505,9 @@ impl Filesystem for MemFs {
         kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        if size.is_some() {
+            self.expect("truncate", ino.0, is_file);
+        }
         self.counters.setattrs.fetch_add(1, Ordering::SeqCst);
         let fail = |left: u64| left.checked_sub(1);
         let failing = &self.counters.failing_setattrs;
@@ -476,6 +561,7 @@ impl Filesystem for MemFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        self.expect("readlink", ino.0, is_link);
         match self.nodes.lock().get(&ino.0) {
             Some(node) => reply.data(node.target.as_bytes()),
             None => reply.error(Errno::ENOENT),
@@ -492,6 +578,7 @@ impl Filesystem for MemFs {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
+        self.expect("mkdir", parent.0, is_dir);
         match self.add(parent.0, name, FileType::Directory, (mode & 0o7777) as u16) {
             Ok(attr) => reply.entry(&TTL, &self.entry_attr(attr), Generation(0)),
             Err(errno) => reply.error(errno),
@@ -499,6 +586,8 @@ impl Filesystem for MemFs {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.expect("unlink", parent.0, is_dir);
+        self.expect_child("unlink", parent.0, name, |kind| !is_dir(kind));
         match self.remove(parent.0, name, false) {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
@@ -506,6 +595,8 @@ impl Filesystem for MemFs {
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.expect("rmdir", parent.0, is_dir);
+        self.expect_child("rmdir", parent.0, name, is_dir);
         match self.remove(parent.0, name, true) {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
@@ -521,6 +612,7 @@ impl Filesystem for MemFs {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
+        self.expect("symlink", parent.0, is_dir);
         match self.add(parent.0, link_name, FileType::Symlink, 0o777) {
             Ok(attr) => {
                 self.nodes.lock().get_mut(&attr.ino.0).unwrap().target =
@@ -542,6 +634,7 @@ impl Filesystem for MemFs {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        self.expect_rename(parent.0, name, newparent.0, newname);
         let mut nodes = self.nodes.lock();
         let Some(ino) = nodes
             .get_mut(&parent.0)
@@ -567,6 +660,7 @@ impl Filesystem for MemFs {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
+        self.expect("open", ino.0, is_file);
         let nodes = self.nodes.lock();
         let Some(node) = nodes.get(&ino.0) else {
             reply.error(Errno::ENOENT);
@@ -609,6 +703,7 @@ impl Filesystem for MemFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        self.expect("read", ino.0, is_file);
         self.counters.reads.fetch_add(1, Ordering::SeqCst);
         let nodes = self.nodes.lock();
         let node = &nodes[&ino.0];
@@ -640,6 +735,7 @@ impl Filesystem for MemFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        self.expect("write", ino.0, is_file);
         self.counters
             .largest_write
             .fetch_max(data.len() as u64, Ordering::SeqCst);
@@ -761,6 +857,7 @@ impl Filesystem for MemFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        self.expect("readdir", ino.0, is_dir);
         if self.counters.endless_listing.load(Ordering::SeqCst) {
             let _ = reply.add(ino, offset + 1, FileType::Directory, ".");
             return reply.ok();
@@ -794,6 +891,7 @@ impl Filesystem for MemFs {
         _owner: Owner,
         reply: ReplyCreate,
     ) {
+        self.expect("create", parent.0, is_dir);
         self.counters.creates.fetch_add(1, Ordering::SeqCst);
         if self.counters.no_create.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
@@ -829,6 +927,8 @@ impl Filesystem for MemFs {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        self.expect("link", newparent.0, is_dir);
+        self.expect("link of", ino.0, |kind| !is_dir(kind));
         let mut nodes = self.nodes.lock();
         if nodes[&newparent.0].children.contains_key(newname) {
             return reply.error(Errno::EEXIST);
@@ -855,11 +955,15 @@ impl Filesystem for MemFs {
         _owner: Owner,
         reply: ReplyEntry,
     ) {
-        // S_IFMT, S_IFIFO, S_IFCHR and S_IFREG, whose type differs between platforms
+        self.expect("mknod", parent.0, is_dir);
+        // S_IFMT, S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG and S_IFSOCK, whose type differs
+        // between platforms
         let kind = match mode & 0o170000 {
             0o010000 => FileType::NamedPipe,
             0o020000 => FileType::CharDevice,
+            0o060000 => FileType::BlockDevice,
             0o100000 => FileType::RegularFile,
+            0o140000 => FileType::Socket,
             _ => return reply.error(Errno::EINVAL),
         };
         match self.add(parent.0, name, kind, (mode & 0o7777) as u16) {
@@ -1741,4 +1845,52 @@ fn requests_carry_the_caller() {
     let asked = mounted.fuse.getlk(entry.nodeid, None, 1, 0, 10, F_WRLCK);
     assert_eq!(asked.unwrap_err(), libc::ENOSYS);
     mounted.finish();
+}
+
+/// Serves the in-memory filesystem over NFS on TCP, for conformance suites such as pynfs to
+/// test the server with, until killed:
+/// `FUSER_NFS_TCP_PORT=2049 cargo test --lib --features experimental-macos-nfs serve_over_tcp
+/// -- --ignored --nocapture`. Each TCP connection is passed on to one of the server's
+/// Unix-domain socket, which is all it listens on
+#[test]
+#[ignore = "serves until killed, for conformance suites to test the server with"]
+fn serve_over_tcp() {
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::net::TcpListener;
+    use std::os::unix::net::UnixStream;
+
+    use super::nfs4::Nfs4;
+    use super::rpc::Server;
+    use super::socket_dir::SocketDir;
+
+    let port: u16 = std::env::var("FUSER_NFS_TCP_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(2049);
+    let mounted = mount_with(InitFlags::empty(), SessionACL::All);
+    let nfs = Nfs4::new(mounted.fuse.clone(), false, "export");
+    let socket_dir = SocketDir::create().unwrap();
+    let server = Server::bind(nfs, socket_dir.socket()).unwrap();
+    let socket = socket_dir.socket().to_path_buf();
+    std::thread::spawn(move || server.run());
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    println!("serving /export on 127.0.0.1:{port}");
+    std::io::stdout().flush().unwrap();
+    for tcp in listener.incoming() {
+        let tcp = tcp.unwrap();
+        let unix = UnixStream::connect(&socket).unwrap();
+        let (mut from_client, mut to_server) =
+            (tcp.try_clone().unwrap(), unix.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut from_client, &mut to_server);
+            let _ = to_server.shutdown(Shutdown::Write);
+        });
+        let (mut from_server, mut to_client) = (unix, tcp);
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut from_server, &mut to_client);
+            let _ = to_client.shutdown(Shutdown::Write);
+        });
+    }
+    drop(mounted);
 }
