@@ -125,14 +125,24 @@ waits for the filesystem however long it takes, unless macOS drops the mount, as
 termination signal interrupts the caller, which none does while it opens, closes or locks a file;
 one that takes some seconds may have macOS report the server as not responding. Calls to the mount
 of a process that has gone without unmounting wait likewise, until `umount -f`, or until macOS drops
-the mount about five minutes after it is next used, or a minute with `MountOption::AutoUnmount`: a
-process killed while it has a file open there cannot exit until then. macOS drops the mount of a
-live process that answers nothing for that long too, as one stopped in a debugger, or one whose
-filesystem holds up all 32 requests that the client may have outstanding. It drops a mount as
-`umount -f` would: calls to it fail, what applications wrote there but the client had not yet sent
-to the filesystem is lost, though write(2) succeeded, and the mount goes, and the session ends with
-it. With `MountOption::CUSTOM("deadtimeout=0")`, macOS never drops the mount: that of a process that
-has gone stays until `umount -f`. macOS's
+the mount about five minutes after it is next used: a process killed while it has a file open there
+cannot exit until then. `MountOption::AutoUnmount` is recommended: a watcher that the process forks
+then unmounts the mount by force as the process exits, so that it can. A filesystem mounted over it
+is left alone, and the mount goes once that has, though one mounted over it just as the watcher
+unmounts the mount is unmounted in its place. An exit that waits on the mount itself, as with a
+thread of the process inside an open, close or lock there, or a file open there above the watcher's
+pipe, which is kept at a high descriptor, ends only when macOS drops the mount, or with `umount -f`.
+Should the watcher be killed first, the mount stays until then too, and a child forked without exec
+keeps it until the child ends. With or without `MountOption::AutoUnmount`, macOS drops the mount of
+a live process that answers nothing for five minutes too, as one stopped in a debugger, or one whose
+filesystem holds up 16 requests while the client has 16 more waiting, as one large copy can, which
+keeps the client from renewing its lease: requests waiting for one of
+those 32 to be answered fail after about 200 seconds, and files lose their byte-range locks. It
+drops a mount as `umount -f` would: calls to it fail, what applications wrote there but the client
+had not yet sent to the filesystem is lost, though write(2) succeeded, and the mount goes, and the
+session ends with it. With `MountOption::CUSTOM("deadtimeout=0")`, macOS never drops the mount: that
+of a process that has gone stays until `umount -f`, or until the watcher unmounts it, and an exit
+that waits on it hangs until `umount -f`. macOS's
 client cannot give a file the owner or group 0 while it maps ids through its identity service:
 `chown` fails with "No space left on device".
 `sudo sysctl vfs.generic.nfs.client.idmap_ctrl=0` has it map them itself. See `src/mnt/nfs/mod.rs`
