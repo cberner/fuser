@@ -3,10 +3,9 @@
 //! fuser's docs advise, so that its offsets hold within that open alone: through the kernel, one
 //! open serves every read of a directory stream. A client names the listing it reads on by the
 //! cookie verifier that its last READDIR of the directory was answered with. The handles that
-//! READDIRs read through are known here too, so that none is kept once its directory is removed,
-//! but one opened as it is removed or after, and so that the connection's end releases them. A
-//! handle let go is released before the table is unlocked, so that `close` finds each one here or
-//! released.
+//! READDIRs read through are known here too, so that none is kept once its directory is removed
+//! (see `Fuse::note_removed`), and so that the connection's end releases them. A handle let go is
+//! released before the table is unlocked, so that `close` finds each one here or released.
 
 use std::sync::Arc;
 use std::time::Duration;
