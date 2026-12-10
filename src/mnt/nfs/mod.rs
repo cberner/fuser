@@ -63,12 +63,35 @@
 //!
 //! Should the process die without unmounting, the mount stays, with nothing to answer it,
 //! and so does the directory. Once the mount is next used, macOS reports the server as not
-//! responding, and drops the mount about five minutes later, or a minute later with
-//! `MountOption::AutoUnmount`. Calls to it wait until then, or until `umount -f` unmounts it:
-//! a termination signal interrupts most of them, but not those that open, close or lock a
-//! file, which the client sends uninterruptibly. A process killed while it has a file open
-//! there thus cannot finish exiting until then. `MountOption::CUSTOM("deadtimeout=<seconds>")`
-//! changes how long macOS waits, and `deadtimeout=0` has it keep the mount until `umount -f`.
+//! responding, and drops the mount about five minutes later. Calls to it wait until then, or
+//! until `umount -f` unmounts it: a termination signal interrupts most of them, but not those
+//! that open, close or lock a file, which the client sends uninterruptibly. A process killed
+//! while it has a file open there thus cannot finish exiting until then. So may unmounting a
+//! filesystem mounted over it, as macOS first asks the mount about the directory that one covers.
+//! `MountOption::CUSTOM("deadtimeout=<seconds>")` changes how long macOS waits, and
+//! `deadtimeout=0` has it keep the mount until `umount -f`. `MountOption::AutoUnmount` does
+//! better: a shell that the process starts for that, in a process group of its own, which
+//! ignores the signals that end a job, waits for a pipe that only the process holds to close,
+//! as the kernel closes it when the process exits, and then unmounts the mount by force within
+//! seconds: `umount` gives the mount up to ten to sync. Not while the mount table
+//! shows another filesystem mounted over it, which is left alone: the mount is unmounted once that
+//! has gone. One mounted over it after the shell has read the table, such as while `umount` waits
+//! for the sync, is unmounted in its place, as `umount` unmounts the mount point's path, whatever
+//! is mounted there then. To list the table, `mount` looks up every mount point, which for one
+//! inside the dead mount waits on its server, so the shell gives a listing five seconds, and tries
+//! again two seconds later, by when macOS has marked the mount unresponsive and, as it has a dead
+//! timeout, answers such lookups from its cache. Should that listing be held up too, as with
+//! `deadtimeout=0`, the shell unmounts the mount without one, twelve to sixteen seconds on, as a
+//! listing that waits on the server may outlive its kill by up to two seconds, though should a hung
+//! mount elsewhere hold both up while another filesystem is mounted over the mount, it is that
+//! filesystem that the shell unmounts. The kernel closes a process's descriptors from the highest
+//! down, and the pipe is kept as high as the process's limit on them allows, up to 1023, above the
+//! files the process opens: a file open on the mount is closed after it, and that close, which
+//! waits on the mount, ends once the shell has unmounted it. An exit that waits on the mount
+//! itself, as with a thread inside an open, close or lock there, or a file open there above the
+//! pipe, ends only when macOS drops the mount, or with `umount -f`. Should the shell be killed
+//! first, the mount stays until then too, and a child that the process forks without exec holds the
+//! pipe, and so keeps the mount until it ends.
 //!
 //! Each call's AUTH_SYS credentials are passed on as the FUSE request's uid and gid, so the
 //! filesystem checks permissions against the user who made the call, and `ACCESS` asks it
@@ -161,12 +184,15 @@
 //!   client gives up on those waiting. The client can still renew its lease meanwhile, which is
 //!   answered apart, so that it does not take the server for gone, but only on a session slot that
 //!   no request holds: should requests waiting their turn hold the rest of the 32 that the server
-//!   grants, nothing is answered. While macOS reports the server as not responding, on a mount with
+//!   grants, as one large copy can have them, nothing is answered. Requests that wait for a slot
+//!   then fail after about 200 seconds, and the client's recovery from the failed renewal loses the
+//!   opens that hold byte-range locks or deny others access, as the server grants no grace period
+//!   to reclaim them in. While macOS reports the server as not responding, on a mount with
 //!   a dead timeout, as this one has unless given `deadtimeout=0`, or on a Mac that macOS takes for
 //!   a mobile one, as one with a battery (`nfs.client.is_mobile` in nfs.conf), the client takes the
 //!   attributes and access rights it cached as current, however old; elsewhere, a `stat` waits for
 //!   the filesystem like any other call. Should nothing be answered for as long as the dead
-//!   timeout, five minutes, or one with `MountOption::AutoUnmount`, as in such a stall, or while
+//!   timeout, five minutes, with `MountOption::AutoUnmount` too, as in such a stall, or while
 //!   the process is stopped in a debugger, macOS drops the mount as `umount -f` would: calls to it
 //!   fail, what applications wrote there but the client had not yet sent to the filesystem is lost,
 //!   though write(2) succeeded, and the mount goes, and the session ends with it. With
@@ -178,6 +204,7 @@
 //! before any request is made. With `idmap_ctrl` 0 it sends "root" and "wheel", which this
 //! server looks up.
 
+mod exit_watcher;
 pub(crate) mod fuse;
 #[cfg(fuser_mount_impl = "nfs")]
 mod mount;

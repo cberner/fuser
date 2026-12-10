@@ -20,6 +20,7 @@ use log::info;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
+use super::exit_watcher::ExitWatcher;
 use super::options;
 use super::service::Service;
 use crate::MountOption;
@@ -30,7 +31,9 @@ use crate::mnt::mount_table;
 use crate::mnt::mount_table::Mounted;
 use crate::mnt::mount_table::Presence;
 
+const MOUNT: &str = "/sbin/mount";
 const MOUNT_NFS: &str = "/sbin/mount_nfs";
+const UMOUNT: &str = "/sbin/umount";
 /// How often the mount table is checked for an unmount by someone else
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// How long `Mount::new` waits to see whether `mount_nfs` fails before the session could
@@ -67,6 +70,10 @@ struct Shared {
     mountpoint: CString,
     /// What is mounted, as the mount table names it: the server and its export
     source: String,
+    /// Unmounts the filesystem once this process has gone, with `MountOption::AutoUnmount`.
+    /// Dismissed with the last reference to this, which the thread watching the mount keeps
+    /// while it is mounted
+    _exit_watcher: Option<ExitWatcher>,
 }
 
 impl Shared {
@@ -125,6 +132,21 @@ impl MountImpl {
         // The server, which mount_nfs takes a socket's path in angle brackets for, and its
         // export, by its path under the pseudo-root. The mount table names both so
         let source = format!("<{}>:{}", service.socket().display(), service.export_path());
+        // Before the mount is made, so that it never outlives this process unwatched. Named to
+        // umount by its source, which no other mount has: umount looks the name up among mounts'
+        // sources, but then unmounts the path that the mount is on, and so whatever is mounted
+        // there last. So it is unmounted only while the mount table lists it last there
+        let exit_watcher = options
+            .contains(&MountOption::AutoUnmount)
+            .then(|| {
+                let (list, unmount) = (Path::new(MOUNT), Path::new(UMOUNT));
+                ExitWatcher::spawn(list, unmount, &source, &canonical)
+            })
+            .transpose()
+            .inspect_err(|_| {
+                service.stop();
+                service.join();
+            })?;
         let mut command = Command::new(MOUNT_NFS);
         command
             .arg("-o")
@@ -142,6 +164,7 @@ impl MountImpl {
             cancelled: AtomicBool::new(false),
             mountpoint,
             source,
+            _exit_watcher: exit_watcher,
         });
         let watcher = {
             let shared = shared.clone();

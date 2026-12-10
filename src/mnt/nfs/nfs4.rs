@@ -75,8 +75,8 @@ use session::request_digest;
 use state::State;
 
 /// What clients are told the lease lasts, in seconds. A client renews it twice in that time,
-/// which shows it that the server is still there. One that lets it run out is still served, and
-/// is forgotten only to make room for another client
+/// while it has a session slot free, which shows it that the server is still there. One that
+/// lets it run out is still served, and is forgotten only to make room for another client
 pub(crate) const LEASE_TIME: u32 = 90;
 /// The largest offset FUSE carries: its offsets are signed
 const OFFSET_MAX: u64 = i64::MAX as u64;
@@ -279,7 +279,8 @@ impl Program for Nfs4 {
 
     /// NULL, and a COMPOUND of one operation that the server's own state answers, without the
     /// filesystem: such as SEQUENCE alone, with which a client renews its lease. A client
-    /// whose other calls all wait on the filesystem thus does not take the server for gone
+    /// whose other calls all wait on the filesystem thus does not take the server for gone,
+    /// unless they hold every slot, so that it cannot send the renewal
     fn is_priority(&self, procedure: u32, args: &[u8]) -> bool {
         let is_priority_compound = || -> xdr::Result<bool> {
             let args = &mut Reader::new(args);
