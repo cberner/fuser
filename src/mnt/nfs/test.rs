@@ -92,14 +92,18 @@ pub(crate) struct Counters {
     /// The largest write received
     pub(crate) largest_write: AtomicU64,
     pub(crate) reads: AtomicU64,
+    pub(crate) writes: AtomicU64,
     pub(crate) fsyncs: AtomicU64,
     /// Lookups yet to miss a name that is there, as one just before the name was made would
     pub(crate) missing_lookups: AtomicU64,
     /// The file handles synced
     pub(crate) synced: Mutex<Vec<u64>>,
-    /// Whether syncs are answered two at a time: the first once the second has come, as that of
-    /// a filesystem that takes its time is
-    pub(crate) paired_fsyncs: AtomicBool,
+    /// Whether writes and syncs are left unanswered once done, as those of a filesystem that
+    /// takes its time are, until `answer_held_writes` and `answer_held_fsyncs`
+    pub(crate) hold_writes: AtomicBool,
+    pub(crate) held_writes: Mutex<Vec<(ReplyWrite, u32)>>,
+    pub(crate) hold_fsyncs: AtomicBool,
+    pub(crate) held_fsyncs: Mutex<Vec<ReplyEmpty>>,
     /// Whether opens are answered two at a time, as two made at once may be: the first once
     /// the second has come, and with file handles that differ
     pub(crate) paired_opens: AtomicBool,
@@ -113,6 +117,8 @@ pub(crate) struct Counters {
     pub(crate) flushes: AtomicU64,
     pub(crate) creates: AtomicU64,
     pub(crate) setattrs: AtomicU64,
+    /// The renames, links and removals that came
+    pub(crate) name_changes: AtomicU64,
     /// Whether `access`, `flush` and `create` are answered as by a filesystem without them
     pub(crate) no_access: AtomicBool,
     pub(crate) no_flush: AtomicBool,
@@ -166,11 +172,9 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
-    /// Waits for `count` reads to be held
+    /// Waits for `count` reads to be held, failing should they not be within 10 seconds
     pub(crate) fn wait_for_held_reads(&self, count: usize) {
-        while self.held_reads.lock().len() < count {
-            std::thread::yield_now();
-        }
+        wait_until("reads held", || self.held_reads.lock().len() >= count);
     }
 
     /// Answers the reads held so far
@@ -180,11 +184,9 @@ impl Counters {
         }
     }
 
-    /// Waits for the lookup of `held_name` to be held
+    /// Waits for the lookup of `held_name` to be held, failing should none be within 10 seconds
     pub(crate) fn wait_for_held_lookup(&self) {
-        while self.held_lookup.lock().is_none() {
-            std::thread::yield_now();
-        }
+        wait_until("a lookup held", || self.held_lookup.lock().is_some());
     }
 
     /// Answers the lookup held
@@ -193,16 +195,60 @@ impl Counters {
         answer_lookup(reply, found);
     }
 
-    /// Waits for `count` flushes to be held
+    /// Waits for `count` flushes to be held, failing should they not be within 10 seconds
     pub(crate) fn wait_for_held_flushes(&self, count: usize) {
-        while self.held_flushes.lock().len() < count {
-            std::thread::yield_now();
-        }
+        wait_until("flushes held", || self.held_flushes.lock().len() >= count);
     }
 
     /// Answers the flushes held so far
     pub(crate) fn answer_held_flushes(&self) {
         let held = std::mem::take(&mut *self.held_flushes.lock());
+        for reply in held {
+            reply.ok();
+        }
+    }
+
+    /// Holds nothing more and answers what is held: as a test that holds requests ends, however
+    /// it does, so that the threads that wait for them end too. What is to be held is cleared
+    /// before what is held is answered, and the filesystem reads the one and holds a request in
+    /// the other under a lock that this takes too, so none is held once this is done
+    pub(crate) fn let_held_go(&self) {
+        *self.held_name.lock() = None;
+        self.hold_reads.store(false, Ordering::SeqCst);
+        self.hold_flushes.store(false, Ordering::SeqCst);
+        self.hold_writes.store(false, Ordering::SeqCst);
+        self.hold_fsyncs.store(false, Ordering::SeqCst);
+        let lookup = self.held_lookup.lock().take();
+        if let Some((reply, found)) = lookup {
+            answer_lookup(reply, found);
+        }
+        self.answer_held_reads();
+        self.answer_held_flushes();
+        self.answer_held_writes();
+        self.answer_held_fsyncs();
+    }
+
+    /// Waits for `count` writes to be held, failing should they not be within 10 seconds
+    pub(crate) fn wait_for_held_writes(&self, count: usize) {
+        wait_until("writes held", || self.held_writes.lock().len() >= count);
+    }
+
+    /// Answers the writes held so far
+    pub(crate) fn answer_held_writes(&self) {
+        let held = std::mem::take(&mut *self.held_writes.lock());
+        for (reply, size) in held {
+            reply.written(size);
+        }
+    }
+
+    /// Waits for `count` syncs to be held, failing should they not be within 10 seconds
+    pub(crate) fn wait_for_held_fsyncs(&self, count: usize) {
+        wait_until("syncs held", || self.held_fsyncs.lock().len() >= count);
+    }
+
+    /// Answers the syncs held so far
+    pub(crate) fn answer_held_fsyncs(&self) {
+        let held = std::mem::take(&mut *self.held_fsyncs.lock());
         for reply in held {
             reply.ok();
         }
@@ -227,8 +273,6 @@ pub(crate) struct MemFs {
     capabilities: InitFlags,
     /// The first of a pair of opens, yet to be answered
     first_open: Mutex<Option<ReplyOpen>>,
-    /// The first of a pair of syncs, yet to be answered
-    first_fsync: Mutex<Option<ReplyEmpty>>,
 }
 
 impl MemFs {
@@ -239,7 +283,6 @@ impl MemFs {
             counters,
             capabilities: InitFlags::empty(),
             first_open: Mutex::default(),
-            first_fsync: Mutex::default(),
         };
         let root = fs.node(1, 1, FileType::Directory, 0o755);
         fs.nodes.lock().insert(1, root);
@@ -499,6 +542,7 @@ impl Filesystem for MemFs {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         match self.remove(parent.0, name, false) {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
@@ -506,6 +550,7 @@ impl Filesystem for MemFs {
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         match self.remove(parent.0, name, true) {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
@@ -542,6 +587,7 @@ impl Filesystem for MemFs {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         let mut nodes = self.nodes.lock();
         let Some(ino) = nodes
             .get_mut(&parent.0)
@@ -620,12 +666,13 @@ impl Filesystem for MemFs {
         };
         let start = (offset as usize).min(data.len());
         let end = (start + size).min(data.len());
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_reads.lock();
         if self.counters.hold_reads.load(Ordering::SeqCst) {
-            let held = (reply, data[start..end].to_vec());
-            self.counters.held_reads.lock().push(held);
-        } else {
-            reply.data(&data[start..end]);
+            return held.push((reply, data[start..end].to_vec()));
         }
+        drop(held);
+        reply.data(&data[start..end]);
     }
 
     fn write(
@@ -640,6 +687,7 @@ impl Filesystem for MemFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        self.counters.writes.fetch_add(1, Ordering::SeqCst);
         self.counters
             .largest_write
             .fetch_max(data.len() as u64, Ordering::SeqCst);
@@ -653,7 +701,14 @@ impl Filesystem for MemFs {
         }
         node.data[offset as usize..end].copy_from_slice(data);
         node.attr.size = node.data.len() as u64;
-        reply.written(data.len() as u32);
+        let written = data.len() as u32;
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_writes.lock();
+        if self.counters.hold_writes.load(Ordering::SeqCst) {
+            return held.push((reply, written));
+        }
+        drop(held);
+        reply.written(written);
     }
 
     fn fsync(
@@ -673,13 +728,14 @@ impl Filesystem for MemFs {
             .is_ok()
         {
             reply.error(Errno::EIO);
-        } else if !self.counters.paired_fsyncs.load(Ordering::SeqCst) {
-            reply.ok();
-        } else if let Some(first) = self.first_fsync.lock().take() {
-            first.ok();
-            reply.ok();
         } else {
-            *self.first_fsync.lock() = Some(reply);
+            // Read with those held locked, for `Counters::let_held_go`
+            let mut held = self.counters.held_fsyncs.lock();
+            if self.counters.hold_fsyncs.load(Ordering::SeqCst) {
+                return held.push(reply);
+            }
+            drop(held);
+            reply.ok();
         }
     }
 
@@ -722,10 +778,12 @@ impl Filesystem for MemFs {
         if self.counters.no_flush.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
         }
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_flushes.lock();
         if self.counters.hold_flushes.load(Ordering::SeqCst) {
-            self.counters.held_flushes.lock().push(reply);
-            return;
+            return held.push(reply);
         }
+        drop(held);
         if self.counters.slow_flushes.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -829,6 +887,7 @@ impl Filesystem for MemFs {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         let mut nodes = self.nodes.lock();
         if nodes[&newparent.0].children.contains_key(newname) {
             return reply.error(Errno::EEXIST);
@@ -980,6 +1039,26 @@ pub(crate) fn await_releases(fuse: &Fuse) {
     }
 }
 
+/// Waits until `done`, failing with `what` should that take more than 10 seconds
+pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Runs its closure once dropped, as when a test fails: so that requests the test holds are
+/// answered, and the threads that wait for them end, before the scope it spawned them in joins
+/// them, which would otherwise wait for good
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 #[test]
 fn requests_fail_once_the_session_has_gone() {
     let transport = Arc::new(Transport::default());
@@ -1071,7 +1150,7 @@ fn names_and_attributes() {
 }
 
 /// How long a request is given to be done in, where it should wait for another
-const OVERLAP: Duration = Duration::from_millis(100);
+pub(crate) const OVERLAP: Duration = Duration::from_millis(100);
 
 /// Runs `first` until the filesystem holds its lookup of `held_name`, which is answered once
 /// `second`, begun meanwhile, has had time to be done. Returns what each answered
@@ -1156,6 +1235,205 @@ fn a_directory_is_locked_while_a_request_changes_its_entries() {
     );
     assert_eq!(renamed, Ok(()));
     assert_eq!(made.unwrap_err(), libc::EEXIST);
+    mounted.finish();
+}
+
+#[test]
+fn a_directory_is_listed_once_the_request_changing_its_entries_is_done() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    fuse.mknod(ROOT, b"entry", S_IFREG | 0o644, 0).unwrap();
+    // A listing that comes while an entry is being removed waits, as for the kernel, rather
+    // than reach the filesystem meanwhile
+    let (removed, listed) = overlap(
+        &mounted,
+        "entry",
+        || fuse.remove(ROOT, b"entry"),
+        || fuse.read_dir(ROOT, 0, |_| true),
+    );
+    assert_eq!(removed, Ok(()));
+    let (entries, _) = listed.unwrap();
+    assert!(entries.iter().all(|entry| entry.name != b"entry"));
+    mounted.finish();
+}
+
+#[test]
+fn a_files_writes_size_changes_and_syncs_reach_the_filesystem_one_at_a_time() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    let done = || {
+        let done = [&counters.writes, &counters.setattrs, &counters.fsyncs];
+        done.map(|count| count.load(Ordering::SeqCst))
+    };
+    let mut size = fuse_setattr_in::new_zeroed();
+    size.valid = FattrFlags::FATTR_SIZE.bits();
+    size.size = 50;
+    // A write that the filesystem takes its time over: another, a change of size and a sync,
+    // which the macOS client sends without waiting for it, wait for it, as for the kernel's lock
+    // of the file's inode
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let first = scope.spawn(|| fuse.write_with(node, file, 0, b"first"));
+        counters.wait_for_held_writes(1);
+        let later = [
+            scope.spawn(|| fuse.write_with(node, file, 100, b"second")),
+            scope.spawn(move || fuse.setattr(node, size).map(drop)),
+            scope.spawn(|| fuse.fsync_with(node, file)),
+        ];
+        wait_until("the others waiting for the file's lock", || {
+            fuse.lock_waiters() == later.len()
+        });
+        let meanwhile = done();
+        counters.let_held_go();
+        assert_eq!(meanwhile, [1, 0, 0]);
+        assert_eq!(first.join().unwrap(), Ok(()));
+        for later in later {
+            assert_eq!(later.join().unwrap(), Ok(()));
+        }
+    });
+    assert_eq!(done(), [2, 1, 1]);
+    fuse.close_file(node, file).unwrap();
+    mounted.finish();
+}
+
+#[test]
+fn a_file_is_renamed_linked_or_removed_once_its_write_is_done() {
+    for change in ["rename of it", "rename over it", "link", "removal"] {
+        let mounted = mount();
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+        let (node, file) = (entry.nodeid, opened.unwrap());
+        fuse.mknod(ROOT, b"other", S_IFREG | 0o644, 0).unwrap();
+        // A write that the filesystem takes its time over: a rename, link or removal of the
+        // file, which the macOS client may send meanwhile, waits for it, as for the kernel's
+        // lock of the file's inode
+        counters.hold_writes.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            let writing = scope.spawn(|| fuse.write_with(node, file, 0, b"x"));
+            counters.wait_for_held_writes(1);
+            let changing = scope.spawn(|| match change {
+                "rename of it" => fuse.rename(ROOT, b"file", ROOT, b"moved"),
+                "rename over it" => fuse.rename(ROOT, b"other", ROOT, b"file"),
+                "link" => fuse.link(node, ROOT, b"link").map(drop),
+                _ => fuse.remove(ROOT, b"file"),
+            });
+            wait_until(&format!("the {change} waiting for the file's lock"), || {
+                fuse.lock_waiters() == 1
+            });
+            let meanwhile = counters.name_changes.load(Ordering::SeqCst);
+            counters.let_held_go();
+            assert_eq!(meanwhile, 0, "{change}");
+            assert_eq!(writing.join().unwrap(), Ok(()));
+            assert_eq!(changing.join().unwrap(), Ok(()), "{change}");
+        });
+        fuse.close_file(node, file).unwrap();
+        mounted.finish();
+    }
+}
+
+#[test]
+fn a_call_given_up_on_as_the_node_it_waits_for_is_unlocked_stops_waiting() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    // A write that the filesystem takes its time over, and another of the file's, which waits
+    // for it
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let first = scope.spawn(|| fuse.write_with(node, file, 0, b"first"));
+        counters.wait_for_held_writes(1);
+        let call = Arc::new(PendingCall::default());
+        let waiting = call.clone();
+        let second =
+            scope.spawn(move || within_call(waiting, || fuse.write_with(node, file, 5, b"second")));
+        wait_until("the second write waiting for the file's lock", || {
+            fuse.lock_waiters() == 1
+        });
+        // Its client gives up on it just as the first is done, whose unlocking of the file
+        // wakes it before it is told: it does not go on to lock the file
+        call.note_given_up();
+        counters.hold_writes.store(false, Ordering::SeqCst);
+        counters.answer_held_writes();
+        assert_eq!(first.join().unwrap(), Ok(()));
+        assert_eq!(second.join().unwrap(), Err(libc::EINTR));
+    });
+    assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
+    fuse.close_file(node, file).unwrap();
+    mounted.finish();
+}
+
+#[test]
+fn a_call_given_up_on_stops_waiting_for_its_turn_to_move_an_entry() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| {
+        let made = fuse.mkdir(ROOT, name.as_bytes(), 0o755);
+        made.unwrap().nodeid
+    });
+    fuse.mknod(a, b"first", S_IFREG | 0o644, 0).unwrap();
+    fuse.mknod(c, b"second", S_IFREG | 0o644, 0).unwrap();
+    // A rename from one directory to another, whose lookup the filesystem takes its time over,
+    // and one between two others, which waits for it: such renames are made one at a time
+    *counters.held_name.lock() = Some("first".into());
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let first = scope.spawn(|| fuse.rename(a, b"first", b, b"first"));
+        counters.wait_for_held_lookup();
+        let call = Arc::new(PendingCall::default());
+        let (answer, answered) = std::sync::mpsc::channel();
+        let waiting = call.clone();
+        scope.spawn(move || {
+            let renamed = within_call(waiting, || fuse.rename(c, b"second", d, b"second"));
+            answer.send(renamed).unwrap();
+        });
+        wait_until("the second rename waiting for its turn", || {
+            fuse.lock_waiters() == 1
+        });
+        // Its client gives up on it meanwhile: it waits no longer, as for a node
+        fuse.give_up(&call);
+        let second = answered.recv_timeout(Duration::from_secs(10));
+        let renames = counters.name_changes.load(Ordering::SeqCst);
+        counters.answer_held_lookup();
+        assert_eq!((second, renames), (Ok(Err(libc::EINTR)), 0));
+        assert_eq!(first.join().unwrap(), Ok(()));
+    });
+    assert!(fuse.lookup(c, b"second").is_ok());
+    assert_eq!(fuse.lookup(d, b"second").unwrap_err(), libc::ENOENT);
+    mounted.finish();
+}
+
+/// One that says at INIT that it orders the requests on a node itself
+#[cfg(target_os = "macos")]
+#[test]
+fn a_filesystem_that_orders_a_nodes_requests_has_them_as_they_come() {
+    let mounted = mount_with(InitFlags::FUSE_NODE_RWLOCK, SessionACL::Owner);
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    // Two writes of the file, the first of which the filesystem takes its time over: the
+    // second does not wait for it
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        for offset in [0, 1] {
+            scope.spawn(move || fuse.write_with(node, file, offset, b"x").unwrap());
+        }
+        let held = || counters.held_writes.lock().len();
+        let started = Instant::now();
+        while held() < 2 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let both_held = held() == 2;
+        counters.hold_writes.store(false, Ordering::SeqCst);
+        counters.answer_held_writes();
+        assert!(both_held);
+    });
+    fuse.close_file(node, file).unwrap();
     mounted.finish();
 }
 
@@ -1519,31 +1797,75 @@ fn a_handle_being_synced_before_its_release_is_still_found() {
     let fuse = &mounted.fuse;
     let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
     fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
-    let fsyncs = || mounted.counters.fsyncs.load(Ordering::SeqCst);
+    let counters = &mounted.counters;
+    let fsyncs = || counters.fsyncs.load(Ordering::SeqCst);
     // The handle kept for a write goes idle, and is synced before it is released, which the
     // filesystem takes its time over
     fuse.write(entry.nodeid, 0, b"hello").unwrap();
-    mounted.counters.paired_fsyncs.store(true, Ordering::SeqCst);
-    let sweep = {
-        let fuse = fuse.clone();
-        std::thread::spawn(move || fuse.release_idle(Duration::ZERO))
-    };
-    while fsyncs() == 0 {
-        std::thread::yield_now();
-    }
-    // A COMMIT that comes meanwhile finds the handle, which is where the filesystem may hold
-    // what was written: it is answered only once the filesystem has synced through it
-    assert!(fuse.fsync_cached(entry.nodeid).unwrap());
-    assert_eq!(fsyncs(), 2);
-    sweep.join().unwrap();
+    counters.hold_fsyncs.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let sweep = scope.spawn(|| fuse.release_idle(Duration::ZERO));
+        counters.wait_for_held_fsyncs(1);
+        // A COMMIT that comes meanwhile finds the handle, which is where the filesystem may
+        // hold what was written: it is answered only once the filesystem has synced through
+        // it, after the first sync, as the file is locked meanwhile
+        let commit = scope.spawn(|| fuse.fsync_cached(entry.nodeid));
+        wait_until("the COMMIT waiting for the file's lock", || {
+            fuse.lock_waiters() == 1 || commit.is_finished()
+        });
+        counters.hold_fsyncs.store(false, Ordering::SeqCst);
+        counters.answer_held_fsyncs();
+        assert_eq!(commit.join().unwrap(), Ok(true));
+        assert_eq!(fsyncs(), 2);
+        sweep.join().unwrap();
+    });
     // Released then, or in a later round if the COMMIT was still using it
-    mounted
-        .counters
-        .paired_fsyncs
-        .store(false, Ordering::SeqCst);
     fuse.release_idle(Duration::ZERO);
     await_releases(fuse);
     assert_eq!((fsyncs(), mounted.open_handles()), (2, 0));
+    mounted.finish();
+}
+
+#[test]
+fn a_handle_whose_file_is_locked_is_released_in_a_later_round() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    let (other, opened) = fuse.create_open(ROOT, b"other", 0o644, true).unwrap();
+    fuse.close_file(other.nodeid, opened.unwrap()).unwrap();
+    let fsyncs = || counters.fsyncs.load(Ordering::SeqCst);
+    // A handle kept for a write of the file, which is to be synced before it is released, and
+    // one kept for a read of the other, besides the file's own open
+    fuse.write(node, 0, b"hello").unwrap();
+    fuse.read(other.nodeid, 0, 1).unwrap();
+    assert_eq!(mounted.open_handles(), 3);
+    // A write through the open that the filesystem takes its time over, with the file locked
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| fuse.write_with(node, file, 5, b"world"));
+        counters.wait_for_held_writes(1);
+        // The handles going idle meanwhile are let go without waiting for it: but for the
+        // file's, which is left to be synced
+        let sweep = scope.spawn(|| fuse.release_idle(Duration::ZERO));
+        let started = Instant::now();
+        while !sweep.is_finished() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let swept = (sweep.is_finished(), fsyncs());
+        counters.hold_writes.store(false, Ordering::SeqCst);
+        counters.answer_held_writes();
+        assert_eq!(swept, (true, 0));
+        assert_eq!(writing.join().unwrap(), Ok(()));
+    });
+    await_releases(fuse);
+    assert_eq!(mounted.open_handles(), 2);
+    // Which a later round syncs, and lets go
+    fuse.release_idle(Duration::ZERO);
+    await_releases(fuse);
+    assert_eq!((fsyncs(), mounted.open_handles()), (1, 1));
+    fuse.close_file(node, file).unwrap();
     mounted.finish();
 }
 

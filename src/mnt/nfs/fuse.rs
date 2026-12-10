@@ -6,8 +6,11 @@
 //!
 //! A filesystem counts on what the kernel module does besides sending requests, so that is
 //! done here too. What the filesystem said it does not have (ENOSYS) is not asked for again.
-//! A directory is locked while a request changes its entries. The entries of a sticky
-//! directory are kept from other users, and a directory is not moved below itself.
+//! A node is locked, as the kernel locks its inode, while a request writes, syncs or lists it,
+//! changes its attributes or entries, or renames, links or removes it: such requests on one
+//! node reach the filesystem one at a time, unless it orders them itself (see `Fuse::lock_node`
+//! and `Fuse::entry_node`). The entries of a sticky directory are kept from other users, and a
+//! directory is not moved below itself.
 //! Set-user-ID and set-group-ID bits are taken away as INIT settled. An answer the kernel
 //! would not take is an error. Where these go by a file's attributes, they go by those last
 //! answered here, as the kernel goes by its cache.
@@ -27,6 +30,7 @@ use std::time::Duration;
 
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
@@ -117,6 +121,13 @@ impl PendingCall {
     pub(crate) fn is_given_up(&self) -> bool {
         self.0.lock().given_up
     }
+
+    /// Notes that its client gave up on it, as `Fuse::give_up` does before it wakes those that
+    /// wait for a lock: for a test of one that something else wakes first
+    #[cfg(test)]
+    pub(crate) fn note_given_up(&self) {
+        self.0.lock().given_up = true;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -195,14 +206,10 @@ struct Inner {
     /// The type of each node an entry was answered for that is neither a directory nor a
     /// regular file: what the kernel knows of a node from its inode. See `Fuse::file_type`
     special: Mutex<HashMap<u64, u32>>,
-    /// The directories locked by the requests that are changing their entries: see
-    /// `Fuse::lock_dirs`
-    locked_dirs: Mutex<HashSet<u64>>,
-    /// Signalled when a directory is unlocked, for those waiting to lock it
-    dir_unlocked: Condvar,
-    /// Held while a rename moves a name from one directory to another: one at a time, as the
-    /// kernel has it, so that two cannot move directories into each other
-    moving: Mutex<()>,
+    /// What requests have locked: see `Fuse::lock_nodes` and `Fuse::start_moving`
+    locks: Mutex<Locks>,
+    /// Signalled when a lock is let go, or a call is given up on, for those waiting for one
+    unlocked: Condvar,
     /// The directories last seen with the sticky bit, and the owner of each: see
     /// `Fuse::check_sticky`
     sticky: Mutex<HashMap<u64, u32>>,
@@ -219,13 +226,35 @@ struct Inner {
     no_create: AtomicBool,
 }
 
+/// What requests have locked, under one mutex, so that whoever waits for any of it is woken alike
+#[derive(Debug, Default)]
+struct Locks {
+    /// The nodes locked by the requests that are writing, syncing, changing, listing, renaming,
+    /// linking or removing them: see `Fuse::lock_nodes`
+    nodes: HashSet<u64>,
+    /// A rename is moving an entry from one directory to another: see `Fuse::start_moving`
+    moving: bool,
+    /// How many requests wait for what is locked, for tests to tell when one does
+    #[cfg(test)]
+    waiting: usize,
+}
+
 /// What the session's answer to INIT settled
 #[derive(Debug, Clone, Copy)]
 struct InitSettings {
     /// The largest write to send as one request
     max_write: u32,
     kill_priv: KillPriv,
+    /// The filesystem orders the requests on a node itself: see `Fuse::lock_node`
+    node_rwlock: bool,
 }
+
+/// What a filesystem asks for at INIT to order the requests on a node itself: macFUSE's
+/// `FUSE_NODE_RWLOCK`, which tells the kernel to stop. Linux's FUSE has no such capability
+#[cfg(target_os = "macos")]
+const NODE_RWLOCK: InitFlags = InitFlags::FUSE_NODE_RWLOCK;
+#[cfg(not(target_os = "macos"))]
+const NODE_RWLOCK: InitFlags = InitFlags::empty();
 
 /// Who takes a file's set-user-ID and set-group-ID bits away when a write, a new size or a
 /// new owner calls for it, as INIT settles for the kernel too
@@ -294,9 +323,8 @@ impl Fuse {
             handles: HandleCache::default(),
             parents: Mutex::default(),
             special: Mutex::default(),
-            locked_dirs: Mutex::default(),
-            dir_unlocked: Condvar::new(),
-            moving: Mutex::default(),
+            locks: Mutex::default(),
+            unlocked: Condvar::new(),
             sticky: Mutex::default(),
             privileged: Mutex::default(),
             writes_lost: AtomicU64::new(0),
@@ -311,7 +339,10 @@ impl Fuse {
     pub(crate) fn start_init(&self) -> FuseResult<mpsc::Receiver<Vec<u8>>> {
         // Not FUSE_RENAME_SWAP, so renames use the plain layout. Locks are asked of the
         // filesystem whether or not it asks for them here
-        let offered = InitFlags::FUSE_BIG_WRITES | InitFlags::FUSE_POSIX_LOCKS | KillPriv::OFFERED;
+        let offered = InitFlags::FUSE_BIG_WRITES
+            | InitFlags::FUSE_POSIX_LOCKS
+            | KillPriv::OFFERED
+            | NODE_RWLOCK;
         let (flags, flags2) = offered.pair();
         let arg = fuse_init_in {
             major: FUSE_KERNEL_VERSION,
@@ -341,6 +372,7 @@ impl Fuse {
         let init_settings = InitSettings {
             max_write: field(20).unwrap_or(4096).clamp(4096, super::MAX_IO),
             kill_priv: KillPriv::from_init_flags(flags & KillPriv::OFFERED),
+            node_rwlock: flags.intersects(NODE_RWLOCK),
         };
         *self.0.init_settings.lock() = Some(init_settings);
         self.0.initialized.notify_all();
@@ -401,13 +433,17 @@ impl Fuse {
 
     /// Notes that the client gave up on `call`, which then begins no more operations, and has
     /// the request it waits for interrupted, as the kernel does when the process waiting for
-    /// one is interrupted
+    /// one is interrupted. Should it wait for a lock instead, it stops: see `wait_while`
     pub(crate) fn give_up(&self, call: &PendingCall) {
         let mut progress = call.0.lock();
         progress.given_up = true;
         if let Some(unique) = progress.waiting_for {
             self.0.transport.interrupt(unique);
         }
+        drop(progress);
+        // Under the lock that waiters check the call under, so that none misses this
+        let _locks = self.0.locks.lock();
+        self.0.unlocked.notify_all();
     }
 
     /// What notifications invalidated since this was last asked
@@ -435,45 +471,173 @@ impl Fuse {
     }
 }
 
-/// A request's lock on the directories whose entries it is changing, until dropped
+/// A request's lock on the nodes it is writing, syncing, changing, listing, renaming, linking
+/// or removing, until dropped
 #[derive(Debug)]
-struct DirLock<'a> {
+struct NodeLock<'a> {
     fuse: &'a Fuse,
-    dirs: [u64; 2],
+    /// The nodes locked, one perhaps more than once
+    nodes: Vec<u64>,
 }
 
-impl Drop for DirLock<'_> {
-    fn drop(&mut self) {
-        let mut locked = self.fuse.0.locked_dirs.lock();
-        for dir in self.dirs {
-            locked.remove(&dir);
+impl NodeLock<'_> {
+    /// Locks those of `nodes` that this does not hold yet, should no other request have any of
+    /// them locked. Else locks none, and returns false, as no request waits for a node while it
+    /// holds one (see `Fuse::lock_nodes`): the caller is to drop this, lock these along with the
+    /// rest, and look up anew the entries it locks them for
+    fn lock_also(&mut self, nodes: &[u64]) -> bool {
+        let new: Vec<u64> = nodes
+            .iter()
+            .copied()
+            .filter(|node| !self.nodes.contains(node))
+            .collect();
+        let mut locks = self.fuse.0.locks.lock();
+        if new.iter().any(|node| locks.nodes.contains(node)) {
+            return false;
         }
-        drop(locked);
-        self.fuse.0.dir_unlocked.notify_all();
+        locks.nodes.extend(&new);
+        self.nodes.extend(new);
+        true
+    }
+}
+
+impl Drop for NodeLock<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.fuse.0.locks.lock();
+        for node in &self.nodes {
+            locks.nodes.remove(node);
+        }
+        drop(locks);
+        self.fuse.0.unlocked.notify_all();
+    }
+}
+
+/// A rename's turn to move an entry from one directory to another, until dropped: see
+/// `Fuse::start_moving`
+#[derive(Debug)]
+struct Moving<'a> {
+    fuse: &'a Fuse,
+}
+
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        self.fuse.0.locks.lock().moving = false;
+        self.fuse.0.unlocked.notify_all();
+    }
+}
+
+/// Locks, which order the requests on a node as the kernel's lock of its inode does
+impl Fuse {
+    /// Locks a directory for a request that changes its entries: see `lock_dirs`
+    fn lock_dir(&self, dir: u64) -> FuseResult<NodeLock<'_>> {
+        self.lock_dirs(&[dir], &[])
+    }
+
+    /// Locks `dirs` for a request that changes their entries, along with `entries`, the nodes
+    /// of the entries that it renames, links or removes (see `entry_node`): see `lock_nodes`
+    fn lock_dirs(&self, dirs: &[u64], entries: &[u64]) -> FuseResult<NodeLock<'_>> {
+        self.lock_nodes(&[dirs, entries].concat())
+    }
+
+    /// Locks `nodes`, some perhaps the same, once no other request has any of them locked, as
+    /// the kernel locks their inodes. So the filesystem is asked to change a directory's
+    /// entries by one request at a time, and what was checked of an entry before asking still
+    /// holds when it is asked. No request waits for a node while it holds one, so that none
+    /// waits for another that waits for it: what a request finds it is to lock once it holds
+    /// nodes, it locks only if it is free (see `NodeLock::lock_also`). A rename that moves an
+    /// entry to another directory waits for nodes in its turn to move, though (see
+    /// `start_moving`), which no request that holds a node waits for. A call its client gives
+    /// up on stops waiting: see `wait_while`
+    fn lock_nodes(&self, nodes: &[u64]) -> FuseResult<NodeLock<'_>> {
+        let mut locks = self.0.locks.lock();
+        self.wait_while(&mut locks, |locks| {
+            nodes.iter().any(|node| locks.nodes.contains(node))
+        })?;
+        locks.nodes.extend(nodes);
+        let nodes = nodes.to_vec();
+        Ok(NodeLock { fuse: self, nodes })
+    }
+
+    /// Locks a node for a request that writes or syncs it, changes its attributes or lists its
+    /// entries, as the kernel locks an inode for write(2), fsync(2), a change of attributes or
+    /// getdents(2). Filesystems count on it: one that records a file's size as it writes would
+    /// otherwise lose some. Unless the filesystem orders these itself, as it may say at INIT
+    /// with `NODE_RWLOCK`: they then reach it as they come, and nothing is locked
+    fn lock_node(&self, node: u64) -> FuseResult<Option<NodeLock<'_>>> {
+        if self.init_settings()?.node_rwlock {
+            return Ok(None);
+        }
+        self.lock_nodes(&[node]).map(Some)
+    }
+
+    /// Locks a node as `lock_node` does, should no other request have it locked: else fails
+    /// with EBUSY, rather than wait
+    fn try_lock_node(&self, node: u64) -> FuseResult<Option<NodeLock<'_>>> {
+        if self.init_settings()?.node_rwlock {
+            return Ok(None);
+        }
+        if !self.0.locks.lock().nodes.insert(node) {
+            return Err(libc::EBUSY);
+        }
+        let nodes = vec![node];
+        Ok(Some(NodeLock { fuse: self, nodes }))
+    }
+
+    /// The node of an entry that a request renames, links or removes, should the request lock
+    /// it along with the directories, as the kernel locks the entry's inode: whatever its type.
+    /// Where the filesystem orders the requests on a node itself, only a directory's, whose
+    /// changes of entries are still locked: a file is not, as for a write (see `lock_node`)
+    fn entry_node(&self, node: u64, is_dir: bool) -> FuseResult<Option<u64>> {
+        let locked = is_dir || !self.init_settings()?.node_rwlock;
+        Ok(locked.then_some(node))
+    }
+
+    /// Waits for no other rename to be moving an entry from one directory to another, then
+    /// takes the turn to: one at a time, as the kernel has it, so that two cannot move
+    /// directories into each other. A call its client gives up on stops waiting: see
+    /// `wait_while`
+    fn start_moving(&self) -> FuseResult<Moving<'_>> {
+        let mut locks = self.0.locks.lock();
+        self.wait_while(&mut locks, |locks| locks.moving)?;
+        locks.moving = true;
+        Ok(Moving { fuse: self })
+    }
+
+    /// Waits while `busy` holds of `locks`. A call its client gives up on stops waiting, and
+    /// fails with EINTR, so as to keep no thread that answers the client from others. It is
+    /// told once a thread takes up the next request on its slot (see `give_up`): with every
+    /// thread waiting, none does. Whether it was given up on is checked each time the wait
+    /// ends, before what is waited for: that may have been let go just as it was
+    fn wait_while(
+        &self,
+        locks: &mut MutexGuard<'_, Locks>,
+        busy: impl Fn(&Locks) -> bool,
+    ) -> FuseResult<()> {
+        let call = CALL.with_borrow(Clone::clone);
+        let given_up = || call.as_ref().is_some_and(|call| call.is_given_up());
+        while busy(locks) {
+            if given_up() {
+                return Err(libc::EINTR);
+            }
+            #[cfg(test)]
+            {
+                locks.waiting += 1;
+            }
+            self.0.unlocked.wait(locks);
+            #[cfg(test)]
+            {
+                locks.waiting -= 1;
+            }
+            if given_up() {
+                return Err(libc::EINTR);
+            }
+        }
+        Ok(())
     }
 }
 
 /// Names
 impl Fuse {
-    /// Locks a directory for a request that changes its entries: see `lock_dirs`
-    fn lock_dir(&self, dir: u64) -> DirLock<'_> {
-        self.lock_dirs(dir, dir)
-    }
-
-    /// Locks two directories, which may be the same one, for a request that changes their
-    /// entries, once no other request has either locked. The kernel locks them likewise. So
-    /// the filesystem is asked to change a directory's entries by one request at a time, and
-    /// what was checked of an entry before asking still holds when it is asked
-    fn lock_dirs(&self, first: u64, second: u64) -> DirLock<'_> {
-        let dirs = [first, second];
-        let mut locked = self.0.locked_dirs.lock();
-        while dirs.iter().any(|dir| locked.contains(dir)) {
-            self.0.dir_unlocked.wait(&mut locked);
-        }
-        locked.extend(dirs);
-        DirLock { fuse: self, dirs }
-    }
-
     /// Sends a request that is answered with an entry, recording a directory's parent, or the
     /// type of a node that is not a regular file
     fn call_for_entry(
@@ -506,7 +670,7 @@ impl Fuse {
         args: &[&[u8]],
     ) -> FuseResult<fuse_entry_out> {
         self.check_dir(dir)?;
-        let _lock = self.lock_dir(dir);
+        let _lock = self.lock_dir(dir)?;
         self.call_for_entry(opcode, dir, args)
     }
 
@@ -620,27 +784,42 @@ impl Fuse {
         self.make_entry(fuse_opcode::FUSE_MKNOD, dir, &[arg.as_bytes(), name, b"\0"])
     }
 
-    /// Makes `name` in `dir` another name of `nodeid`, which a directory cannot have
+    /// Makes `name` in `dir` another name of `nodeid`, which a directory cannot have. The node
+    /// is locked along with the directory: see `entry_node`
     pub(crate) fn link(&self, nodeid: u64, dir: u64, name: &[u8]) -> FuseResult<fuse_entry_out> {
         if self.is_dir(nodeid) {
             return Err(libc::EPERM);
         }
+        self.check_dir(dir)?;
+        let file = self.entry_node(nodeid, false)?;
+        let _lock = self.lock_dirs(&[dir], file.as_slice())?;
         let arg = fuse_link_in { oldnodeid: nodeid };
-        self.make_entry(fuse_opcode::FUSE_LINK, dir, &[arg.as_bytes(), name, b"\0"])
+        self.call_for_entry(fuse_opcode::FUSE_LINK, dir, &[arg.as_bytes(), name, b"\0"])
     }
 
     /// Removes the entry `name` of `dir`, if the caller may: see `check_sticky`. It is looked
-    /// up for that, and to tell a directory, which FUSE removes with RMDIR, from a file
+    /// up for that, and to tell a directory, which FUSE removes with RMDIR, from a file. Its
+    /// node is locked along with the directory: see `entry_node`
     pub(crate) fn remove(&self, dir: u64, name: &[u8]) -> FuseResult<()> {
         self.check_dir(dir)?;
-        let _lock = self.lock_dir(dir);
-        let entry = self.lookup(dir, name)?;
-        self.check_sticky(dir, &entry.attr)?;
-        let opcode = match entry.attr.mode & S_IFMT {
-            S_IFDIR => fuse_opcode::FUSE_RMDIR,
-            _ => fuse_opcode::FUSE_UNLINK,
-        };
-        self.call(opcode, dir, &[name, b"\0"]).map(drop)
+        // The entry's node as last looked up, to lock along with the directory
+        let mut entries = Vec::new();
+        loop {
+            let mut lock = self.lock_dirs(&[dir], &entries)?;
+            let entry = self.lookup(dir, name)?;
+            self.check_sticky(dir, &entry.attr)?;
+            let is_dir = entry.attr.mode & S_IFMT == S_IFDIR;
+            entries = Vec::from_iter(self.entry_node(entry.nodeid, is_dir)?);
+            if !lock.lock_also(&entries) {
+                continue;
+            }
+            let opcode = if is_dir {
+                fuse_opcode::FUSE_RMDIR
+            } else {
+                fuse_opcode::FUSE_UNLINK
+            };
+            return self.call(opcode, dir, &[name, b"\0"]).map(drop);
+        }
     }
 
     /// Renames `from` in `from_dir` to `to` in `to_dir`, once checked as the kernel checks
@@ -648,7 +827,8 @@ impl Fuse {
     /// itself or below, and what is renamed replaces only its like, a directory a directory and
     /// anything else anything but one. Two names of the same node are left as they are. A
     /// directory with the sticky bit lets its entries go only to those it should. A directory
-    /// moved to another one has its parent recorded anew, for ".."
+    /// moved to another one has its parent recorded anew, for "..". The node renamed, and one
+    /// replaced, are locked along with the directories: see `entry_node`
     pub(crate) fn rename(
         &self,
         from_dir: u64,
@@ -659,44 +839,55 @@ impl Fuse {
         self.check_dir(from_dir)?;
         self.check_dir(to_dir)?;
         let moves = from_dir != to_dir;
-        let _moving = moves.then(|| self.0.moving.lock());
-        let _lock = self.lock_dirs(from_dir, to_dir);
-        let source = self.lookup(from_dir, from)?;
-        let is_dir = |attr: &fuse_attr| attr.mode & S_IFMT == S_IFDIR;
-        let moved_dir = (moves && is_dir(&source.attr)).then_some(source.nodeid);
-        if moved_dir.is_some_and(|moved_dir| self.is_within(to_dir, moved_dir)) {
-            return Err(libc::EINVAL);
-        }
-        // What the rename would replace is removed by it
-        let replaced = match self.lookup(to_dir, to) {
-            Ok(replaced) => Some(replaced),
-            Err(libc::ENOENT) => None,
-            Err(errno) => return Err(errno),
-        };
-        if replaced
-            .as_ref()
-            .is_some_and(|replaced| replaced.nodeid == source.nodeid)
-        {
+        let _moving = moves.then(|| self.start_moving()).transpose()?;
+        // The nodes of the entries as last looked up, to lock along with the directories
+        let mut entries = Vec::new();
+        loop {
+            let mut lock = self.lock_dirs(&[from_dir, to_dir], &entries)?;
+            let source = self.lookup(from_dir, from)?;
+            let is_dir = |attr: &fuse_attr| attr.mode & S_IFMT == S_IFDIR;
+            let moved_dir = (moves && is_dir(&source.attr)).then_some(source.nodeid);
+            if moved_dir.is_some_and(|moved_dir| self.is_within(to_dir, moved_dir)) {
+                return Err(libc::EINVAL);
+            }
+            // What the rename would replace is removed by it
+            let replaced = match self.lookup(to_dir, to) {
+                Ok(replaced) => Some(replaced),
+                Err(libc::ENOENT) => None,
+                Err(errno) => return Err(errno),
+            };
+            if replaced
+                .as_ref()
+                .is_some_and(|replaced| replaced.nodeid == source.nodeid)
+            {
+                return Ok(());
+            }
+            self.check_sticky(from_dir, &source.attr)?;
+            if let Some(replaced) = &replaced {
+                match (is_dir(&source.attr), is_dir(&replaced.attr)) {
+                    (true, false) => return Err(libc::ENOTDIR),
+                    (false, true) => return Err(libc::EISDIR),
+                    _ => self.check_sticky(to_dir, &replaced.attr)?,
+                }
+            }
+            entries.clear();
+            for entry in std::iter::once(&source).chain(&replaced) {
+                entries.extend(self.entry_node(entry.nodeid, is_dir(&entry.attr))?);
+            }
+            if !lock.lock_also(&entries) {
+                continue;
+            }
+            let arg = fuse_rename_in { newdir: to_dir };
+            self.call(
+                fuse_opcode::FUSE_RENAME,
+                from_dir,
+                &[arg.as_bytes(), from, b"\0", to, b"\0"],
+            )?;
+            if let Some(moved_dir) = moved_dir {
+                self.0.parents.lock().insert(moved_dir, to_dir);
+            }
             return Ok(());
         }
-        self.check_sticky(from_dir, &source.attr)?;
-        if let Some(replaced) = replaced {
-            match (is_dir(&source.attr), is_dir(&replaced.attr)) {
-                (true, false) => return Err(libc::ENOTDIR),
-                (false, true) => return Err(libc::EISDIR),
-                _ => self.check_sticky(to_dir, &replaced.attr)?,
-            }
-        }
-        let arg = fuse_rename_in { newdir: to_dir };
-        self.call(
-            fuse_opcode::FUSE_RENAME,
-            from_dir,
-            &[arg.as_bytes(), from, b"\0", to, b"\0"],
-        )?;
-        if let Some(moved_dir) = moved_dir {
-            self.0.parents.lock().insert(moved_dir, to_dir);
-        }
-        Ok(())
     }
 
     /// The target of a symbolic link
@@ -716,10 +907,11 @@ impl Fuse {
         Ok(out.attr)
     }
 
-    /// Sets attributes. A change of owner, or of size by anyone but root, takes a file's
-    /// privileges away, unless it sets the mode itself, which is then the one the file is to
-    /// have
+    /// Sets attributes, with the node locked: see `lock_node`. A change of owner, or of size by
+    /// anyone but root, takes a file's privileges away, unless it sets the mode itself, which
+    /// is then the one the file is to have
     pub(crate) fn setattr(&self, nodeid: u64, mut arg: fuse_setattr_in) -> FuseResult<fuse_attr> {
+        let _lock = self.lock_node(nodeid)?;
         let valid = FattrFlags::from_bits_retain(arg.valid);
         let chown = valid.intersects(FattrFlags::FATTR_UID | FattrFlags::FATTR_GID);
         let truncate = valid.contains(FattrFlags::FATTR_SIZE) && self.caller().uid != 0;
@@ -897,14 +1089,13 @@ impl Fuse {
             open_flags: 0,
         };
         // Unlocked once answered: `mknod`, which may follow, locks the directory itself
-        let created = {
-            let _lock = self.lock_dir(dir);
+        let created = self.lock_dir(dir).and_then(|_lock| {
             self.call(
                 fuse_opcode::FUSE_CREATE,
                 dir,
                 &[arg.as_bytes(), name, b"\0"],
             )
-        };
+        });
         match created {
             Ok(reply) => {
                 let entry: fuse_entry_out = decode(&reply)?;
@@ -1000,14 +1191,20 @@ impl Fuse {
     }
 
     /// Closes the cached handles that went unused for `idle`. One written through and not synced
-    /// since is synced first: the COMMIT its client may yet send could no longer reach it
+    /// since is synced first: the COMMIT its client may yet send could no longer reach it. One
+    /// whose node a request has locked is left for a later round, rather than have the others
+    /// wait for that request, which may take its time
     pub(crate) fn release_idle(&self, idle: Duration) {
         // Cached until synced, so that a COMMIT that comes meanwhile still finds the handle, and
         // is not answered before the filesystem has synced through it
         for handle in self.0.handles.idle_dirty(idle) {
             let node = handle.node;
+            // Marked synced only once locked, so that one left for a later round is synced then
+            let Ok(_lock) = self.try_lock_node(node) else {
+                continue;
+            };
             handle.set_dirty(false);
-            if let Err(errno) = self.fsync_with(node, handle.file) {
+            if let Err(errno) = self.fsync_locked(node, handle.file) {
                 // Counted before the handle is let go, and a COMMIT can pass it by
                 self.0.writes_lost.fetch_add(1, Ordering::SeqCst);
                 log::warn!("Syncing node {node} before releasing its handle: errno {errno}");
@@ -1020,6 +1217,13 @@ impl Fuse {
         for EvictedHandle { node, file } in self.0.handles.evict_idle(idle) {
             self.close_file_no_wait(node, file);
         }
+    }
+
+    /// How many requests wait for a node to be unlocked, or for a rename to move its entry,
+    /// right now
+    #[cfg(test)]
+    pub(crate) fn lock_waiters(&self) -> usize {
+        self.0.locks.lock().waiting
     }
 
     /// How often a handle written through was let go although the filesystem failed to sync
@@ -1126,7 +1330,8 @@ impl Fuse {
         Ok((data, false))
     }
 
-    /// Writes all of `data` through `file`, splitting it to the session's `max_write`
+    /// Writes all of `data` through `file`, splitting it to the session's `max_write`, with the
+    /// node locked throughout, as for one write(2): see `lock_node`
     pub(crate) fn write_with(
         &self,
         nodeid: u64,
@@ -1137,7 +1342,9 @@ impl Fuse {
         let InitSettings {
             max_write,
             kill_priv,
+            ..
         } = self.init_settings()?;
+        let _lock = self.lock_node(nodeid)?;
         let write_flags = self.kill_priv_for_write(nodeid, kill_priv)?;
         let max_write = max_write as usize;
         let mut written = 0;
@@ -1159,8 +1366,18 @@ impl Fuse {
         Ok(())
     }
 
-    /// Syncs a file through `file`, as fsync(2) on a descriptor does
+    /// Syncs a file through `file`, as fsync(2) on a descriptor does, with the node locked: see
+    /// `lock_node`
     pub(crate) fn fsync_with(&self, nodeid: u64, file: OpenFile) -> FuseResult<()> {
+        if self.0.no_fsync.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let _lock = self.lock_node(nodeid)?;
+        self.fsync_locked(nodeid, file)
+    }
+
+    /// `fsync_with`, with the node locked by the caller
+    fn fsync_locked(&self, nodeid: u64, file: OpenFile) -> FuseResult<()> {
         if self.0.no_fsync.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -1225,7 +1442,8 @@ impl Fuse {
     /// Lists the directory from `cookie` on, while `accept` accepts each entry's name. Returns
     /// the entries, "." and ".." among them where the filesystem lists them, and whether they
     /// reach the end. The directory is opened for each listing, as NFS calls are stateless: a
-    /// filesystem's offsets must hold from one open to the next, as for any NFS export
+    /// filesystem's offsets must hold from one open to the next, as for any NFS export. It is
+    /// locked meanwhile: see `lock_node`
     pub(crate) fn read_dir(
         &self,
         dir: u64,
@@ -1233,6 +1451,7 @@ impl Fuse {
         mut accept: impl FnMut(&[u8]) -> bool,
     ) -> FuseResult<(Vec<DirEntry>, bool)> {
         self.check_dir(dir)?;
+        let _lock = self.lock_node(dir)?;
         let opened = match self.open(fuse_opcode::FUSE_OPENDIR, dir, libc::O_RDONLY) {
             Ok(opened) => Some(opened),
             // As the kernel does, carry on without opening
