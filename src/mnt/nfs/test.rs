@@ -120,8 +120,18 @@ pub(crate) struct Counters {
     /// Whether opens are answered two at a time, as two made at once may be: the first once
     /// the second has come, and with file handles that differ
     pub(crate) paired_opens: AtomicBool,
+    /// Whether opens are answered with a file handle for the node and access opened: see
+    /// `handle_by_access`
+    pub(crate) handles_by_access: AtomicBool,
+    /// Whether opens to both read and write are refused, as by a filesystem that opens a file
+    /// for one or the other
+    pub(crate) refuse_read_write: AtomicBool,
+    /// The file handle of each read and write
+    pub(crate) io_handles: Mutex<Vec<u64>>,
     /// Whether setlk is answered, by a filesystem that then has locks but not getlk
     pub(crate) setlk: AtomicBool,
+    /// The file handle and lock type of each setlk answered
+    pub(crate) setlks: Mutex<Vec<(u64, i32)>>,
     /// The owners whose locks setlk was asked to drop
     pub(crate) unlocked: Mutex<Vec<u64>>,
     /// Flushes yet to fail, as those of a filesystem that could not complete a write do
@@ -867,7 +877,9 @@ impl Filesystem for MemFs {
             libc::O_WRONLY => 0o200,
             _ => 0o600,
         };
-        if node.attr.perm & needed_bits != needed_bits {
+        let refused =
+            access == libc::O_RDWR && self.counters.refuse_read_write.load(Ordering::SeqCst);
+        if node.attr.perm & needed_bits != needed_bits || refused {
             reply.error(Errno::EACCES);
             return;
         }
@@ -876,7 +888,9 @@ impl Filesystem for MemFs {
             self.counters.write_opens.fetch_add(1, Ordering::SeqCst);
         }
         let flags = open_flags(node.direct, node.keep_cache);
-        if !self.counters.paired_opens.load(Ordering::SeqCst) {
+        if self.counters.handles_by_access.load(Ordering::SeqCst) {
+            reply.opened(FileHandle(handle_by_access(ino.0, access)), flags);
+        } else if !self.counters.paired_opens.load(Ordering::SeqCst) {
             reply.opened(FileHandle(ino.0), flags);
         } else if let Some(first) = self.first_open.lock().take() {
             first.opened(FileHandle(1), flags);
@@ -890,7 +904,7 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
@@ -898,6 +912,7 @@ impl Filesystem for MemFs {
         reply: ReplyData,
     ) {
         self.counters.reads.fetch_add(1, Ordering::SeqCst);
+        self.counters.io_handles.lock().push(fh.0);
         let nodes = self.nodes.lock();
         let node = &nodes[&ino.0];
         let data = &node.data;
@@ -921,7 +936,7 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         data: &[u8],
         write_flags: WriteFlags,
@@ -930,6 +945,7 @@ impl Filesystem for MemFs {
         reply: ReplyWrite,
     ) {
         self.counters.writes.fetch_add(1, Ordering::SeqCst);
+        self.counters.io_handles.lock().push(fh.0);
         self.counters
             .largest_write
             .fetch_max(data.len() as u64, Ordering::SeqCst);
@@ -988,7 +1004,7 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         lock_owner_id: LockOwner,
         _start: u64,
         _end: u64,
@@ -1001,6 +1017,7 @@ impl Filesystem for MemFs {
             reply.error(Errno::ENOSYS);
             return;
         }
+        self.counters.setlks.lock().push((fh.0, typ));
         let error = self.counters.setlk_error.load(Ordering::SeqCst);
         if error != 0 {
             return reply.error(Errno::from_i32(error));
@@ -1246,6 +1263,12 @@ fn open_flags(direct: bool, keep_cache: bool) -> FopenFlags {
         flags |= FopenFlags::FOPEN_KEEP_CACHE;
     }
     flags
+}
+
+/// The file handle that an open of `node` for `access`, O_RDONLY, O_WRONLY or O_RDWR, is
+/// answered with, with `Counters::handles_by_access`
+pub(crate) fn handle_by_access(node: u64, access: i32) -> u64 {
+    (node << 2) | access as u64
 }
 
 /// Not the usual 255, to tell it from a default
