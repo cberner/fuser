@@ -109,6 +109,10 @@ const S_ISGID: u32 = 0o2000;
 const S_ISVTX: u32 = 0o1000;
 const S_IXGRP: u32 = 0o0010;
 
+// The fcntl lock type that drops a lock, as FUSE carries it: c_short on macOS
+#[allow(clippy::unnecessary_cast)]
+const F_UNLCK: i32 = libc::F_UNLCK as i32;
+
 /// A FUSE error: the errno the filesystem replied with
 pub(crate) type FuseResult<T> = Result<T, i32>;
 
@@ -487,11 +491,24 @@ impl Fuse {
     }
 
     /// Sends one request and waits for its reply, returning what follows `fuse_out_header`.
-    /// Within a call its client has given up on, it is sent all the same, and is interrupted
-    /// only should the call be told so again while it waits: see `give_up`
+    /// Within a call its client has given up on, it is sent all the same, but interrupted from
+    /// the start, as the kernel interrupts a request made while a signal is pending: see
+    /// `give_up`. Not so with `call_whole`
     fn call(&self, opcode: fuse_opcode, nodeid: u64, args: &[&[u8]]) -> FuseResult<Vec<u8>> {
         self.call_numbered(opcode, nodeid, args)
             .map(|(_, reply)| reply)
+    }
+
+    /// `call`, for a request that the filesystem must see whole, as it drops a lock or flushes
+    /// a file: what an operation sends to undo or end what it did, as CLOSE does. It is never
+    /// interrupted, even within a call its client has given up on, so that a filesystem that
+    /// acts on interrupts leaves no lock behind, nor a file unflushed. Nor is a release, which
+    /// no call waits for
+    fn call_whole(&self, opcode: fuse_opcode, nodeid: u64, args: &[&[u8]]) -> FuseResult<Vec<u8>> {
+        let call = CALL.take();
+        let reply = self.call(opcode, nodeid, args);
+        CALL.set(call);
+        reply
     }
 
     /// `call`, returning also the request's `unique`: the session reads requests in the order
@@ -502,23 +519,29 @@ impl Fuse {
         nodeid: u64,
         args: &[&[u8]],
     ) -> FuseResult<(u64, Vec<u8>)> {
-        let submit = || {
+        let submit = |interrupted| {
             self.0
                 .transport
-                .submit(opcode, nodeid, self.caller(), args)
+                .submit_interrupted(opcode, nodeid, self.caller(), args, interrupted)
                 .map_err(|errno| errno as i32)
         };
-        // Sent though the call was given up on: what an operation begun must do, such as undo
-        // a lock it took, still reaches the filesystem. COMPOUND begins no more operations
+        // Sent though the call was given up on, as an operation begun finishes: COMPOUND
+        // begins no more operations
         let call = CALL.with_borrow(Clone::clone);
         let (unique, receiver) = match &call {
             Some(call) => {
                 let mut progress = call.0.lock();
-                let (unique, receiver) = submit()?;
+                // Interrupted from the start should the call have been given up on already,
+                // else by `give_up` should it be: under this lock either way, so that none is
+                // missed, nor any interrupted twice
+                let (unique, receiver) = submit(progress.given_up)?;
                 progress.waiting_for = Some(unique);
+                if progress.given_up {
+                    progress.interrupted = Some(unique);
+                }
                 (unique, receiver)
             }
-            None => submit()?,
+            None => submit(false)?,
         };
         // Dropped without a reply once the connection has closed
         let reply = receiver.recv().map_err(|_| libc::EIO);
@@ -530,10 +553,10 @@ impl Fuse {
 
     /// Notes that the client gave up on `call`, which then begins no more operations, and has
     /// the request it waits for interrupted, as the kernel does when the process waiting for
-    /// one is interrupted. Should it wait for a lock, or for a listing's handle, instead, it
-    /// stops: see `wait_while` and `ListingCache::take`. Told again, as it may be by the
-    /// request sent in its place, it has a request that the call sent since it was first told
-    /// interrupted, and none twice
+    /// one is interrupted, and each that it sends from then on: see `call`. Should it wait for
+    /// a lock, or for a listing's handle, instead, it stops: see `wait_while` and
+    /// `ListingCache::take`. Told again, as it may be by the request sent in its place, it
+    /// interrupts no request twice
     pub(crate) fn give_up(&self, call: &PendingCall) {
         let mut progress = call.0.lock();
         let told = std::mem::replace(&mut progress.given_up, true);
@@ -1504,13 +1527,13 @@ impl Fuse {
 
     /// Flushes a file that could be written through `file`, the first half of closing it.
     /// What the filesystem answers is how it reports a write it could not complete. One
-    /// without FLUSH is not asked again, as the kernel does
+    /// without FLUSH is not asked again, as the kernel does. Whole: see `call_whole`
     pub(crate) fn flush_file(&self, nodeid: u64, file: OpenFile) -> FuseResult<()> {
         if !file.writable() || self.0.no_flush.load(Ordering::Relaxed) {
             return Ok(());
         }
         let arg = flush_in(file);
-        match self.call(fuse_opcode::FUSE_FLUSH, nodeid, &[arg.as_bytes()]) {
+        match self.call_whole(fuse_opcode::FUSE_FLUSH, nodeid, &[arg.as_bytes()]) {
             Ok(_) => Ok(()),
             Err(libc::ENOSYS) => {
                 self.0.no_flush.store(true, Ordering::Relaxed);
@@ -1781,7 +1804,8 @@ impl Fuse {
         }
     }
 
-    /// Takes or drops (`lock_type` F_UNLCK) a POSIX lock on `start..=end`, without waiting
+    /// Takes or drops (`lock_type` F_UNLCK) a POSIX lock on `start..=end`, without waiting. A
+    /// lock is dropped whole: see `call_whole`
     pub(crate) fn setlk(
         &self,
         nodeid: u64,
@@ -1792,8 +1816,13 @@ impl Fuse {
         lock_type: i32,
     ) -> FuseResult<()> {
         let arg = lk_in(fh, owner, start, end, lock_type);
-        self.call(fuse_opcode::FUSE_SETLK, nodeid, &[arg.as_bytes()])
-            .map(drop)
+        let args = [arg.as_bytes()];
+        if lock_type == F_UNLCK {
+            self.call_whole(fuse_opcode::FUSE_SETLK, nodeid, &args)
+        } else {
+            self.call(fuse_opcode::FUSE_SETLK, nodeid, &args)
+        }
+        .map(drop)
     }
 
     /// The lock that would conflict with `lock_type` on `start..=end`; its type is F_UNLCK if none.
