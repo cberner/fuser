@@ -20,7 +20,9 @@ Breaking changes:
 
 New features:
 * Add the `experimental-macos-nfs` feature, which mounts via the macOS NFS client instead of
-  macFUSE (macOS 27 or later)
+  macFUSE (macOS 27 or later). macOS drops such a mount once it has gone five minutes without an
+  answer, as when its process has gone, losing writes not yet sent to the filesystem.
+  `MountOption::CUSTOM("deadtimeout=0")` keeps it until `umount -f`
 * Add `Filesystem::interrupt()` for `FUSE_INTERRUPT`. As in libfuse, an interrupt reaches the
   filesystem only once its request has been passed to its handler, and one answered `EAGAIN` is
   passed on again later
