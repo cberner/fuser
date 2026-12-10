@@ -376,11 +376,11 @@ impl Counters {
         }
     }
 
-    /// Waits for `count` syncs to be left until interrupted, failing should they not be within
-    /// 10 seconds
-    pub(crate) fn wait_for_interruptible_fsyncs(&self, count: usize) {
-        wait_until("syncs left until interrupted", || {
-            self.fsyncs_until_interrupted.lock().len() >= count
+    /// Waits for `count` syncs to have reached the filesystem, whether or not they were answered
+    /// since, failing should they not have within 10 seconds
+    pub(crate) fn wait_for_fsyncs(&self, count: u64) {
+        wait_until("syncs reached", || {
+            self.fsyncs.load(Ordering::SeqCst) >= count
         });
     }
     /// Waits for `count` directory listings to be held, failing should they not be within 10
@@ -1476,6 +1476,41 @@ fn a_call_given_up_on_still_sends_what_it_has_to() {
     within_call(call, || {
         assert_eq!(mounted.fuse.getattr(ROOT).unwrap().ino, ROOT);
     });
+    mounted.finish();
+}
+
+/// A request that a call sends once given up on is interrupted from the start, but not one that
+/// drops a lock or flushes a file, as an operation sends to undo or end what it did: the
+/// filesystem gets it whole, so that one that acts on interrupts leaves no lock behind
+#[test]
+fn a_call_given_up_on_drops_a_lock_and_flushes_a_file_uninterrupted() {
+    let mounted = mount();
+    mounted
+        .counters
+        .takes_interrupts
+        .store(true, Ordering::SeqCst);
+    mounted.counters.setlk.store(true, Ordering::SeqCst);
+    let (entry, opened) = mounted
+        .fuse
+        .create_open(ROOT, b"file", 0o644, true)
+        .unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    let call = Arc::new(PendingCall::default());
+    mounted.fuse.give_up(&call);
+    within_call(call.clone(), || {
+        mounted
+            .fuse
+            .setlk(node, file.fh, 1, 0, 10, F_UNLCK)
+            .unwrap();
+        mounted.fuse.flush_file(node, file).unwrap();
+    });
+    assert_eq!(*mounted.counters.setlks.lock(), [(file.fh, F_UNLCK)]);
+    assert_eq!(mounted.counters.flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(mounted.transport().interrupts_sent(), 0);
+    // While what else it sends is interrupted
+    within_call(call, || mounted.fuse.getattr(node)).unwrap();
+    assert_eq!(mounted.transport().interrupts_sent(), 1);
+    mounted.fuse.release_file(node, file);
     mounted.finish();
 }
 

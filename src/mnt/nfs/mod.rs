@@ -171,14 +171,18 @@
 //!   disconnect it. The client may still wait for the filesystem's answer: it finishes an
 //!   interrupted read itself, and closing the file waits for that. When the client gives up on a
 //!   request, and sends another in its place, the session is sent `FUSE_INTERRUPT` for the request
-//!   it is running, as by the kernel, which reaches `Filesystem::interrupt()` as with FUSE. The
-//!   call begins no more NFS operations: one begun finishes, with what it sends to undo a change,
-//!   and a file it opened is closed again, as the client never learns of the open. One waiting for
-//!   a node that another request has locked, or for its turn to move an entry to another directory,
-//!   stops waiting, and fails. The server learns that a request was given up on only from the next
-//!   request on its slot, which after an interrupt has the next sequence id: all this as soon as it
-//!   reads that, even while every thread is taken. A request given up on while it waits its turn is
-//!   then not run at all; until then, it runs when its turn comes, as one already begun finishes.
+//!   it is running, as by the kernel, which reaches `Filesystem::interrupt()` as with FUSE: only
+//!   once the session has read that request, and not once it has answered it. The call begins no
+//!   more NFS operations: one begun finishes, with what it sends to undo a change, and a file it
+//!   opened is closed again, as the client never learns of the open. The requests that it sends
+//!   from then on are interrupted likewise, as the kernel interrupts those made while a signal is
+//!   pending. None that drops a lock, or flushes or releases a file, is interrupted: the filesystem
+//!   gets those whole. One waiting for a node that another request has locked, or for its turn to
+//!   move an entry to another directory, stops waiting, and fails. The server learns that a request
+//!   was given up on only from the next request on its slot, which after an interrupt has the next
+//!   sequence id: all this as soon as it reads that, even while every thread is taken. A request
+//!   given up on while it waits its turn is then not run at all; until then, it runs when its turn
+//!   comes, as one already begun finishes.
 //!   No more than 16 requests run at once, those waiting among them, so should the filesystem hold
 //!   up that many, or one that the others wait for, the mount stalls until it answers, or until the
 //!   client gives up on those waiting. The client can still renew its lease meanwhile, which is

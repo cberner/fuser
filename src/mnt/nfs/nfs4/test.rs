@@ -3233,11 +3233,12 @@ fn an_open_given_up_on_is_closed_though_answered_while_its_slot_is_its_own() {
 }
 
 /// A FILE_SYNC write is told that its client gave it up as its slot's next request is read,
-/// while the filesystem holds its FUSE_WRITE, which the filesystem answers all the same, as it
-/// may. The FSYNC sent then, which it holds until interrupted, is interrupted once the next
-/// request takes the slot, which tells the write again: so the write ends
+/// and again as that takes the slot, while the filesystem holds its FUSE_WRITE, which the
+/// filesystem answers all the same, as it may. The FSYNC sent then, which the filesystem holds
+/// until interrupted, is interrupted from the start, its call having been given up on: so the
+/// write ends. No request is interrupted twice
 #[test]
-fn a_request_sent_since_its_call_was_told_is_interrupted_as_the_next_takes_the_slot() {
+fn a_request_sent_once_its_call_was_told_is_interrupted_from_the_start() {
     let mut harness = start(false);
     harness.start_session();
     let file = harness.make_file("file", 0o644);
@@ -3261,24 +3262,26 @@ fn a_request_sent_since_its_call_was_told_is_interrupted_as_the_next_takes_the_s
     let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
     let (call, arrival) = harness.read_now(&next);
     let when_read = interrupts(&harness);
+    let reply = answer_read(&harness.nfs, &call, arrival);
     counters.hold_writes.store(false, Ordering::SeqCst);
     counters.answer_held_writes();
-    counters.wait_for_interruptible_fsyncs(1);
-    let reply = answer_read(&harness.nfs, &call, arrival);
-    let when_taken = interrupts(&harness);
+    // Its interrupt is queued as the session reads it, before it reaches the filesystem
+    counters.wait_for_fsyncs(1);
+    let when_synced = interrupts(&harness);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !writing.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     let ended = writing.is_finished();
+    let at_end = interrupts(&harness);
     // Should it not have been interrupted
     for (_, reply) in counters.fsyncs_until_interrupted.lock().drain(..) {
         reply.error(Errno::EINTR);
     }
     let written = compound_result(&ops, &writing.join().unwrap()).0;
     assert_eq!(compound_result(&next, &reply).0, 0);
-    assert!(ended, "the FSYNC sent since was not interrupted");
-    assert_eq!((when_read, when_taken), (1, 2));
+    assert!(ended, "the FSYNC sent once told was not interrupted");
+    assert_eq!((when_read, when_synced, at_end), (1, 2, 2));
     assert_ne!(written, 0);
     harness.finish();
 }
