@@ -26,6 +26,10 @@ use super::fuse::Fuse;
 use super::fuse::OpenFile;
 use super::fuse::PendingCall;
 use super::fuse::ROOT;
+use super::fuse::S_IFDIR;
+use super::fuse::S_IFIFO;
+use super::fuse::S_IFLNK;
+use super::fuse::S_IFMT;
 use super::fuse::S_IFREG;
 use super::fuse::as_caller;
 use super::fuse::within_call;
@@ -124,6 +128,8 @@ pub(crate) struct Counters {
     pub(crate) setattrs: AtomicU64,
     /// The renames, links and removals that came
     pub(crate) name_changes: AtomicU64,
+    /// The links of a directory that came, which the kernel never asks for
+    pub(crate) dir_links: AtomicU64,
     /// Whether `access`, `flush` and `create` are answered as by a filesystem without them
     pub(crate) no_access: AtomicBool,
     pub(crate) no_flush: AtomicBool,
@@ -184,6 +190,10 @@ pub(crate) struct Counters {
     pub(crate) held_name: Mutex<Option<OsString>>,
     /// The lookup left unanswered, with what it is to be answered with
     pub(crate) held_lookup: Mutex<Option<(ReplyEntry, Result<FileAttr, Errno>)>>,
+    /// The node whose next getattr is left unanswered likewise, until `answer_held_getattr`
+    pub(crate) held_getattr_node: Mutex<Option<u64>>,
+    /// The getattr left unanswered, with the attributes the node had when asked
+    pub(crate) held_getattr: Mutex<Option<(ReplyAttr, FileAttr)>>,
     /// Whether flushes are left unanswered likewise, until `answer_held_flushes`
     pub(crate) hold_flushes: AtomicBool,
     pub(crate) held_flushes: Mutex<Vec<ReplyEmpty>>,
@@ -196,6 +206,16 @@ pub(crate) struct Counters {
     pub(crate) open_when_destroyed: AtomicU64,
     /// And the directory handles
     pub(crate) open_dirs_when_destroyed: AtomicU64,
+    /// Whether the id of a node removed goes to the next node made, the last removed first, as
+    /// by a filesystem that frees ids as it removes nodes rather than once they are forgotten
+    pub(crate) reuse_ids: AtomicBool,
+    /// A node, and the type it has once its attributes are next asked for or changed, as when
+    /// another program replaces a passthrough's file with one of another type, which the
+    /// backing filesystem gives the same inode number
+    pub(crate) retyped: Mutex<Option<(u64, FileType)>>,
+    /// The type of the nodes made, and that links are answered with, in place of the one
+    /// asked for, as a filesystem gone wrong might have
+    pub(crate) created_kind: Mutex<Option<FileType>>,
 }
 
 impl Counters {
@@ -222,6 +242,18 @@ impl Counters {
         answer_lookup(reply, found);
     }
 
+    /// Waits for the getattr of `held_getattr_node` to be held, failing should none be within 10
+    /// seconds
+    pub(crate) fn wait_for_held_getattr(&self) {
+        wait_until("a getattr held", || self.held_getattr.lock().is_some());
+    }
+
+    /// Answers the getattr held
+    pub(crate) fn answer_held_getattr(&self) {
+        let (reply, attr) = self.held_getattr.lock().take().expect("a getattr held");
+        reply.attr(&TTL, &attr);
+    }
+
     /// Waits for `count` flushes to be held, failing should they not be within 10 seconds
     pub(crate) fn wait_for_held_flushes(&self, count: usize) {
         wait_until("flushes held", || self.held_flushes.lock().len() >= count);
@@ -241,6 +273,7 @@ impl Counters {
     /// the other under a lock that this takes too, so none is held once this is done
     pub(crate) fn let_held_go(&self) {
         *self.held_name.lock() = None;
+        *self.held_getattr_node.lock() = None;
         self.hold_reads.store(false, Ordering::SeqCst);
         self.hold_flushes.store(false, Ordering::SeqCst);
         self.hold_writes.store(false, Ordering::SeqCst);
@@ -250,6 +283,10 @@ impl Counters {
         let lookup = self.held_lookup.lock().take();
         if let Some((reply, found)) = lookup {
             answer_lookup(reply, found);
+        }
+        let getattr = self.held_getattr.lock().take();
+        if let Some((reply, attr)) = getattr {
+            reply.attr(&TTL, &attr);
         }
         self.answer_held_reads();
         self.answer_held_flushes();
@@ -349,6 +386,9 @@ pub(crate) struct MemFs {
     /// What each directory open now held when it was opened, by its handle: see
     /// `Counters::snapshot_listings`
     snapshots: Mutex<HashMap<u64, Vec<Entry>>>,
+    /// The ids of the nodes removed while `Counters::reuse_ids` is set, which the next nodes
+    /// made are given
+    free_ids: Mutex<Vec<u64>>,
 }
 
 /// A directory's entry, as listed: its node, type and name
@@ -364,6 +404,7 @@ impl MemFs {
             first_open: Mutex::default(),
             last_dir_handle: AtomicU64::new(0),
             snapshots: Mutex::default(),
+            free_ids: Mutex::default(),
         };
         let root = fs.node(1, 1, FileType::Directory, 0o755);
         fs.nodes.lock().insert(1, root);
@@ -438,7 +479,9 @@ impl MemFs {
         if dir.children.contains_key(name) {
             return Err(Errno::EEXIST);
         }
-        let ino = self.next_ino.fetch_add(1, Ordering::SeqCst);
+        let reused = self.free_ids.lock().pop();
+        let ino = reused.unwrap_or_else(|| self.next_ino.fetch_add(1, Ordering::SeqCst));
+        let kind = self.counters.created_kind.lock().unwrap_or(kind);
         let mut node = self.node(ino, parent, kind, perm);
         node.direct = name.as_bytes().starts_with(b"direct");
         node.keep_cache = name.as_bytes().starts_with(b"cached");
@@ -466,7 +509,28 @@ impl MemFs {
             _ => {}
         }
         nodes.get_mut(&parent).unwrap().children.remove(name);
+        if self.counters.reuse_ids.load(Ordering::SeqCst) {
+            let node = nodes.get_mut(&ino).unwrap();
+            if dir || node.attr.nlink <= 1 {
+                nodes.remove(&ino);
+                self.free_ids.lock().push(ino);
+            } else {
+                node.attr.nlink -= 1;
+            }
+        }
         Ok(())
+    }
+
+    /// Gives a node the type that the test has it take: see `Counters::retyped`
+    fn retype(&self, node: &mut Node) {
+        let retyped = self
+            .counters
+            .retyped
+            .lock()
+            .take_if(|(ino, _)| *ino == node.attr.ino.0);
+        if let Some((_, kind)) = retyped {
+            node.attr.kind = kind;
+        }
     }
 
     /// What a directory holds, "." and ".." first, in the order it is listed
@@ -540,8 +604,18 @@ impl Filesystem for MemFs {
         if error != 0 {
             return reply.error(Errno::from_i32(error));
         }
-        match self.nodes.lock().get(&ino.0) {
-            Some(node) => reply.attr(&TTL, &self.checked_size(node.attr)),
+        match self.nodes.lock().get_mut(&ino.0) {
+            Some(node) => {
+                self.retype(node);
+                let attr = self.checked_size(node.attr);
+                let mut held_node = self.counters.held_getattr_node.lock();
+                if *held_node == Some(ino.0) {
+                    *held_node = None;
+                    *self.counters.held_getattr.lock() = Some((reply, attr));
+                } else {
+                    reply.attr(&TTL, &attr);
+                }
+            }
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -588,6 +662,7 @@ impl Filesystem for MemFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        self.retype(node);
         let time = |given: TimeOrNow| match given {
             TimeOrNow::SpecificTime(at) => at,
             TimeOrNow::Now => SystemTime::now(),
@@ -987,17 +1062,13 @@ impl Filesystem for MemFs {
         if self.counters.no_create.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
         }
-        match self.add(
-            parent.0,
-            name,
-            FileType::RegularFile,
-            (mode & 0o7777) as u16,
-        ) {
+        let perm = (mode & 0o7777) as u16;
+        match self.add(parent.0, name, FileType::RegularFile, perm) {
             Ok(attr) => {
                 self.counters.open.fetch_add(1, Ordering::SeqCst);
                 reply.created(
                     &TTL,
-                    &attr,
+                    &self.entry_attr(attr),
                     Generation(0),
                     FileHandle(attr.ino.0),
                     open_flags(
@@ -1024,8 +1095,12 @@ impl Filesystem for MemFs {
             return reply.error(Errno::EEXIST);
         }
         let node = nodes.get_mut(&ino.0).unwrap();
+        if node.attr.kind == FileType::Directory {
+            self.counters.dir_links.fetch_add(1, Ordering::SeqCst);
+        }
         node.attr.nlink += 1;
-        let attr = node.attr;
+        let mut attr = node.attr;
+        attr.kind = self.counters.created_kind.lock().unwrap_or(attr.kind);
         nodes
             .get_mut(&newparent.0)
             .unwrap()
@@ -1291,6 +1366,284 @@ fn names_and_attributes() {
     assert_eq!(fuse.access(fifo.nodeid, libc::R_OK), Ok(true));
     assert_eq!(fuse.access(fifo.nodeid, libc::W_OK), Ok(false));
     assert_eq!(fuse.statfs(ROOT).unwrap().namelen, NAME_MAX);
+    mounted.finish();
+}
+
+/// A filesystem may give a removed node's id to a new node of another type, as one that frees
+/// ids as it removes nodes does: the id is then taken for the new node, of the type its entry
+/// gave, as the kernel takes it
+#[test]
+fn a_reused_node_id_is_of_the_type_last_answered() {
+    let mounted = mount();
+    mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+    let fuse = &mounted.fuse;
+    // A directory's, given to a regular file that CREATE makes: one that has no entries and
+    // no "..", and may have another name
+    let id = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    fuse.remove(ROOT, b"dir").unwrap();
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
+    assert_eq!(entry.nodeid, id);
+    assert_eq!(fuse.file_type(id), S_IFREG);
+    assert_eq!(fuse.lookup(id, b"x").unwrap_err(), libc::ENOTDIR);
+    assert_eq!(fuse.parent(id).unwrap_err(), libc::ENOTDIR);
+    fuse.link(id, ROOT, b"other").unwrap();
+    // Then to a symlink, and to a directory in another one
+    for name in [&b"file"[..], b"other"] {
+        fuse.remove(ROOT, name).unwrap();
+    }
+    assert_eq!(fuse.symlink(ROOT, b"link", b"target").unwrap().nodeid, id);
+    assert_eq!(fuse.file_type(id), S_IFLNK);
+    let parent = fuse.mkdir(ROOT, b"parent", 0o755).unwrap().nodeid;
+    fuse.remove(ROOT, b"link").unwrap();
+    assert_eq!(fuse.mkdir(parent, b"dir", 0o755).unwrap().nodeid, id);
+    assert_eq!(fuse.parent(id), Ok(parent));
+    // A FIFO's, given to a regular file that MKNOD makes
+    let fifo = fuse.mknod(ROOT, b"fifo", S_IFIFO | 0o644, 0).unwrap();
+    fuse.remove(ROOT, b"fifo").unwrap();
+    let made = fuse.mknod(ROOT, b"made", S_IFREG | 0o644, 0).unwrap();
+    assert_eq!(made.nodeid, fifo.nodeid);
+    assert_eq!(fuse.file_type(made.nodeid), S_IFREG);
+    mounted.finish();
+}
+
+/// A node is of the type its attributes last said, as when another program replaces a
+/// passthrough's file with one of another type that has the same inode number
+#[test]
+fn a_node_is_of_the_type_its_attributes_last_said() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    let id = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    *mounted.counters.retyped.lock() = Some((id, FileType::RegularFile));
+    assert_eq!(fuse.getattr(id).unwrap().mode & S_IFMT, S_IFREG);
+    assert_eq!(fuse.file_type(id), S_IFREG);
+    assert_eq!(fuse.lookup(id, b"x").unwrap_err(), libc::ENOTDIR);
+    // And a directory again, once its attributes are changed: one whose ".." is not known, as
+    // its handle was a file's
+    *mounted.counters.retyped.lock() = Some((id, FileType::Directory));
+    let mut arg = fuse_setattr_in::new_zeroed();
+    arg.valid = FattrFlags::FATTR_MODE.bits();
+    arg.mode = 0o750;
+    assert_eq!(fuse.setattr(id, arg).unwrap().mode & S_IFMT, S_IFDIR);
+    assert!(fuse.is_dir(id));
+    assert_eq!(fuse.parent(id).unwrap_err(), libc::ENOENT);
+    mounted.finish();
+}
+
+/// A request for what a node is: a LOOKUP of its name, or a GETATTR
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    Lookup,
+    Getattr,
+}
+
+/// Asks what `name` in `dir` is, as `asked`, and has the filesystem answer once `meanwhile` is
+/// done, with what it had when asked, as one that answers on several threads may. Returns what
+/// `meanwhile` did
+fn answered_late<T: Send>(
+    mounted: &TestMount,
+    asked: Asked,
+    dir: u64,
+    name: &str,
+    meanwhile: impl FnOnce() -> Result<T, i32> + Send,
+) -> T {
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let node = fuse.lookup(dir, name.as_bytes()).unwrap().nodeid;
+    match asked {
+        Asked::Lookup => *counters.held_name.lock() = Some(name.into()),
+        Asked::Getattr => *counters.held_getattr_node.lock() = Some(node),
+    }
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| match asked {
+            Asked::Lookup => fuse.lookup(dir, name.as_bytes()).map(|entry| entry.attr),
+            Asked::Getattr => fuse.getattr(node),
+        });
+        match asked {
+            Asked::Lookup => counters.wait_for_held_lookup(),
+            Asked::Getattr => counters.wait_for_held_getattr(),
+        }
+        let done = meanwhile();
+        match asked {
+            Asked::Lookup => counters.answer_held_lookup(),
+            Asked::Getattr => counters.answer_held_getattr(),
+        }
+        assert_eq!(asking.join().unwrap().unwrap().ino, node);
+        done.unwrap()
+    })
+}
+
+/// What the filesystem answered of a node before the node was removed, noted only once its id
+/// was given to a directory, is not taken over what made the directory: the request was sent
+/// before. The directory stays one, in the directory it was made in
+#[test]
+fn a_late_answer_does_not_undo_a_directory_given_the_id() {
+    for asked in [Asked::Lookup, Asked::Getattr] {
+        let mounted = mount();
+        mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+        let fuse = &mounted.fuse;
+        let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+        let file = fuse.mknod(a, b"file", S_IFREG | 0o644, 0).unwrap().nodeid;
+        let dir = answered_late(&mounted, asked, a, "file", || {
+            fuse.remove(a, b"file")?;
+            fuse.mkdir(a, b"dir", 0o755)
+        });
+        let dir = dir.nodeid;
+        assert_eq!(dir, file, "{asked:?}");
+        assert!(fuse.is_dir(dir), "{asked:?}");
+        assert_eq!(fuse.parent(dir), Ok(a), "{asked:?}");
+        // So "a" is not moved below itself
+        let below = fuse.mkdir(dir, b"below", 0o755).unwrap().nodeid;
+        let moved = fuse.rename(ROOT, b"a", below, b"a");
+        assert_eq!(moved.unwrap_err(), libc::EINVAL, "{asked:?}");
+        mounted.finish();
+    }
+}
+
+/// Nor is what it answered of a directory before the directory was removed taken over the
+/// regular file given its id
+#[test]
+fn a_late_answer_does_not_undo_a_file_given_the_id() {
+    for asked in [Asked::Lookup, Asked::Getattr] {
+        let mounted = mount();
+        mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+        let fuse = &mounted.fuse;
+        let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+        let (entry, opened) = answered_late(&mounted, asked, ROOT, "dir", || {
+            fuse.remove(ROOT, b"dir")?;
+            fuse.create_open(ROOT, b"file", 0o644, true)
+        });
+        fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
+        assert_eq!(entry.nodeid, dir, "{asked:?}");
+        assert_eq!(fuse.file_type(dir), S_IFREG, "{asked:?}");
+        let made = fuse.mkdir(dir, b"x", 0o755);
+        assert_eq!(made.unwrap_err(), libc::ENOTDIR, "{asked:?}");
+        mounted.finish();
+    }
+}
+
+/// Nor is what it answered of a directory before the directory was moved taken over the move
+#[test]
+fn a_late_answer_does_not_undo_a_move() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    let from = fuse.mkdir(ROOT, b"from", 0o755).unwrap().nodeid;
+    let to = fuse.mkdir(ROOT, b"to", 0o755).unwrap().nodeid;
+    let dir = fuse.mkdir(from, b"dir", 0o755).unwrap().nodeid;
+    answered_late(&mounted, Asked::Lookup, from, "dir", || {
+        fuse.rename(from, b"dir", to, b"dir")
+    });
+    assert_eq!(fuse.parent(dir), Ok(to));
+    // So "to" is not moved below itself
+    let moved = fuse.rename(ROOT, b"to", dir, b"to");
+    assert_eq!(moved.unwrap_err(), libc::EINVAL);
+    mounted.finish();
+}
+
+/// Nor is the type that a file had before a LINK of it waited for its locks taken: should the
+/// file be removed meanwhile, and its id given to a directory, the filesystem is not asked to
+/// link the directory, as the kernel never asks. A node of another type given the id is linked,
+/// as the file's handle reaches it
+#[test]
+fn a_link_that_waits_does_not_link_a_directory_given_the_id() {
+    for file_type in [S_IFDIR, S_IFIFO] {
+        let mounted = mount();
+        mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+        let fuse = &mounted.fuse;
+        let [a, b] = ["a", "b"].map(|name| {
+            let made = fuse.mkdir(ROOT, name.as_bytes(), 0o755);
+            made.unwrap().nodeid
+        });
+        let file = fuse.mknod(ROOT, b"file", S_IFREG | 0o644, 0).unwrap();
+        fuse.mknod(a, b"held", S_IFREG | 0o644, 0).unwrap();
+        // A removal in "a", whose lookup the filesystem takes its time over: the LINK into "a"
+        // waits for it
+        let counters = &mounted.counters;
+        *counters.held_name.lock() = Some("held".into());
+        let (made, linked) = std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            let removing = scope.spawn(|| fuse.remove(a, b"held"));
+            counters.wait_for_held_lookup();
+            let linking = scope.spawn(|| fuse.link(file.nodeid, a, b"link"));
+            wait_until("the LINK waiting for the lock of its directory", || {
+                fuse.lock_waiters() == 1
+            });
+            let made = fuse.remove(ROOT, b"file").and_then(|()| match file_type {
+                S_IFDIR => fuse.mkdir(b, b"made", 0o755),
+                _ => fuse.mknod(b, b"made", file_type | 0o644, 0),
+            });
+            counters.answer_held_lookup();
+            removing.join().unwrap().unwrap();
+            (made, linking.join().unwrap())
+        });
+        assert_eq!(made.unwrap().nodeid, file.nodeid, "{file_type:o}");
+        let linked = linked.map(|entry| entry.attr.mode & S_IFMT);
+        let expected = if file_type == S_IFDIR {
+            Err(libc::EPERM)
+        } else {
+            Ok(file_type)
+        };
+        assert_eq!(linked, expected, "{file_type:o}");
+        let dir_links = mounted.counters.dir_links.load(Ordering::SeqCst);
+        assert_eq!(dir_links, 0, "{file_type:o}");
+        mounted.finish();
+    }
+}
+
+/// The same without any answer held: what the filesystem answers to GETATTRs of a file, sent
+/// all the while on other threads as the file is removed and a directory given its id, is not
+/// taken over the directory
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn answers_racing_a_directory_given_the_id_are_not_taken_over_it() {
+    // Answered on several threads, which answer in any order
+    let config = Config {
+        n_threads: Some(4),
+        ..Config::default()
+    };
+    let mounted = mount_session(InitFlags::empty(), SessionACL::Owner, config);
+    mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+    let fuse = &mounted.fuse;
+    let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+    for _ in 0..200 {
+        let file = fuse.mknod(a, b"file", S_IFREG | 0o644, 0).unwrap().nodeid;
+        let made = AtomicBool::new(false);
+        let dir = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !made.load(Ordering::SeqCst) {
+                        let _ = fuse.getattr(file);
+                    }
+                });
+            }
+            let removed = fuse.remove(a, b"file");
+            let dir = removed.and_then(|()| fuse.mkdir(a, b"dir", 0o755));
+            made.store(true, Ordering::SeqCst);
+            dir
+        });
+        assert_eq!(dir.unwrap().nodeid, file);
+        assert_eq!(fuse.parent(file), Ok(a));
+        fuse.remove(a, b"dir").unwrap();
+    }
+    mounted.finish();
+}
+
+/// A directory whose parent is not known may be below any other: none is moved into it
+#[test]
+fn a_directory_is_not_moved_where_it_may_be_below_itself() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+    // A FIFO in "a" that becomes a directory, known by its attributes alone
+    let node = fuse.mknod(a, b"node", S_IFIFO | 0o644, 0).unwrap().nodeid;
+    *mounted.counters.retyped.lock() = Some((node, FileType::Directory));
+    assert_eq!(fuse.getattr(node).unwrap().mode & S_IFMT, S_IFDIR);
+    assert_eq!(fuse.parent(node).unwrap_err(), libc::ENOENT);
+    let below = fuse.mkdir(node, b"below", 0o755).unwrap().nodeid;
+    let moved = fuse.rename(ROOT, b"a", below, b"a");
+    assert_eq!(moved.unwrap_err(), libc::EINVAL);
+    // Into one whose parents are known up to the root, it is moved
+    let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
+    fuse.rename(ROOT, b"a", other, b"a").unwrap();
     mounted.finish();
 }
 
@@ -2242,6 +2595,7 @@ fn answers_the_kernel_would_not_take_are_errors() {
     let mounted = mount();
     let fuse = &mounted.fuse;
     fuse.mkdir(ROOT, b"dir", 0o755).unwrap();
+    let fifo = fuse.mknod(ROOT, b"fifo", S_IFIFO | 0o644, 0).unwrap();
     // An entry is not the root, which has no name. Only a lookup's may be of no node, which
     // says that the name is not there
     for (node, looked_up) in [(0, libc::ENOENT), (ROOT, libc::EIO)] {
@@ -2252,8 +2606,14 @@ fn answers_the_kernel_would_not_take_are_errors() {
             fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap_err(),
             libc::EIO
         );
+        // Nor CREATE's: the handle it opened is released, though the kernel leaves it open
+        let name = format!("created{node}");
+        let created = fuse.create_open(ROOT, name.as_bytes(), 0o644, true);
+        assert_eq!(created.unwrap_err(), libc::EIO);
     }
     *mounted.counters.entry_node.lock() = None;
+    await_releases(fuse);
+    assert_eq!(mounted.open_handles(), 0);
     assert!(fuse.lookup(ROOT, b"dir").is_ok());
     // An error is an errno: no other number is passed on as one
     for (error, expected) in [
@@ -2278,6 +2638,30 @@ fn answers_the_kernel_would_not_take_are_errors() {
     assert!(fuse.read_dir(ROOT, 0, |_| true).is_ok());
     fuse.mkdir(ROOT, b"a/b", 0o755).unwrap();
     assert_eq!(fuse.read_dir(ROOT, 0, |_| true).unwrap_err(), libc::EIO);
+    // What CREATE makes is a regular file. The handle it opened with anything else is
+    // released, though the kernel leaves it open
+    *mounted.counters.created_kind.lock() = Some(FileType::Directory);
+    let created = fuse.create_open(ROOT, b"made", 0o644, true);
+    assert_eq!(created.unwrap_err(), libc::EIO);
+    await_releases(fuse);
+    assert_eq!(mounted.open_handles(), 0);
+    // Nor is the node that MKNOD, SYMLINK, LINK or MKDIR answered with of another type than
+    // they make, which the kernel fails likewise: so is OPEN's create, where the filesystem has
+    // no CREATE
+    mounted.counters.no_create.store(true, Ordering::SeqCst);
+    let made = [
+        fuse.mknod(ROOT, b"made-fifo", S_IFIFO | 0o644, 0),
+        fuse.symlink(ROOT, b"made-symlink", b"target"),
+        fuse.link(fifo.nodeid, ROOT, b"made-link"),
+        fuse.create_open(ROOT, b"made-file", 0o644, true)
+            .map(|(entry, _)| entry),
+    ];
+    for (index, made) in made.into_iter().enumerate() {
+        assert_eq!(made.unwrap_err(), libc::EIO, "{index}");
+    }
+    *mounted.counters.created_kind.lock() = Some(FileType::RegularFile);
+    let made = fuse.mkdir(ROOT, b"made-dir", 0o755);
+    assert_eq!(made.unwrap_err(), libc::EIO);
     mounted.finish();
 }
 

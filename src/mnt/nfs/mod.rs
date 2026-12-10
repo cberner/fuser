@@ -77,9 +77,11 @@
 //!   reply ends before the last `readdir` reply read for it, as when its entries take long to
 //!   look up. A directory handle that can only read on fails there.
 //! - No extended attributes. Of notifications, only what they invalidate: see below.
-//! - Node ids are never forgotten. NFS has no counterpart to `FUSE_FORGET`, and a file handle
-//!   is only a node id: were it forgotten, the filesystem could give the id to a new file,
-//!   which a client holding the old handle would then reach.
+//! - Node ids are never forgotten: NFS has no counterpart to `FUSE_FORGET`. A filesystem may
+//!   still give a removed node's id to a new node, as one that frees ids as it removes nodes
+//!   does: the id is then taken for a node of the type that the filesystem answered to the
+//!   request sent last, as the kernel takes it. A file handle is only a node id, though, without
+//!   its generation: a client that still holds the removed node's handle reaches the new node.
 //!
 //! The client is an NFS client, which caches and waits by its own rules:
 //! - Attributes are cached for a second (`actimeo=1`), whatever the filesystem's replies say

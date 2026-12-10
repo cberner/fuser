@@ -1855,6 +1855,108 @@ fn data_locks_and_targets_are_asked_of_their_kind_only() {
     harness.finish();
 }
 
+/// A filesystem may give a removed node's id to a new node of another type: the id is then
+/// served as the new node, of the type the filesystem answered to the request sent last
+#[test]
+fn a_reused_node_id_is_served_as_its_new_type() {
+    let mut harness = start(false);
+    harness.counters.reuse_ids.store(true, Ordering::SeqCst);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    // A directory's, given to a regular file: one with data, locks, a size and other names,
+    // and no entries
+    let dir = harness.make_dir(&root, "dir", 0o755);
+    harness.ok(&remove_ops(&root, b"dir"));
+    let create = open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"file"));
+    let (status, stateid) = harness.open(&root, create);
+    assert_eq!(status, 0);
+    let file = harness.lookup(&root, "file");
+    assert_eq!(file, dir);
+    let on = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+        out.put_u32(0);
+        out.put_opaque(b"data");
+    });
+    let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(10));
+    let lock = lock_args(&stateid, clientid, b"locker", 0, 1);
+    let truncate = setattr_args(FATTR4_SIZE, &0u64.to_be_bytes());
+    for (op, args) in [
+        (OP_WRITE, write),
+        (OP_READ, read),
+        (OP_COMMIT, commit_args()),
+        (OP_LOCK, lock),
+        (OP_SETATTR, truncate),
+    ] {
+        assert_eq!(harness.status(&on(op, args)), 0, "operation {op}");
+    }
+    let mut link = saved_and_current(&file, &root);
+    link.push((OP_LINK, opaque_args(b"other")));
+    harness.ok(&link);
+    let list = readdir_args(0, 4096, &[FATTR4_TYPE]);
+    assert_eq!(harness.status(&on(OP_LOOKUP, opaque_args(b"x"))), NOTDIR);
+    assert_eq!(harness.status(&on(OP_READDIR, list)), NOTDIR);
+    harness.ok(&on(OP_CLOSE, close_args(&stateid)));
+    // Then to a symlink, whose target is read
+    for name in [&b"file"[..], b"other"] {
+        harness.ok(&remove_ops(&root, name));
+    }
+    let symlink = create_args(NF4LNK, &opaque_args(b"target"), b"link", None);
+    let link = harness.current_handle(&[(OP_PUTFH, opaque_args(&root)), (OP_CREATE, symlink)]);
+    assert_eq!(link, dir);
+    let target = harness.ok(&[(OP_PUTFH, opaque_args(&link)), (OP_READLINK, Vec::new())]);
+    assert_eq!(Reader::new(&target).opaque(), Ok(&b"target"[..]));
+    harness.finish();
+}
+
+/// What the filesystem answered of a file before another client removed it, read only once
+/// that client made a directory that the filesystem gave the file's id, is not taken over the
+/// directory: the directory stays one, in the directory it was made in. So is it with a
+/// GETATTR, which macOS's client does not hold back for REMOVE and CREATE in the directory, as
+/// with a LOOKUP, whose COMPOUND asks for the attributes found, as macOS's does
+#[test]
+fn a_late_answer_does_not_undo_a_directory_given_the_id() {
+    for by_lookup in [false, true] {
+        let mut harness = start(false);
+        harness.counters.reuse_ids.store(true, Ordering::SeqCst);
+        harness.start_session();
+        let session = harness.session.unwrap();
+        let root = handle_of(ROOT);
+        let a = harness.make_dir(&root, "a", 0o755);
+        let made = harness.fuse.mknod(node_of(&a), b"file", S_IFREG | 0o644, 0);
+        let file = handle_of(made.unwrap().nodeid);
+        let mut asked = vec![sequence_on(&session, 1, 1)];
+        if by_lookup {
+            *harness.counters.held_name.lock() = Some("file".into());
+            asked.push((OP_PUTFH, opaque_args(&a)));
+            asked.push((OP_LOOKUP, opaque_args(b"file")));
+        } else {
+            *harness.counters.held_getattr_node.lock() = Some(node_of(&file));
+            asked.push((OP_PUTFH, opaque_args(&file)));
+        }
+        asked.push((OP_GETATTR, bitmap_of(&[FATTR4_TYPE])));
+        let asking = harness.send_from_thread(&asked);
+        if by_lookup {
+            harness.counters.wait_for_held_lookup();
+        } else {
+            harness.counters.wait_for_held_getattr();
+        }
+        harness.ok(&remove_ops(&a, b"file"));
+        let dir = harness.make_dir(&a, "dir", 0o755);
+        assert_eq!(dir, file);
+        if by_lookup {
+            harness.counters.answer_held_lookup();
+        } else {
+            harness.counters.answer_held_getattr();
+        }
+        assert_eq!(compound_result(&asked, &asking.join().unwrap()).0, 0);
+        let below = harness.make_dir(&dir, "below", 0o755);
+        assert_eq!(harness.parent(&dir), a);
+        let moved = harness.status(&rename_ops(&root, b"a", &below, b"a"));
+        assert_eq!(moved, INVAL, "by lookup: {by_lookup}");
+        harness.finish();
+    }
+}
+
 #[test]
 fn renames_are_checked_as_the_kernel_checks() {
     let mut harness = start(false);
