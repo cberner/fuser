@@ -85,14 +85,13 @@ impl Nfs4 {
         Ok(())
     }
 
-    /// The open that READ or WRITE names, as `open_handle` finds it. An open is of a regular
-    /// file, but a special stateid names none, and may come with a node of any type, which
-    /// is refused as `check_regular` has it
+    /// The open that READ or WRITE names, as `open_handle` finds it, of a node that must be a
+    /// regular file, as `check_regular` has it, though an open names it: the filesystem may
+    /// since have answered that the open's node is of another type, as when the file's id went
+    /// to a directory. The stateid is not refused, which would have the client recover its state
     fn file_open_handle(&self, id: Option<u64>, node: u64) -> Result<Option<Arc<Handle>>> {
         let open = self.open_handle(id, node)?;
-        if open.is_none() {
-            check_regular(self.fuse.file_type(node))?;
-        }
+        check_regular(self.fuse.file_type(node))?;
         Ok(open)
     }
 

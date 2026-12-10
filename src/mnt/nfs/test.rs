@@ -226,8 +226,12 @@ pub(crate) struct Counters {
     /// And the directory handles
     pub(crate) open_dirs_when_destroyed: AtomicU64,
     /// Whether the id of a node removed goes to the next node made, the last removed first, as
-    /// by a filesystem that frees ids as it removes nodes rather than once they are forgotten
+    /// by a filesystem that frees ids as it removes nodes rather than once they are forgotten.
+    /// Tests remove a file so only once its handles are released, as the module docs ask
     pub(crate) reuse_ids: AtomicBool,
+    /// Whether a removed file is freed as a handle of it is released, as by a filesystem that
+    /// keeps a file it removes for the handles open on it alone
+    pub(crate) free_at_release: AtomicBool,
     /// A node, and the type it has once its attributes are next asked for or changed, as when
     /// another program replaces a passthrough's file with one of another type, which the
     /// backing filesystem gives the same inode number
@@ -1043,7 +1047,7 @@ impl Filesystem for MemFs {
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
@@ -1052,6 +1056,12 @@ impl Filesystem for MemFs {
     ) {
         self.counters.closes.lock().push((fh.0, true));
         self.counters.open.fetch_sub(1, Ordering::SeqCst);
+        let mut nodes = self.nodes.lock();
+        let removed = nodes.get(&ino.0).is_some_and(|node| node.attr.nlink == 0);
+        if removed && self.counters.free_at_release.load(Ordering::SeqCst) {
+            nodes.remove(&ino.0);
+        }
+        drop(nodes);
         reply.ok();
     }
 

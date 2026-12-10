@@ -57,6 +57,12 @@ const CLAIM_DELEG_PREV_FH: u32 = 6;
 
 /// Locks of the open's stateid are POSIX ones
 const OPEN4_RESULT_LOCKTYPE_POSIX: u32 = 4;
+/// A file removed while open stays open: its handle is kept until CLOSE, and the filesystem is
+/// to keep the file for it, and give its id to no other node, until the handle is released (see
+/// the module docs). So a client removes an open file, or renames another over it, as the
+/// kernel would, rather than first rename it to a hidden ".nfs" name that it removes once the
+/// file is closed. A restart, which RFC 8881 has it kept through too, ends the mount here
+const OPEN4_RESULT_PRESERVE_UNLINKED: u32 = 8;
 const OPEN_DELEGATE_NONE: u32 = 0;
 
 /// A FUSE file handle of an open, shared with the calls that are using it. It is closed when
@@ -308,7 +314,7 @@ impl Nfs4 {
         context.stateid = Some(id);
         put_stateid(out, seqid, id);
         put_change_info(out);
-        out.put_u32(OPEN4_RESULT_LOCKTYPE_POSIX);
+        out.put_u32(OPEN4_RESULT_LOCKTYPE_POSIX | OPEN4_RESULT_PRESERVE_UNLINKED);
         attrset.put(out);
         out.put_u32(OPEN_DELEGATE_NONE);
         Ok(())
@@ -384,13 +390,14 @@ impl Nfs4 {
         self.unlock_all(&open, &lock_owners);
         context.stateid = None;
         // Answered once the filesystem has flushed the file through each handle that wrote
-        // it. Every handle is released as the open is dropped, or once a call still using it
-        // is done
+        // it. Every handle is released once the COMPOUND is done, or once a call still using
+        // it is done
         for handle in open.handles() {
             if let Err(errno) = handle.flush() {
                 warn!("NFSv4 CLOSE: flushing node {node}: errno {errno}");
             }
         }
+        context.closed.push(open);
         // The invalid stateid, as there is no open left
         put_stateid(out, u32::MAX, 0);
         Ok(())
