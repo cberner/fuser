@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use super::super::test::TestMount;
 use super::super::test::await_releases;
 use super::super::test::mount_with;
 use super::super::test::test_user;
+use super::super::test::wait_until;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
 use super::Error;
@@ -1142,6 +1144,139 @@ fn data_and_attributes_reach_the_filesystem() {
         INVAL
     );
     harness.finish();
+}
+
+#[test]
+fn a_files_writes_size_changes_and_commits_reach_the_filesystem_one_at_a_time() {
+    let mut harness = start(false);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let file = harness.make_file("file", 0o644);
+    let counters = harness.counters.clone();
+    let done = || {
+        let count = |counter: &AtomicU64| counter.load(Ordering::SeqCst);
+        (
+            count(&counters.writes),
+            count(&counters.setattrs),
+            count(&counters.fsyncs),
+        )
+    };
+    let write = |offset: u64| {
+        io_args(&ANONYMOUS_STATEID, offset, |out| {
+            // UNSTABLE4
+            out.put_u32(0);
+            out.put_opaque(&[7; 100]);
+        })
+    };
+    // A write that the filesystem takes its time over
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    let first = vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_WRITE, write(0)),
+    ];
+    let writing = harness.send_from_thread(&first);
+    counters.wait_for_held_writes(1);
+    // Another, a change of size and a COMMIT, each sent meanwhile on a slot of its own, as the
+    // macOS client sends a file's writes without waiting for those before: they wait for it,
+    // as for the kernel's lock of the file's inode
+    let on_slot = |slot: u32, op: (u32, Vec<u8>)| {
+        let mut sequence = sequence_args(&session, 1, false);
+        sequence[20..24].copy_from_slice(&slot.to_be_bytes());
+        vec![(OP_SEQUENCE, sequence), (OP_PUTFH, opaque_args(&file)), op]
+    };
+    let size = setattr_args(FATTR4_SIZE, &50u64.to_be_bytes());
+    let later = [
+        on_slot(1, (OP_WRITE, write(100))),
+        on_slot(2, (OP_SETATTR, size)),
+        on_slot(3, (OP_COMMIT, commit_args())),
+    ];
+    let sent: Vec<_> = later
+        .iter()
+        .map(|ops| harness.send_from_thread(ops))
+        .collect();
+    wait_until("the others waiting for the file's lock", || {
+        harness.fuse.lock_waiters() == later.len()
+    });
+    let meanwhile = done();
+    counters.hold_writes.store(false, Ordering::SeqCst);
+    counters.answer_held_writes();
+    assert_eq!(meanwhile, (1, 0, 0));
+    assert_eq!(compound_result(&first, &writing.join().unwrap()).0, 0);
+    for (ops, sent) in later.iter().zip(sent) {
+        assert_eq!(compound_result(ops, &sent.join().unwrap()).0, 0);
+    }
+    assert_eq!(done(), (2, 1, 1));
+    harness.finish();
+}
+
+#[test]
+fn a_file_is_renamed_linked_or_removed_once_its_writes_and_size_changes_are_done() {
+    let root = handle_of(ROOT);
+    for size_change in [false, true] {
+        for change in ["RENAME of it", "RENAME over it", "LINK", "REMOVE"] {
+            let mut harness = start(false);
+            harness.start_session();
+            let session = harness.session.unwrap();
+            let file = harness.make_file("file", 0o644);
+            harness.make_file("other", 0o644);
+            let counters = harness.counters.clone();
+            // A write, or a change of size, that the filesystem takes its time over
+            let (held, hold) = if size_change {
+                let size = setattr_args(FATTR4_SIZE, &50u64.to_be_bytes());
+                ((OP_SETATTR, size), &counters.hold_setattrs)
+            } else {
+                let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+                    // UNSTABLE4
+                    out.put_u32(0);
+                    out.put_opaque(&[7; 100]);
+                });
+                ((OP_WRITE, write), &counters.hold_writes)
+            };
+            hold.store(true, Ordering::SeqCst);
+            let first = vec![
+                harness.next_sequence(false),
+                (OP_PUTFH, opaque_args(&file)),
+                held,
+            ];
+            let holding = harness.send_from_thread(&first);
+            if size_change {
+                counters.wait_for_held_setattrs(1);
+            } else {
+                counters.wait_for_held_writes(1);
+            }
+            // The rename, link or removal, sent meanwhile on a slot of its own, as the macOS
+            // client may send it while the file's writes are in flight: it waits for the write,
+            // or the change of size, as for the kernel's lock of the file's inode
+            let mut sequence = sequence_args(&session, 1, false);
+            sequence[20..24].copy_from_slice(&1u32.to_be_bytes());
+            let mut ops = vec![(OP_SEQUENCE, sequence)];
+            ops.extend(match change {
+                "RENAME of it" => rename_ops(&root, b"file", &root, b"moved"),
+                "RENAME over it" => rename_ops(&root, b"other", &root, b"file"),
+                "LINK" => {
+                    let link = (OP_LINK, opaque_args(b"link"));
+                    [saved_and_current(&file, &root), vec![link]].concat()
+                }
+                _ => remove_ops(&root, b"file"),
+            });
+            let changing = harness.send_from_thread(&ops);
+            wait_until(&format!("the {change} waiting for the file's lock"), || {
+                harness.fuse.lock_waiters() == 1
+            });
+            let meanwhile = counters.name_changes.load(Ordering::SeqCst);
+            hold.store(false, Ordering::SeqCst);
+            counters.answer_held_writes();
+            counters.answer_held_setattrs();
+            let during = if size_change { "SETATTR" } else { "WRITE" };
+            assert_eq!(meanwhile, 0, "{change} during a {during}");
+            assert_eq!(compound_result(&first, &holding.join().unwrap()).0, 0);
+            let (status, _) = compound_result(&ops, &changing.join().unwrap());
+            assert_eq!(status, 0, "{change} after a {during}");
+            assert_eq!(counters.name_changes.load(Ordering::SeqCst), 1);
+            harness.finish();
+        }
+    }
 }
 
 #[test]

@@ -167,6 +167,14 @@ impl HandleCache {
         evicted
     }
 
+    /// How many reads, writes and syncs are using the node's handles right now
+    #[cfg(test)]
+    pub(super) fn users(&self, node: u64) -> u32 {
+        let table = self.0.lock();
+        let handles = table.by_node.get(&node).into_iter().flatten();
+        handles.map(|cached| cached.users).sum()
+    }
+
     /// Closes the cache: returns the handles it held, to be released, and takes no more
     pub(super) fn close(&self) -> Vec<EvictedHandle> {
         let mut table = self.0.lock();
