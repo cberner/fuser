@@ -2523,10 +2523,7 @@ impl Filesystem for SimpleFS {
                     reply.error(Errno::ERANGE);
                 }
             } else {
-                #[cfg(target_os = "linux")]
-                reply.error(Errno::ENODATA);
-                #[cfg(not(target_os = "linux"))]
-                reply.error(Errno::ENOATTR);
+                reply.error(Errno::NO_XATTR);
             }
         } else {
             reply.error(Errno::EBADF);
@@ -2576,10 +2573,7 @@ impl Filesystem for SimpleFS {
             }
 
             if attrs.xattrs.remove(key.as_bytes()).is_none() {
-                #[cfg(target_os = "linux")]
-                reply.error(Errno::ENODATA);
-                #[cfg(not(target_os = "linux"))]
-                reply.error(Errno::ENOATTR);
+                reply.error(Errno::NO_XATTR);
                 return;
             }
             attrs.last_metadata_changed = time_now();
