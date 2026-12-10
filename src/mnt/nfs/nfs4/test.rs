@@ -22,6 +22,7 @@ use super::super::test::Counters;
 use super::super::test::NAME_MAX;
 use super::super::test::TestMount;
 use super::super::test::await_releases;
+use super::super::test::handle_by_access;
 use super::super::test::mount_with;
 use super::super::test::test_user;
 use super::super::test::wait_until;
@@ -4839,7 +4840,7 @@ fn a_create_opens_a_file_made_since_it_was_looked_up() {
 }
 
 #[test]
-fn a_commit_syncs_the_handle_an_upgrade_replaced() {
+fn a_commit_syncs_each_handle_of_an_open() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o600);
@@ -4861,6 +4862,124 @@ fn a_commit_syncs_the_handle_an_upgrade_replaced() {
     });
     harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_COMMIT, commit)]);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 2);
+    harness.ok(&[
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_CLOSE, close_args(&stateid)),
+    ]);
+    harness.finish();
+}
+
+/// Two of a user's processes open a file, one to read and one to write. macOS's client sends
+/// both OPENs as the user's open-owner, and one to write asks to read as well, then to write
+/// alone if that is refused. Each opens the file for just what it asks, as open(2) would,
+/// rather than for both, which the filesystem may refuse where it allows each: as once the
+/// user may no longer do what the first open was for, or where it opens a file for one or the
+/// other only. What goes through the open goes through the handle opened for it
+#[test]
+fn an_owners_second_open_opens_the_file_for_just_what_it_asks() {
+    for refused_by_mode in [true, false] {
+        for read_first in [true, false] {
+            let case = format!("refused by mode: {refused_by_mode}, read first: {read_first}");
+            let mut harness = start(false);
+            let counters = Arc::clone(&harness.counters);
+            counters.handles_by_access.store(true, Ordering::SeqCst);
+            let clientid = harness.start_session();
+            let file = harness.make_file("file", 0o600);
+            let opened_for = |access| handle_by_access(node_of(&file), access);
+            let open = |access| open_args(clientid, b"user", access, None, None);
+            let (first, second) = if read_first { (1, 2) } else { (2, 1) };
+            let (status, stateid) = harness.open(&file, open(first));
+            assert_eq!(status, 0);
+            if refused_by_mode {
+                // The user may now do only what the second is for
+                let mode: u32 = if read_first { 0o200 } else { 0o400 };
+                let chmod = setattr_args(FATTR4_MODE, &mode.to_be_bytes());
+                harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, chmod)]);
+            } else {
+                counters.refuse_read_write.store(true, Ordering::SeqCst);
+            }
+            if second == 2 {
+                assert_eq!(harness.open(&file, open(3)).0, ACCESS, "{case}");
+            }
+            let (status, opened) = harness.open(&file, open(second));
+            assert_eq!(status, 0, "{case}");
+            // The same open, with a handle for each. Another for what it has a handle for
+            // opens nothing more
+            assert_eq!(opened[4..], stateid[4..]);
+            assert_eq!(harness.open(&file, open(second)).0, 0);
+            assert_eq!(counters.open.load(Ordering::SeqCst), 2);
+            let read = io_args(&stateid, 0, |out| out.put_u32(4));
+            harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+            let write = io_args(&stateid, 0, |out| {
+                // FILE_SYNC4
+                out.put_u32(2);
+                out.put_opaque(b"data");
+            });
+            harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+            assert_eq!(
+                *counters.io_handles.lock(),
+                [opened_for(libc::O_RDONLY), opened_for(libc::O_WRONLY)],
+                "{case}"
+            );
+            let truncate = setattr_args(FATTR4_SIZE, &1u64.to_be_bytes());
+            let truncate = [&stateid[..], &truncate[16..]].concat();
+            harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, truncate)]);
+            let truncates = &counters.truncates_with_handle;
+            assert_eq!(truncates.load(Ordering::SeqCst), 1);
+            assert_eq!(counters.open.load(Ordering::SeqCst), 2);
+            harness.ok(&[
+                (OP_PUTFH, opaque_args(&file)),
+                (OP_CLOSE, close_args(&stateid)),
+            ]);
+            await_releases(&harness.fuse);
+            assert_eq!(counters.open.load(Ordering::SeqCst), 0);
+            harness.finish();
+        }
+    }
+}
+
+/// A lock goes through a handle of its open that can do what it locks for, where the open has
+/// one, as fcntl takes a lock through a descriptor open for that: a filesystem may lock the
+/// file it opened as asked. Where the open has none, the lock is taken all the same: macOS
+/// sends a write lock through an open only for reading for flock(LOCK_EX), which flock(2)
+/// allows on a descriptor open only to read
+#[test]
+fn a_lock_goes_through_a_handle_open_for_what_it_locks() {
+    let mut harness = start(false);
+    let counters = Arc::clone(&harness.counters);
+    counters.handles_by_access.store(true, Ordering::SeqCst);
+    counters.setlk.store(true, Ordering::SeqCst);
+    let clientid = harness.start_session();
+    let file = harness.make_file("file", 0o600);
+    let opened_for = |access| handle_by_access(node_of(&file), access);
+    let lock = |stateid: &[u8], owner: &[u8], lock_type: u32| {
+        let mut lock = lock_args(stateid, clientid, owner, 0, 10);
+        // READ_LT or WRITE_LT
+        lock[..4].copy_from_slice(&lock_type.to_be_bytes());
+        [(OP_PUTFH, opaque_args(&file)), (OP_LOCK, lock)]
+    };
+    let open = open_args(clientid, b"user", 1, None, None);
+    let (status, stateid) = harness.open(&file, open);
+    assert_eq!(status, 0);
+    harness.ok(&lock(&stateid, b"flock", 2));
+    // Opened to write as well, by a filesystem that opens a file for one or the other only
+    counters.refuse_read_write.store(true, Ordering::SeqCst);
+    let open = open_args(clientid, b"user", 2, None, None);
+    let (status, stateid) = harness.open(&file, open);
+    assert_eq!(status, 0);
+    harness.ok(&lock(&stateid, b"writer", 2));
+    harness.ok(&lock(&stateid, b"reader", 1));
+    // c_short on macOS
+    #[allow(clippy::unnecessary_cast)]
+    let (read_lock, write_lock) = (libc::F_RDLCK as i32, libc::F_WRLCK as i32);
+    assert_eq!(
+        *counters.setlks.lock(),
+        [
+            (opened_for(libc::O_RDONLY), write_lock),
+            (opened_for(libc::O_WRONLY), write_lock),
+            (opened_for(libc::O_RDONLY), read_lock),
+        ]
+    );
     harness.ok(&[
         (OP_PUTFH, opaque_args(&file)),
         (OP_CLOSE, close_args(&stateid)),
@@ -5006,7 +5125,7 @@ fn a_lock_taken_as_its_open_closes_is_dropped() {
         let id = u64::from_be_bytes(body[4..12].try_into().unwrap());
         // A second LOCK has found where its lock goes, as another request closes the file:
         // which drops the lock-owner's locks, and forgets its stateid
-        let target = harness.nfs.lock_target(id, node).unwrap();
+        let target = harness.nfs.lock_target(id, node, LockType::Write).unwrap();
         harness.ok(&[
             (OP_PUTFH, opaque_args(&file)),
             (OP_CLOSE, close_args(&stateid)),

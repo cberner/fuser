@@ -1,8 +1,10 @@
 //! Opens: OPEN, OPEN_DOWNGRADE, CLOSE and DELEGRETURN.
 //!
-//! An open is a FUSE file handle, held for one open-owner and file. An owner that opens a file
-//! again, for more, has its open upgraded: a handle that can do both takes the place of the
-//! first. No share reservations are kept, and no delegations given.
+//! An open is held for one open-owner and file, with the FUSE file handles its OPENs opened.
+//! An owner that opens a file again, for access that none of them has, has the file opened
+//! for just that access, as open(2) would: a client sends one open-owner's OPENs for all of a
+//! user's processes, and a filesystem may refuse to open a file for both reading and writing
+//! where it allows each. No share reservations are kept, and no delegations given.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -106,23 +108,43 @@ impl Drop for Handle {
     }
 }
 
-/// An open: a FUSE file handle, for one open-owner and file
+/// An open: the FUSE file handles of one open-owner and file
 #[derive(Debug)]
 pub(super) struct Open {
     pub(super) node: u64,
-    pub(super) handle: Arc<Handle>,
-    /// The handles an upgrade replaced, kept until the open ends: what was written through
-    /// them is synced and flushed through them
-    replaced_handles: Vec<Arc<Handle>>,
+    /// One for each OPEN that asked for access that none of the others had, opened for just
+    /// that access, or for both by the OPEN that created the file: one at least, three at most,
+    /// the last opened last. Kept until the open ends: what was written through one is synced
+    /// and flushed through it
+    handles: Vec<Arc<Handle>>,
     pub(super) owner: Owner,
     seqid: u32,
 }
 
 impl Open {
-    /// Every handle it holds: those an upgrade replaced, and its current one
+    /// Every handle it holds
     fn handles(&self) -> impl Iterator<Item = &Arc<Handle>> {
-        self.replaced_handles.iter().chain([&self.handle])
+        self.handles.iter()
     }
+
+    /// The handle to read, or with `write` to write, through: the last opened that can
+    pub(super) fn handle_for(&self, write: bool) -> Option<&Arc<Handle>> {
+        let can = |handle: &&Arc<Handle>| match write {
+            true => handle.file.writable(),
+            false => handle.file.readable(),
+        };
+        self.handles.iter().rev().find(can)
+    }
+
+    /// The handle last opened
+    pub(super) fn last_handle(&self) -> &Arc<Handle> {
+        self.handles.last().expect("an open has a handle")
+    }
+}
+
+/// Whether a handle opened with `flags` has all the access of `wanted`
+fn has_access(flags: i32, wanted: i32) -> bool {
+    flags == wanted || flags == libc::O_RDWR
 }
 
 /// How OPEN makes a file that is not there
@@ -220,14 +242,16 @@ struct OpenTarget {
 }
 
 /// Gives `owner` an open of `node` with the access of `flags`, besides what it has the file
-/// open for already: a new open, or the one it has, upgraded if need be. Returns the open's id
-/// and seqid.
+/// open for already: a new open, or the one it has, with a handle for that access added if
+/// none of its handles has it. Returns the open's id and seqid.
 ///
-/// A new or upgraded open takes `new_handle` as its handle. Where that is missing or lacks the
-/// access needed, this fails with the flags to open one with.
+/// A new open takes `new_handle` as its handle, and so does one that has none with the access
+/// asked for. Where that is missing or lacks the access, this fails with the flags to open one
+/// with: those asked for, as open(2) asks, rather than both reading and writing, which the
+/// filesystem may refuse where it allows each.
 ///
-/// Unless the filesystem answered the open's handle with FOPEN_KEEP_CACHE, clients are to
-/// drop what they cached of the file's data, as the kernel does when a file is opened.
+/// Unless the filesystem answered the handle with FOPEN_KEEP_CACHE, clients are to drop what
+/// they cached of the file's data, as the kernel does when a file is opened.
 fn try_grant_open(
     state: &mut State,
     node: u64,
@@ -235,9 +259,9 @@ fn try_grant_open(
     flags: i32,
     new_handle: &mut Option<Arc<Handle>>,
 ) -> std::result::Result<(u64, u32), i32> {
-    let mut take_handle = |flags: i32| {
+    let mut take_handle = || {
         new_handle
-            .take_if(|handle| handle.file.flags == flags || handle.file.flags == libc::O_RDWR)
+            .take_if(|handle| has_access(handle.file.flags, flags))
             .ok_or(flags)
     };
     let existing = state
@@ -245,13 +269,12 @@ fn try_grant_open(
         .iter_mut()
         .find(|(_, open)| open.node == node && open.owner == *owner);
     let Some((id, open)) = existing else {
-        let handle = take_handle(flags)?;
+        let handle = take_handle()?;
         let keeps_cache = handle.file.keeps_cache();
         let id = state.next_id();
         let open = Open {
             node,
-            handle,
-            replaced_handles: Vec::new(),
+            handles: vec![handle],
             owner: owner.clone(),
             seqid: 1,
         };
@@ -261,16 +284,23 @@ fn try_grant_open(
         }
         return Ok((id, 1));
     };
-    let current_flags = open.handle.file.flags;
-    if current_flags != flags && current_flags != libc::O_RDWR {
-        // An upgrade: the handle it had is kept until the open ends
-        let handle = take_handle(libc::O_RDWR)?;
-        open.replaced_handles
-            .push(std::mem::replace(&mut open.handle, handle));
-    }
+    let held = open
+        .handles
+        .iter()
+        .rev()
+        .find(|handle| has_access(handle.file.flags, flags));
+    let keeps_cache = match held {
+        Some(handle) => handle.file.keeps_cache(),
+        None => {
+            let handle = take_handle()?;
+            let keeps_cache = handle.file.keeps_cache();
+            open.handles.push(handle);
+            keeps_cache
+        }
+    };
     open.seqid = next_seqid(open.seqid);
     let granted = (*id, open.seqid);
-    if !open.handle.file.keeps_cache() {
+    if !keeps_cache {
         state.drop_cached_data(node);
     }
     Ok(granted)
@@ -320,8 +350,8 @@ impl Nfs4 {
         Ok(())
     }
 
-    /// OPEN_DOWNGRADE: the handle keeps the access it was opened with. An open that gives up
-    /// writing is flushed, as closing the descriptor that wrote would have it: a client
+    /// OPEN_DOWNGRADE: the handles keep the access they were opened with. An open that gives
+    /// up writing is flushed, as closing the descriptor that wrote would have it: a client
     /// downgrades, rather than close, where its user has the file open still to read
     pub(super) fn open_downgrade(
         &self,
@@ -408,9 +438,17 @@ impl Nfs4 {
         Err(NFS4ERR_BAD_STATEID.into())
     }
 
-    /// The handle of the open that a stateid names, its own or that of a lock-owner's through
-    /// it, which must be of `node`. None for the special stateids, which name no open
-    pub(super) fn open_handle(&self, id: Option<u64>, node: u64) -> Result<Option<Arc<Handle>>> {
+    /// The handle to read, or with `write` to write, through of the open that a stateid names,
+    /// its own or that of a lock-owner's through it, which must be of `node`: see
+    /// [`Open::handle_for`]. None for the special stateids, which name no open, and where the
+    /// open has no such handle: what is asked is then done as without an open, rather than
+    /// refused, as macOS's client names its user's open whatever that open's access
+    pub(super) fn open_handle(
+        &self,
+        id: Option<u64>,
+        node: u64,
+        write: bool,
+    ) -> Result<Option<Arc<Handle>>> {
         let Some(id) = id else {
             return Ok(None);
         };
@@ -421,11 +459,11 @@ impl Nfs4 {
             .get(&open)
             .filter(|open| open.node == node)
             .ok_or(NFS4ERR_BAD_STATEID)?;
-        Ok(Some(Arc::clone(&open.handle)))
+        Ok(open.handle_for(write).cloned())
     }
 
-    /// The handles a file is open for writing through, or was before an upgrade: any of them
-    /// may hold what was written through it
+    /// The handles a file is open for writing through: any of them may hold what was written
+    /// through it
     pub(super) fn writable_handles(&self, node: u64) -> Vec<Arc<Handle>> {
         let state = self.state.lock();
         let opens = state.opens.values().filter(|open| open.node == node);
@@ -552,7 +590,7 @@ impl Nfs4 {
             ..NewAttrs::default()
         };
         let truncated = self
-            .open_handle(Some(id), node)
+            .open_handle(Some(id), node, true)
             .and_then(|open| self.set_attrs(node, &attrs, open.as_deref()));
         if truncated.is_err() {
             self.end_new_opens(&[id]);
