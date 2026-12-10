@@ -201,8 +201,8 @@ pub(crate) fn check_auto_unmount(options: &[MountOption], acl: SessionACL) -> io
     }
 }
 
-/// The NFS backend has no helper: `MountOption::AutoUnmount` is approximated by `mount_nfs`
-/// itself (see `nfs::options::mount_nfs`)
+/// The NFS backend has no helper: for `MountOption::AutoUnmount`, it starts a shell of its own
+/// that unmounts the filesystem once the process has gone (see `nfs::exit_watcher`)
 #[cfg(fuser_mount_impl = "nfs")]
 pub(crate) fn check_auto_unmount(_options: &[MountOption], _acl: SessionACL) -> io::Result<()> {
     Ok(())
