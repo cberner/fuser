@@ -121,10 +121,18 @@ may be asked for again.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
 carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
 notifications only invalidate what the client cached, within a second. As with FUSE, a request
-waits for the filesystem however long it takes, unless a termination signal interrupts the
-caller; one that takes some seconds may have macOS report the server as not responding. Calls to
-the mount of a process that has gone wait likewise, until `umount -f`; with
-`MountOption::AutoUnmount`, macOS unmounts it about a minute after it is next used. macOS's
+waits for the filesystem however long it takes, unless macOS drops the mount, as below, or a
+termination signal interrupts the caller, which none does while it opens, closes or locks a file;
+one that takes some seconds may have macOS report the server as not responding. Calls to the mount
+of a process that has gone without unmounting wait likewise, until `umount -f`, or until macOS drops
+the mount about five minutes after it is next used, or a minute with `MountOption::AutoUnmount`: a
+process killed while it has a file open there cannot exit until then. macOS drops the mount of a
+live process that answers nothing for that long too, as one stopped in a debugger, or one whose
+filesystem holds up all 32 requests that the client may have outstanding. It drops a mount as
+`umount -f` would: calls to it fail, what applications wrote there but the client had not yet sent
+to the filesystem is lost, though write(2) succeeded, and the mount goes, and the session ends with
+it. With `MountOption::CUSTOM("deadtimeout=0")`, macOS never drops the mount: that of a process that
+has gone stays until `umount -f`. macOS's
 client cannot give a file the owner or group 0 while it maps ids through its identity service:
 `chown` fails with "No space left on device".
 `sudo sysctl vfs.generic.nfs.client.idmap_ctrl=0` has it map them itself. See `src/mnt/nfs/mod.rs`
