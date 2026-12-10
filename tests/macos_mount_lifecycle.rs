@@ -139,14 +139,20 @@ fn mountpoint() -> (MountDir, PathBuf) {
     (dir, path)
 }
 
-/// Whether the mount table lists a mount on `mountpoint`
-fn is_mounted(mountpoint: &Path) -> bool {
+/// How many mounts the mount table lists on `mountpoint`
+fn mounts_on(mountpoint: &Path) -> usize {
     let listed = Command::new("/sbin/mount").output().unwrap();
     assert!(listed.status.success());
     let on = format!(" on {} (", mountpoint.display());
     String::from_utf8_lossy(&listed.stdout)
         .lines()
-        .any(|line| line.contains(&on))
+        .filter(|line| line.contains(&on))
+        .count()
+}
+
+/// Whether the mount table lists a mount on `mountpoint`
+fn is_mounted(mountpoint: &Path) -> bool {
+    mounts_on(mountpoint) > 0
 }
 
 /// Runs `work` on a thread of its own, so that a hang fails the test instead of stalling it
@@ -369,4 +375,148 @@ fn a_filesystem_whose_session_has_ended_does_not_stay_mounted() {
     assert!(returned.is_err(), "the session ended without an error");
     assert!(!is_mounted(&mountpoint));
     drop(in_use);
+}
+
+/// With `MountOption::AutoUnmount`, the NFS backend's mount goes once its process has gone,
+/// killed: each test runs `a_process_that_mounts_and_kills_itself` again, in a child process
+#[cfg(feature = "experimental-macos-nfs")]
+mod auto_unmount {
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Child;
+    use std::process::Stdio;
+
+    use fuser::MountOption;
+
+    use super::*;
+
+    /// Where the child process mounts, which has it run as one
+    const MOUNTPOINT: &str = "FUSER_TEST_AUTO_UNMOUNT_ON";
+    /// Set for a child process that holds a file open on its mount as it is killed
+    const HOLDING: &str = "FUSER_TEST_AUTO_UNMOUNT_HOLDING";
+    /// What the child process writes once it is ready to be killed
+    const READY: &str = "fuser-test-auto-unmount-ready";
+    /// Far longer than unmounting takes once the process has gone, a few seconds
+    const UNMOUNTED_WITHIN: Duration = Duration::from_secs(30);
+
+    /// Run by the tests below in a child process of their own, which mounts with
+    /// `MountOption::AutoUnmount`, then kills itself once its input ends. Does nothing elsewhere
+    #[test]
+    fn a_process_that_mounts_and_kills_itself() {
+        let Some(mountpoint) = std::env::var_os(MOUNTPOINT).map(PathBuf::from) else {
+            return;
+        };
+        let mut config = Config::default();
+        config.mount_options.push(MountOption::AutoUnmount);
+        let _session = fuser::spawn_mount(OneFileFs, &mountpoint, &config).unwrap();
+        let _held = std::env::var_os(HOLDING).map(|_| File::open(mountpoint.join("file")).unwrap());
+        // Written past libtest's capture of what a test prints
+        let mut out = std::io::stdout();
+        writeln!(out, "\n{READY}").unwrap();
+        out.flush().unwrap();
+        let _ = std::io::stdin().read_line(&mut String::new());
+        // SAFETY: no more than a signal sent
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        unreachable!("killed");
+    }
+
+    /// A child process that has mounted on `mountpoint`, holding a file open there if
+    /// `holding`, and is ready to be killed
+    fn child(mountpoint: &Path, holding: bool) -> Child {
+        // The test's path, but for the crate's name
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::a_process_that_mounts_and_kills_itself");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &test, "--test-threads=1"])
+            .env(MOUNTPOINT, mountpoint)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if holding {
+            command.env(HOLDING, "1");
+        }
+        let mut child = command.spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        within(move || {
+            let mut lines = out.lines();
+            while lines.next().expect("ended before it was ready").unwrap() != READY {}
+        });
+        assert!(is_mounted(mountpoint));
+        child
+    }
+
+    /// Has `child` kill itself, and waits for it to be reaped, which it should be by
+    /// `deadline`
+    fn kill(mut child: Child, deadline: Instant) {
+        drop(child.stdin.take());
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the child process has not ended");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+    }
+
+    /// Waits for `mountpoint` to have nothing mounted on it, which it should by `deadline`
+    fn wait_until_unmounted(mountpoint: &Path, deadline: Instant) {
+        while is_mounted(mountpoint) {
+            assert!(Instant::now() < deadline, "still mounted");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn the_mount_of_a_process_killed_goes() {
+        let _alone = one_at_a_time();
+        let (_dir, mountpoint) = mountpoint();
+        let child = child(&mountpoint, false);
+        let deadline = Instant::now() + UNMOUNTED_WITHIN;
+        kill(child, deadline);
+        wait_until_unmounted(&mountpoint, deadline);
+    }
+
+    /// Whose exit closes that file, which waits on the mount, after the pipe that the shell
+    /// waits on
+    #[test]
+    fn the_mount_of_a_process_killed_with_a_file_open_there_goes() {
+        let _alone = one_at_a_time();
+        let (_dir, mountpoint) = mountpoint();
+        let child = child(&mountpoint, true);
+        let deadline = Instant::now() + UNMOUNTED_WITHIN;
+        kill(child, deadline);
+        wait_until_unmounted(&mountpoint, deadline);
+    }
+
+    /// Which unmounting the mount by its path would unmount in its place: it stays, as does
+    /// the mount, until it has gone
+    #[test]
+    fn a_filesystem_mounted_over_the_mount_of_a_process_killed_is_left_alone() {
+        let _alone = one_at_a_time();
+        let (_dir, mountpoint) = mountpoint();
+        let child = child(&mountpoint, false);
+        // The root of the mount that the other covers
+        let covered = File::open(&mountpoint).unwrap();
+        let path = mountpoint.clone();
+        let cover =
+            within(move || fuser::spawn_mount(OneFileFs, &path, &Config::default()).unwrap());
+        assert_eq!(mounts_on(&mountpoint), 2);
+        kill(child, Instant::now() + UNMOUNTED_WITHIN);
+        // As the shell looks at the mount table every few seconds
+        std::thread::sleep(UNMOUNTED_WITHIN / 3);
+        assert_eq!(mounts_on(&mountpoint), 2);
+        let file = mountpoint.join("file");
+        assert!(within(move || file.exists()));
+        // macOS asks the covered mount about its root before it unmounts the other. The first
+        // call that nothing answers waits until the mount goes, and leads macOS to mark it
+        // unresponsive, after which it answers the next from its cache
+        let first = covered.try_clone().unwrap();
+        std::thread::spawn(move || first.metadata());
+        within(move || drop(covered.metadata()));
+        within(move || drop(cover));
+        wait_until_unmounted(&mountpoint, Instant::now() + UNMOUNTED_WITHIN);
+    }
 }

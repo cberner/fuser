@@ -37,13 +37,15 @@ const CREATE_SESSION4_FLAG_CONN_BACK_CHAN: u32 = 2;
 
 /// Slots in a session's table: requests a client may have outstanding at once. More than
 /// there are threads to answer requests that wait on the filesystem, so that a client whose
-/// requests all wait has a slot left to renew its lease with, which has priority. No more than
-/// are read while those wait, so that the renewal is read, and so is the next request on any
-/// slot, which tells of the one given up on there: a request placed as it is read replaces
-/// any queued for its slot, which its client no longer waits for (see `Nfs4::place_request`),
-/// so that one at most is queued for each. Requests out of order, or not placed, are not
-/// replaced, though, and a second session on the connection has slots of its own: with these
-/// the queue may fill, but the macOS client sends none of them on a mount
+/// requests all wait can have a slot left to renew its lease with, which has priority. Not
+/// always: requests waiting for a thread keep their slots while their client waits for them, so
+/// that one large copy can take every slot, however many there are. No more than are read while
+/// those wait, so that the renewal is read, and so is the next request on any slot, which tells
+/// of the one given up on there: a request placed as it is read replaces any queued for its
+/// slot, which its client no longer waits for (see `Nfs4::place_request`), so that one at most
+/// is queued for each. Requests out of order, or not placed, are not replaced, though, and a
+/// second session on the connection has slots of its own: with these the queue may fill, but
+/// the macOS client sends none of them on a mount
 const MAX_SLOTS: u32 = 32;
 const _: () = assert!(MAX_SLOTS as usize > WORKERS && MAX_SLOTS as usize <= QUEUE_DEPTH);
 /// Operations in a COMPOUND
