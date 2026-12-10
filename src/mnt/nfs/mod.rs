@@ -62,10 +62,13 @@
 //! gives a process nothing that its user, who runs the filesystem, lacks.
 //!
 //! Should the process die without unmounting, the mount stays, with nothing to answer it,
-//! and so does the directory: calls to it wait until a termination signal interrupts them,
-//! or until `umount -f` unmounts it, and macOS reports the server as not responding.
-//! `MountOption::AutoUnmount` has macOS drop such a mount about a minute after it is next
-//! used, which that use waits for.
+//! and so does the directory. Once the mount is next used, macOS reports the server as not
+//! responding, and drops the mount about five minutes later, or a minute later with
+//! `MountOption::AutoUnmount`. Calls to it wait until then, or until `umount -f` unmounts it:
+//! a termination signal interrupts most of them, but not those that open, close or lock a
+//! file, which the client sends uninterruptibly. A process killed while it has a file open
+//! there thus cannot finish exiting until then. `MountOption::CUSTOM("deadtimeout=<seconds>")`
+//! changes how long macOS waits, and `deadtimeout=0` has it keep the mount until `umount -f`.
 //!
 //! Each call's AUTH_SYS credentials are passed on as the FUSE request's uid and gid, so the
 //! filesystem checks permissions against the user who made the call, and `ACCESS` asks it
@@ -134,11 +137,14 @@
 //!   and the file is left behind if the mount is unmounted by force first, as one in use is
 //!   when its session ends.
 //! - The mount is hard and interruptible, as a FUSE mount is: a request waits for the filesystem
-//!   however long it takes, but one whose caller gets a termination signal (SIGINT, SIGTERM,
-//!   SIGHUP, SIGQUIT or SIGKILL) fails with EINTR within a moment. Only `statfs`, which the client
-//!   asks with a timeout of its own, fails with ETIMEDOUT after some seconds. A request that takes
-//!   the filesystem some seconds, while nothing else is answered, has macOS report the server as
-//!   not responding, as for any hard NFS mount, which may bring up the system's alert offering to
+//!   however long it takes, unless macOS drops the mount, as below, but one whose caller gets a
+//!   termination signal (SIGINT, SIGTERM, SIGHUP, SIGQUIT or SIGKILL) fails with EINTR within a
+//!   moment. Not so opening, closing and locking a file: the client sends OPEN, CLOSE, LOCK and
+//!   LOCKU uninterruptibly, so those wait for the filesystem whatever the signal, as a request that
+//!   a FUSE filesystem has read does. Only `statfs`, which the client asks with a timeout of its
+//!   own, fails with ETIMEDOUT after some seconds. A request that takes the filesystem some
+//!   seconds, while nothing else is answered, has macOS report the server as not responding, as for
+//!   any hard NFS mount, which may bring up the system's alert offering to
 //!   disconnect it. The client may still wait for the filesystem's answer: it finishes an
 //!   interrupted read itself, and closing the file waits for that. When the client gives up on a
 //!   request, and sends another in its place, the session is sent `FUSE_INTERRUPT` for the request
@@ -153,7 +159,19 @@
 //!   No more than 16 requests run at once, those waiting among them, so should the filesystem hold
 //!   up that many, or one that the others wait for, the mount stalls until it answers, or until the
 //!   client gives up on those waiting. The client can still renew its lease meanwhile, which is
-//!   answered apart, so that it does not take the server for gone.
+//!   answered apart, so that it does not take the server for gone, but only on a session slot that
+//!   no request holds: should requests waiting their turn hold the rest of the 32 that the server
+//!   grants, nothing is answered. While macOS reports the server as not responding, on a mount with
+//!   a dead timeout, as this one has unless given `deadtimeout=0`, or on a Mac that macOS takes for
+//!   a mobile one, as one with a battery (`nfs.client.is_mobile` in nfs.conf), the client takes the
+//!   attributes and access rights it cached as current, however old; elsewhere, a `stat` waits for
+//!   the filesystem like any other call. Should nothing be answered for as long as the dead
+//!   timeout, five minutes, or one with `MountOption::AutoUnmount`, as in such a stall, or while
+//!   the process is stopped in a debugger, macOS drops the mount as `umount -f` would: calls to it
+//!   fail, what applications wrote there but the client had not yet sent to the filesystem is lost,
+//!   though write(2) succeeded, and the mount goes, and the session ends with it. With
+//!   `MountOption::CUSTOM("deadtimeout=0")`, macOS keeps the mount, and its calls wait, however
+//!   long that lasts.
 //!
 //! macOS's client cannot send owner or group 0 while it maps ids through its identity service
 //! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC
