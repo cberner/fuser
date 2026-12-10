@@ -651,7 +651,9 @@ impl Nfs4 {
                 | FATTR4_NO_TRUNC => {
                     values.put_bool(true);
                 }
-                FATTR4_NAMED_ATTR | FATTR4_CASE_INSENSITIVE => values.put_bool(false),
+                FATTR4_NAMED_ATTR => values.put_bool(false),
+                // As the filesystem asked at INIT: see `fuse::CASE_INSENSITIVE`
+                FATTR4_CASE_INSENSITIVE => values.put_bool(self.fuse.is_case_insensitive()?),
                 // One filesystem, whose id is "fuse" and 1
                 FATTR4_FSID => {
                     values.put_u64(0x6675_7365);

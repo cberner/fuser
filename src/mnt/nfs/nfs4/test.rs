@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
+use super::super::fuse::CASE_INSENSITIVE;
 use super::super::fuse::Fuse;
 use super::super::fuse::ROOT;
 use super::super::rpc;
@@ -122,6 +123,7 @@ const FATTR4_TYPE: u32 = 1;
 const FATTR4_CHANGE: u32 = 3;
 const FATTR4_SIZE: u32 = 4;
 const FATTR4_RDATTR_ERROR: u32 = 11;
+const FATTR4_CASE_INSENSITIVE: u32 = 16;
 const FATTR4_FILEHANDLE: u32 = 19;
 const FATTR4_FILEID: u32 = 20;
 const FATTR4_FILES_TOTAL: u32 = 23;
@@ -162,7 +164,12 @@ fn start(read_only: bool) -> Harness {
 
 /// A server for a session that answers the users `acl` admits
 fn start_with_acl(read_only: bool, acl: SessionACL) -> Harness {
-    let mounted = mount_with(InitFlags::empty(), acl);
+    start_with(InitFlags::empty(), read_only, acl)
+}
+
+/// A server for a session whose filesystem asks INIT for `capabilities`
+fn start_with(capabilities: InitFlags, read_only: bool, acl: SessionACL) -> Harness {
+    let mounted = mount_with(capabilities, acl);
     let nfs = Arc::new(Nfs4::new(mounted.fuse.clone(), read_only, "export"));
     Harness {
         fuse: mounted.fuse.clone(),
@@ -1749,6 +1756,19 @@ fn renames_are_checked_as_the_kernel_checks() {
     assert_eq!(harness.lookup(&root, "other"), other);
     assert_eq!(harness.lookup(&root, "link"), other);
     harness.finish();
+}
+
+/// The client is told that the filesystem is case-insensitive if it asked to be at INIT
+#[test]
+fn a_case_insensitive_filesystem_is_presented_as_one() {
+    for capabilities in [InitFlags::empty(), CASE_INSENSITIVE] {
+        let mut harness = start_with(capabilities, false, SessionACL::Owner);
+        harness.start_session();
+        let value = harness.attrs(&handle_of(ROOT), &[FATTR4_CASE_INSENSITIVE]);
+        let insensitive = u32::from(capabilities == CASE_INSENSITIVE);
+        assert_eq!(value, insensitive.to_be_bytes());
+        harness.finish();
+    }
 }
 
 #[test]
