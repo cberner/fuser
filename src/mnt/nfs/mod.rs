@@ -87,11 +87,14 @@
 //!   call begins no more NFS operations: one begun finishes, with what it sends to undo a change,
 //!   and a file it opened is closed again, as the client never learns of the open. One waiting for
 //!   a node that another request has locked, or for its turn to move an entry to another directory,
-//!   stops waiting, and fails. All this once a thread takes up the request sent in its place: no
-//!   more than 16 requests run at once, those waiting among them, so should the filesystem hold up
-//!   that many, or one that the others wait for, the mount stalls until it answers. The client can
-//!   still renew its lease meanwhile, which is answered apart, so that it does not take the server
-//!   for gone.
+//!   stops waiting, and fails. The server learns that a request was given up on only from the next
+//!   request on its slot, which after an interrupt has the next sequence id: all this as soon as it
+//!   reads that, even while every thread is taken. A request given up on while it waits its turn is
+//!   then not run at all; until then, it runs when its turn comes, as one already begun finishes.
+//!   No more than 16 requests run at once, those waiting among them, so should the filesystem hold
+//!   up that many, or one that the others wait for, the mount stalls until it answers, or until the
+//!   client gives up on those waiting. The client can still renew its lease meanwhile, which is
+//!   answered apart, so that it does not take the server for gone.
 //!
 //! macOS's client cannot send owner or group 0 while it maps ids through its identity service
 //! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC

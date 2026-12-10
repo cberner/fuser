@@ -57,6 +57,7 @@ use crate::ReplyOpen;
 use crate::ReplyStatfs;
 use crate::ReplyWrite;
 use crate::Request;
+use crate::RequestId;
 use crate::Session;
 use crate::SessionACL;
 use crate::TimeOrNow;
@@ -123,6 +124,13 @@ pub(crate) struct Counters {
     pub(crate) no_access: AtomicBool,
     pub(crate) no_flush: AtomicBool,
     pub(crate) no_create: AtomicBool,
+    /// Whether interrupts are taken, as by a filesystem that acts on them, rather than refused
+    /// as by one without `interrupt`, which has no more sent
+    pub(crate) takes_interrupts: AtomicBool,
+    /// Whether syncs are left unanswered until interrupted, then fail with EINTR, as those of a
+    /// filesystem that ends a request only then: the syncs so left, by request
+    pub(crate) interruptible_fsyncs: AtomicBool,
+    pub(crate) fsyncs_until_interrupted: Mutex<Vec<(RequestId, ReplyEmpty)>>,
     /// Attribute changes yet to be refused, as those the caller may not make are
     pub(crate) failing_setattrs: AtomicU64,
     /// What setlk fails with, if not zero
@@ -252,6 +260,14 @@ impl Counters {
         for reply in held {
             reply.ok();
         }
+    }
+
+    /// Waits for `count` syncs to be left until interrupted, failing should they not be within
+    /// 10 seconds
+    pub(crate) fn wait_for_interruptible_fsyncs(&self, count: usize) {
+        wait_until("syncs left until interrupted", || {
+            self.fsyncs_until_interrupted.lock().len() >= count
+        });
     }
 }
 
@@ -713,7 +729,7 @@ impl Filesystem for MemFs {
 
     fn fsync(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
         _datasync: bool,
@@ -728,6 +744,9 @@ impl Filesystem for MemFs {
             .is_ok()
         {
             reply.error(Errno::EIO);
+        } else if self.counters.interruptible_fsyncs.load(Ordering::SeqCst) {
+            let held = (req.unique(), reply);
+            self.counters.fsyncs_until_interrupted.lock().push(held);
         } else {
             // Read with those held locked, for `Counters::let_held_go`
             let mut held = self.counters.held_fsyncs.lock();
@@ -941,6 +960,18 @@ impl Filesystem for MemFs {
             reply.error(Errno::EACCES);
         } else {
             reply.ok();
+        }
+    }
+
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+        let mut held = self.counters.fsyncs_until_interrupted.lock();
+        if let Some(at) = held.iter().position(|(held, _)| *held == unique) {
+            held.remove(at).1.error(Errno::EINTR);
+        }
+        if self.counters.takes_interrupts.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(Errno::ENOSYS)
         }
     }
 
