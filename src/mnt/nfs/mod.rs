@@ -32,6 +32,22 @@
 //! directory is removed, once the client has not read through it for a minute, or once 64
 //! others that the client read through more recently are kept.
 //!
+//! A file removed while open stays open until CLOSE releases its handle, and OPEN tells the
+//! client so: removing an open file, or renaming another over it, then reaches the filesystem
+//! as unlink or rename, as from the kernel, rather than as a rename to a hidden
+//! `.nfs.<number>.<number>` that the client removes once the file is closed. As under FUSE,
+//! the filesystem is to keep an unlinked file for the handles that have it open until they
+//! are released, and its id with it: the id is freed with the file, as FUSE's lookup counts
+//! have it, not at the unlink, and then given to a regular file alone. A file handle is only
+//! a node id: macOS's client keeps the removed file's node under it while the file is open,
+//! and after its last close until it reclaims the vnode, and the server finds an open by its
+//! node and owner. So a regular file given the id while a handle of the removed file is open is
+//! taken for that file: opened by the same user, it joins its open, and is written and read
+//! through that handle, so that what is written to it is lost at CLOSE. A directory, symlink or
+//! special file given the id, even after the last close, is made, but fails with ESTALE, as does
+//! every lookup of it, until the vnode is reclaimed. Reads and writes through an open fail, as
+//! without one, once the filesystem answers that its node is not a regular file.
+//!
 //! The socket is in a directory made for it, which only the user running the filesystem can
 //! enter. So only that user's processes, root's and the kernel, whose NFS client the server
 //! is for, can connect: no other user can reach the server, or take its place. Whoever does
@@ -80,11 +96,11 @@
 //! - No extended attributes. Of notifications, only what they invalidate: see below.
 //! - Node ids are never forgotten: NFS has no counterpart to `FUSE_FORGET`. A filesystem may
 //!   still give a removed node's id to a new node, as one that frees ids as it removes nodes
-//!   does: the id is then taken for a node of the type that the filesystem answered to the
-//!   request sent last, as the kernel takes it, and a removed directory's for a new directory
-//!   once an entry of it is answered to a request sent since. A file handle is only a node id,
-//!   though, without its generation: a client that still holds the removed node's handle
-//!   reaches the new node.
+//!   does, though that of a file removed while open only as above. The id is then taken for a
+//!   node of the type that the filesystem answered to the request sent last, as the kernel
+//!   takes it, and a removed directory's for a new directory once an entry of it is answered
+//!   to a request sent since. A file handle is only a node id, though, without its
+//!   generation: a client that still holds the removed node's handle reaches the new node.
 //!
 //! The client is an NFS client, which caches and waits by its own rules:
 //! - Attributes are cached for a second (`actimeo=1`), whatever the filesystem's replies say
@@ -97,6 +113,13 @@
 //!   attribute of the file or directory, which has the client drop what it cached of it once
 //!   it next asks for attributes: within a second, rather than at once. Data stored with
 //!   `Notifier::store` is not cached: the file is invalidated instead.
+//! - A file removed, or renamed over, while it is open only to users other than the one
+//!   removing it, as `SessionACL::All` and `RootAndOwner` allow, is renamed to
+//!   `.nfs.<number>.<number>` first, and removed by that name once closed: the client looks
+//!   only at the remover's opens. Likewise between a user's processes, with
+//!   `vfs.generic.nfs.client.split_open_owner` set. The directory cannot be removed meanwhile,
+//!   and the file is left behind if the mount is unmounted by force first, as one in use is
+//!   when its session ends.
 //! - The mount is hard and interruptible, as a FUSE mount is: a request waits for the filesystem
 //!   however long it takes, but one whose caller gets a termination signal (SIGINT, SIGTERM,
 //!   SIGHUP, SIGQUIT or SIGKILL) fails with EINTR within a moment. Only `statfs`, which the client

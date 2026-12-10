@@ -105,7 +105,13 @@ than `backend=fskit`.
 Experimental: with the `experimental-macos-nfs` feature, fuser needs no macFUSE, on macOS 27 or
 later. It serves the filesystem over NFSv4.1 from within the process, on a
 Unix-domain socket that only the user running it can reach, and mounts it with macOS's own
-`mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
+`mount_nfs`; filesystems use the same API, and opens, byte-range locks and the removal of open
+files reach them as with FUSE, except a file open only to users other than the one removing or
+replacing it, as `SessionACL::All` and `RootAndOwner` allow, which macOS renames to a hidden
+`.nfs.*` name and removes once it is closed. A filesystem is to give the id of a file removed while
+open to no other node until every handle of the file is released, as FUSE's lookup counts have it,
+and then to a regular file alone: macOS takes a node given that id for the removed file, so that a
+file given it sooner loses what is written to it, and a directory fails with ESTALE.
 As with FUSE, a file's writes, syncs, attribute changes, renames, links and removals reach the
 filesystem one at a time, unless it asks for `InitFlags::FUSE_NODE_RWLOCK`, and a directory is
 listed through one `opendir`, whose handle is released once the directory is removed. A listing is
