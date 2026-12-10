@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use super::super::fuse::Fuse;
 use super::super::fuse::ROOT;
+use super::super::fuse::S_IFREG;
 use super::super::rpc;
 use super::super::socket_dir::SocketDir;
 use super::super::test::Counters;
@@ -303,9 +304,14 @@ fn io_args(stateid: &[u8], offset: u64, rest: impl FnOnce(&mut Vec<u8>)) -> Vec<
 
 /// READDIR's arguments, from `cookie`, for replies of up to `maxcount` bytes
 fn readdir_args(cookie: u64, maxcount: u32, attrs: &[u32]) -> Vec<u8> {
+    listing_args(cookie, 0, maxcount, attrs)
+}
+
+/// READDIR's arguments, from `cookie` of the listing that `verifier` names
+fn listing_args(cookie: u64, verifier: u64, maxcount: u32, attrs: &[u32]) -> Vec<u8> {
     args(|out| {
         out.put_u64(cookie);
-        out.put_fixed(&[0; 8]);
+        out.put_u64(verifier);
         out.put_u32(maxcount);
         out.put_u32(maxcount);
         out.extend_from_slice(&bitmap_of(attrs));
@@ -2435,6 +2441,787 @@ fn a_listing_without_end_of_what_is_not_listed_fails() {
         (OP_READDIR, readdir_args(0, 4096, &[FATTR4_TYPE])),
     ];
     assert_eq!(harness.status(&list), IO);
+    // Its handle is not kept for a listing that its client was not told of
+    await_releases(&harness.fuse);
+    assert_eq!(harness.counters.open_dirs.load(Ordering::SeqCst), 0);
+    harness.finish();
+}
+
+/// What a READDIR answered: the verifier, each name listed with its cookie, and whether the
+/// listing ended
+struct Page {
+    verifier: u64,
+    entries: Vec<(String, u64)>,
+    eof: bool,
+}
+
+impl Page {
+    /// What a READDIR answered, from what follows its status
+    fn decode(body: &[u8]) -> Self {
+        let mut reader = Reader::new(body);
+        let verifier = reader.u64().unwrap();
+        let mut entries = Vec::new();
+        while reader.bool().unwrap() {
+            let cookie = reader.u64().unwrap();
+            let name = String::from_utf8(reader.opaque().unwrap().to_vec()).unwrap();
+            // The bitmap of the attributes, and their values
+            for _ in 0..reader.u32().unwrap() {
+                reader.u32().unwrap();
+            }
+            reader.opaque().unwrap();
+            entries.push((name, cookie));
+        }
+        let eof = reader.bool().unwrap();
+        Page {
+            verifier,
+            entries,
+            eof,
+        }
+    }
+
+    fn names(&self) -> Vec<&str> {
+        self.entries.iter().map(|(name, _)| name.as_str()).collect()
+    }
+}
+
+impl Harness {
+    /// A READDIR of `dir` from `cookie` of the listing that `verifier` names, in a reply of up
+    /// to `maxcount` bytes
+    fn read_page(&mut self, dir: u64, cookie: u64, verifier: u64, maxcount: u32) -> Page {
+        let body = self.ok(&[
+            (OP_PUTFH, opaque_args(&handle_of(dir))),
+            (
+                OP_READDIR,
+                listing_args(cookie, verifier, maxcount, &[FATTR4_TYPE]),
+            ),
+        ]);
+        Page::decode(&body)
+    }
+
+    /// Lists `dir` as a client does, a reply of up to `maxcount` bytes at a time, each from the
+    /// cookie that the one before ended at, and with its verifier. `between` runs after the
+    /// first. Returns the names listed
+    fn list(&mut self, dir: u64, maxcount: u32, between: impl FnOnce(&mut Self)) -> Vec<String> {
+        let mut page = self.read_page(dir, 0, 0, maxcount);
+        let mut between = Some(between);
+        let mut names = Vec::new();
+        loop {
+            names.extend(page.entries.iter().map(|(name, _)| name.clone()));
+            if page.eof {
+                return names;
+            }
+            if let Some(between) = between.take() {
+                between(self);
+            }
+            let (_, cookie) = page.entries.last().expect("an entry, or the end");
+            page = self.read_page(dir, *cookie, page.verifier, maxcount);
+        }
+    }
+}
+
+/// As by a filesystem that lists a directory as it was when it was opened, at offsets into
+/// that, which hold within that open alone: as through the kernel, one open serves the whole
+/// listing, however many replies it takes
+#[test]
+fn a_listing_is_read_through_one_open_of_its_directory() {
+    let mut harness = start(false);
+    harness.start_session();
+    let counters = harness.counters.clone();
+    counters.snapshot_listings.store(true, Ordering::SeqCst);
+    let names = ["b", "c", "d", "e", "f", "g"];
+    // Between the first reply and the next: nothing, the removal of an entry listed, as by a
+    // client that removes what it lists, or a new entry
+    let changes: [fn(&mut Harness, &[u8]); 3] = [
+        |_, _| {},
+        |harness, dir| {
+            harness.ok(&remove_ops(dir, b"b"));
+        },
+        |harness, dir| {
+            harness.make_dir(dir, "a", 0o755);
+        },
+    ];
+    for (case, change) in changes.into_iter().enumerate() {
+        let name = format!("dir{case}");
+        let entry = harness.fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap();
+        let dir = entry.nodeid;
+        for name in names {
+            harness.fuse.mkdir(dir, name.as_bytes(), 0o755).unwrap();
+        }
+        let opened = counters.dirs_opened.load(Ordering::SeqCst);
+        // An entry a reply
+        let listed = harness.list(dir, 200, |harness| {
+            change(harness, &handle_of(dir));
+        });
+        // Each entry there throughout is listed, once
+        assert_eq!(listed, names, "case {case}");
+        assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), opened + 1);
+    }
+    harness.finish();
+}
+
+/// macOS's client drops a listing that it read to the end once the second has changed since it
+/// began, at its application's next read of the directory, and reads on from where that has got
+/// to, with the listing's verifier. As after Rust's `remove_dir_all` removed what it read
+#[test]
+fn a_listing_is_read_again_through_its_open_after_its_end() {
+    let mut harness = start(false);
+    harness.start_session();
+    harness
+        .counters
+        .snapshot_listings
+        .store(true, Ordering::SeqCst);
+    for name in ["b", "c", "d", "e", "f", "g", "h", "i"] {
+        harness.fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap();
+    }
+    let whole = harness.read_page(ROOT, 0, 0, 1 << 20);
+    assert!(whole.eof);
+    let read = &whole.entries[..4];
+    for (name, _) in read {
+        harness.ok(&remove_ops(&handle_of(ROOT), name.as_bytes()));
+    }
+    let (_, cookie) = read.last().unwrap();
+    let again = harness.read_page(ROOT, *cookie, whole.verifier, 1 << 20);
+    assert_eq!((again.names(), again.eof), (vec!["f", "g", "h", "i"], true));
+    assert_eq!(harness.counters.dirs_opened.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+#[test]
+fn a_listing_is_kept_for_its_client_for_a_while() {
+    // Every user admitted, for a READDIR by another
+    let mut harness = start_with_acl(false, SessionACL::All);
+    harness.start_session();
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    let open = || counters.open_dirs.load(Ordering::SeqCst);
+    for name in ["b", "c", "d"] {
+        harness.fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap();
+    }
+    let first = harness.read_page(ROOT, 0, 0, 200);
+    assert_ne!(first.verifier, 0);
+    let (_, cookie) = first.entries[0];
+    let next = harness.read_page(ROOT, cookie, first.verifier, 200);
+    assert_eq!((next.verifier, opened(), open()), (first.verifier, 1, 1));
+    // A listing from the start is a new one, whose open is kept in place of the other: the
+    // client keeps one verifier for each directory
+    let restarted = harness.read_page(ROOT, 0, first.verifier, 200);
+    assert_ne!(restarted.verifier, first.verifier);
+    await_releases(&harness.fuse);
+    assert_eq!((opened(), open()), (2, 1));
+    // One whose verifier names no listing kept is read from a new open, at the cookie's offset
+    let unknown = harness.read_page(ROOT, cookie, first.verifier, 1 << 20);
+    assert_eq!(unknown.names(), ["c", "d"]);
+    assert!(![first.verifier, restarted.verifier].contains(&unknown.verifier));
+    assert_eq!(opened(), 3);
+    // Another user's is not read through this one's open
+    let list = [
+        (OP_PUTFH, opaque_args(&handle_of(ROOT))),
+        (
+            OP_READDIR,
+            listing_args(cookie, unknown.verifier, 1 << 20, &[FATTR4_TYPE]),
+        ),
+    ];
+    assert_eq!(harness.status_as(test_user().uid + 1, &list), 0);
+    await_releases(&harness.fuse);
+    assert_eq!((opened(), open()), (4, 1));
+    // Released once unused for a while
+    harness.fuse.release_idle_listings(Duration::from_secs(60));
+    await_releases(&harness.fuse);
+    assert_eq!(open(), 1);
+    harness.fuse.release_idle_listings(Duration::ZERO);
+    await_releases(&harness.fuse);
+    assert_eq!(open(), 0);
+    // And no more are kept than 64, each of a directory of its own
+    for index in 0..100 {
+        let name = format!("dir{index}");
+        let dir = harness.fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap();
+        harness.read_page(dir.nodeid, 0, 0, 200);
+    }
+    await_releases(&harness.fuse);
+    assert_eq!(open(), 64);
+    // Those kept are released before the filesystem is destroyed
+    harness.finish();
+}
+
+/// Removes what `dir` holds, then it, as Rust's `remove_dir_all` does through macOS's client.
+/// The client's first READDIR of a directory reads it to its end. The application takes
+/// `batch` entries of it at a time, and removes each, a directory ("d...") once it has removed
+/// what that holds likewise. Then the client, which drops what it cached of the directory as
+/// entries go, reads on from where the application has got to, with the listing's verifier.
+/// Returns how many entries of `dir` were listed
+fn remove_dir_all(harness: &mut Harness, parent: u64, name: &str, batch: usize) -> usize {
+    let dir = harness.fuse.lookup(parent, name.as_bytes()).unwrap().nodeid;
+    let first = harness.read_page(dir, 0, 0, 1 << 20);
+    assert!(first.eof);
+    let mut entries = first.entries;
+    let mut listed = 0;
+    while !entries.is_empty() {
+        let taken = &entries[..batch.min(entries.len())];
+        for (name, _) in taken {
+            if name.starts_with('d') {
+                remove_dir_all(harness, dir, name, batch);
+            } else {
+                harness.ok(&remove_ops(&handle_of(dir), name.as_bytes()));
+            }
+        }
+        listed += taken.len();
+        let (_, cookie) = taken[taken.len() - 1];
+        entries = harness
+            .read_page(dir, cookie, first.verifier, 1 << 20)
+            .entries;
+    }
+    harness.ok(&remove_ops(&handle_of(parent), name.as_bytes()));
+    listed
+}
+
+/// A walk that lists more directories between two reads of one than are kept, as Rust's
+/// `remove_dir_all` does of a wide tree, still reads that one on through its open: those it
+/// removed are not kept, as no client reads them on
+#[test]
+fn a_wide_tree_is_removed_as_it_is_listed() {
+    let mut harness = start(false);
+    harness.start_session();
+    let counters = harness.counters.clone();
+    counters.snapshot_listings.store(true, Ordering::SeqCst);
+    let fuse = harness.fuse.clone();
+    let top = fuse.mkdir(ROOT, b"top", 0o755).unwrap().nodeid;
+    for index in 0..100 {
+        let name = format!("d{index:03}");
+        let dir = fuse.mkdir(top, name.as_bytes(), 0o755).unwrap().nodeid;
+        fuse.mknod(dir, b"f", S_IFREG | 0o644, 0).unwrap();
+        let inner = fuse.mkdir(dir, b"d", 0o755).unwrap().nodeid;
+        fuse.mknod(inner, b"f", S_IFREG | 0o644, 0).unwrap();
+    }
+    let opened = counters.dirs_opened.load(Ordering::SeqCst);
+    // More directories in one batch than 64, the listings kept
+    assert_eq!(remove_dir_all(&mut harness, ROOT, "top", 70), 100);
+    // Each opened once, and released as it was removed
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst) - opened, 201);
+    await_releases(&harness.fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    harness.finish();
+}
+
+/// A directory of b..g, listed as it was when opened, and the first page of a listing of it,
+/// whose entry is then removed, as `remove_dir_all` removes what it reads
+fn listed_in_part(harness: &mut Harness) -> (u64, Page) {
+    harness.start_session();
+    let counters = harness.counters.clone();
+    counters.snapshot_listings.store(true, Ordering::SeqCst);
+    let dir = harness.fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    for name in ["b", "c", "d", "e", "f", "g"] {
+        harness.fuse.mkdir(dir, name.as_bytes(), 0o755).unwrap();
+    }
+    let first = harness.read_page(dir, 0, 0, 200);
+    assert_eq!(first.names(), ["b"]);
+    harness.ok(&remove_ops(&handle_of(dir), b"b"));
+    (dir, first)
+}
+
+/// A READDIR of `dir` from `cookie` of the listing that `verifier` names, the session's next,
+/// sent from a thread once the filesystem is to hold its lookup of "c", which it then holds
+fn held_readdir(
+    harness: &mut Harness,
+    dir: u64,
+    cookie: u64,
+    verifier: u64,
+) -> JoinHandle<Vec<u8>> {
+    *harness.counters.held_name.lock() = Some("c".into());
+    let readdir = listing_args(cookie, verifier, 200, &[FATTR4_TYPE]);
+    let ops = [
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        (OP_READDIR, readdir),
+    ];
+    let reading = harness.send_from_thread(&ops);
+    harness.counters.wait_for_held_lookup();
+    reading
+}
+
+/// A READDIR of `dir` on `slot` of the session, with `sequence`
+fn read_page_on(
+    harness: &mut Harness,
+    (slot, sequence): (u32, u32),
+    dir: u64,
+    cookie: u64,
+    verifier: u64,
+) -> Page {
+    let ops = [
+        sequence_on(&harness.session.unwrap(), slot, sequence),
+        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        (
+            OP_READDIR,
+            listing_args(cookie, verifier, 200, &[FATTR4_TYPE]),
+        ),
+    ];
+    let (status, body) = compound_result(&ops, &harness.compound_raw(1, &ops));
+    assert_eq!(status, 0);
+    Page::decode(&body)
+}
+
+/// A READDIR that its client gave up on, as when the process listing was interrupted, ends all
+/// the same: its listing is not kept in place of the one begun since, which the client reads
+/// on, as when the process runs again
+#[test]
+fn a_readdir_given_up_on_does_not_push_out_the_listing_begun_since() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    let (_, cookie_b) = first.entries[0];
+    let reading = held_readdir(&mut harness, dir, cookie_b, first.verifier);
+    // From the start again, the slot's next request, which gives the other up
+    let again = harness.read_page(dir, 0, 0, 200);
+    assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+    assert_eq!((again.names(), opened()), (vec!["c"], 2));
+    harness.ok(&remove_ops(&handle_of(dir), b"c"));
+    counters.answer_held_lookup();
+    reading.join().unwrap();
+    await_releases(&harness.fuse);
+    let (_, cookie_c) = again.entries[0];
+    let next = harness.read_page(dir, cookie_c, again.verifier, 200);
+    assert_eq!((next.names(), opened()), (vec!["d"], 2));
+    harness.finish();
+}
+
+/// The same, where the server is never told that the client gave the READDIR up, as the client
+/// sends no more on its slot: one begun before another of its directory that is kept already
+/// is not kept in its place
+#[test]
+fn a_readdir_abandoned_does_not_push_out_the_listing_begun_since() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    let (_, cookie_b) = first.entries[0];
+    let reading = held_readdir(&mut harness, dir, cookie_b, first.verifier);
+    let again = read_page_on(&mut harness, (1, 1), dir, 0, 0);
+    assert_eq!(harness.mounted.transport().interrupts_sent(), 0);
+    assert_eq!((again.names(), opened()), (vec!["c"], 2));
+    let mut remove = vec![sequence_on(&harness.session.unwrap(), 1, 2)];
+    remove.extend(remove_ops(&handle_of(dir), b"c"));
+    let (status, _) = compound_result(&remove, &harness.compound_raw(1, &remove));
+    assert_eq!(status, 0);
+    counters.answer_held_lookup();
+    reading.join().unwrap();
+    await_releases(&harness.fuse);
+    let (_, cookie_c) = again.entries[0];
+    let next = read_page_on(&mut harness, (1, 3), dir, cookie_c, again.verifier);
+    assert_eq!((next.names(), opened()), (vec!["d"], 2));
+    harness.finish();
+}
+
+/// A READDIR given up on, with no listing of its directory begun since, keeps its listing: the
+/// client still holds its verifier, and may ask again
+#[test]
+fn a_readdir_given_up_on_keeps_its_listing_for_the_client_to_read_on() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let (_, cookie_b) = first.entries[0];
+    let reading = held_readdir(&mut harness, dir, cookie_b, first.verifier);
+    harness.ok(&[(OP_PUTROOTFH, vec![])]);
+    assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+    counters.answer_held_lookup();
+    reading.join().unwrap();
+    await_releases(&harness.fuse);
+    let again = harness.read_page(dir, cookie_b, first.verifier, 200);
+    assert_eq!(again.names(), ["c"]);
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+/// A listing begun for a READDIR that its client gave up on is not kept, as the client never
+/// learns its verifier: not in place of an older listing of its directory, which the client
+/// reads on
+#[test]
+fn a_listing_begun_for_a_readdir_given_up_on_is_not_kept() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    // Another process lists the directory from the start, and is interrupted
+    let reading = held_readdir(&mut harness, dir, 0, 0);
+    let (_, cookie_b) = first.entries[0];
+    let second = harness.read_page(dir, cookie_b, first.verifier, 200);
+    assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+    assert_eq!(second.verifier, first.verifier);
+    assert_eq!((second.names(), opened()), (vec!["c"], 2));
+    harness.ok(&remove_ops(&handle_of(dir), b"c"));
+    counters.answer_held_lookup();
+    reading.join().unwrap();
+    await_releases(&harness.fuse);
+    let (_, cookie_c) = second.entries[0];
+    let third = harness.read_page(dir, cookie_c, first.verifier, 200);
+    assert_eq!((third.names(), opened()), (vec!["d"], 2));
+    harness.finish();
+}
+
+/// A READDIR that is looking entries up as the server shuts down, as on an unmount by force,
+/// has its listing's handle released before the filesystem is destroyed: one opened for it,
+/// or one kept since the listing's last READDIR. It answers with what it read: entries whose
+/// lookups fail once the connection has closed are listed with the error where the client asked
+/// for RDATTR_ERROR, as macOS's does, and fail the READDIR where not
+#[test]
+fn a_listing_being_read_at_shutdown_is_released() {
+    let types = [FATTR4_TYPE];
+    // As macOS's client asks, so that the READDIR goes on past lookups that fail
+    let with_errors = [FATTR4_TYPE, FATTR4_RDATTR_ERROR];
+    let cases = [
+        (false, &types[..], IO),
+        (false, &with_errors[..], 0),
+        (true, &types[..], IO),
+    ];
+    for (case, (kept, attrs, answered)) in cases.into_iter().enumerate() {
+        let mut harness = start(false);
+        harness.start_session();
+        let counters = harness.counters.clone();
+        for name in ["b", "c", "d"] {
+            harness.fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap();
+        }
+        let (cookie, verifier) = if kept {
+            let first = harness.read_page(ROOT, 0, 0, 200);
+            (first.entries[0].1, first.verifier)
+        } else {
+            (0, 0)
+        };
+        *counters.held_name.lock() = Some("c".into());
+        let readdir = listing_args(cookie, verifier, 1 << 20, attrs);
+        let ops = [
+            harness.next_sequence(false),
+            (OP_PUTFH, opaque_args(&handle_of(ROOT))),
+            (OP_READDIR, readdir),
+        ];
+        let reading = harness.send_from_thread(&ops);
+        counters.wait_for_held_lookup();
+        assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 1, "case {case}");
+        harness.nfs.shutdown();
+        counters.answer_held_lookup();
+        let (status, _) = compound_result(&ops, &reading.join().unwrap());
+        assert_eq!(status, answered, "case {case}");
+        // Which checks that no directory was open when the filesystem was destroyed
+        harness.finish();
+    }
+}
+
+/// A READDIR of `dir` from `cookie` of the listing that `verifier` names, asking for `attrs`:
+/// the session's next COMPOUND
+fn readdir_ops(harness: &mut Harness, dir: u64, cookie: u64, verifier: u64, attrs: &[u32]) -> Ops {
+    vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        (OP_READDIR, listing_args(cookie, verifier, 200, attrs)),
+    ]
+}
+
+/// A change of `dir`'s mode on slot 1 of the session, sent from a thread once the filesystem is
+/// to hold it, which it then holds, and the directory with it
+fn held_chmod(harness: &mut Harness, dir: u64) -> (Ops, JoinHandle<Vec<u8>>) {
+    harness.counters.hold_setattrs.store(true, Ordering::SeqCst);
+    let ops = vec![
+        sequence_on(&harness.session.unwrap(), 1, 1),
+        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        (
+            OP_SETATTR,
+            setattr_args(FATTR4_MODE, &0o755u32.to_be_bytes()),
+        ),
+    ];
+    let changing = harness.send_from_thread(&ops);
+    harness.counters.wait_for_held_setattrs(1);
+    (ops, changing)
+}
+
+/// Answers the directory reads that the filesystem holds, failing them with EINTR, as one may
+/// that was interrupted, if `interrupted`
+fn answer_held_readdirs(counters: &Counters, interrupted: bool) {
+    counters.hold_readdirs.store(false, Ordering::SeqCst);
+    for reply in std::mem::take(&mut *counters.held_readdirs.lock()) {
+        if interrupted {
+            reply.error(Errno::EINTR);
+        } else {
+            reply.ok();
+        }
+    }
+}
+
+/// Two processes list a directory at once, neither interrupted, and a READDIR of the older
+/// listing is answered after the first of one begun since: the client reads on with the older
+/// listing's verifier, as macOS's client keeps that of the READDIR reply it took last. So its
+/// handle is kept alongside the newer listing's, not let go for it
+#[test]
+fn a_readdir_answered_last_keeps_its_listing_alongside_one_begun_since() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    let (_, cookie_b) = first.entries[0];
+    *counters.held_name.lock() = Some("c".into());
+    let ops = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &[FATTR4_TYPE]);
+    let reading = harness.send_from_thread(&ops);
+    counters.wait_for_held_lookup();
+    // The other process's, on slot 1, is answered first
+    let other = read_page_on(&mut harness, (1, 1), dir, 0, 0);
+    assert_eq!((other.names(), opened()), (vec!["c"], 2));
+    counters.answer_held_lookup();
+    let (status, body) = compound_result(&ops, &reading.join().unwrap());
+    assert_eq!(status, 0);
+    let page = Page::decode(&body);
+    assert_eq!((page.names(), page.verifier), (vec!["c"], first.verifier));
+    // The first process removes what it read, as `remove_dir_all` does, and reads on
+    harness.ok(&remove_ops(&handle_of(dir), b"c"));
+    let (_, cookie_c) = page.entries[0];
+    let next = harness.read_page(dir, cookie_c, first.verifier, 200);
+    assert_eq!((next.names(), opened()), (vec!["d"], 2));
+    harness.finish();
+}
+
+/// The same where both READDIRs read on the listing whose verifier the client holds, from
+/// different cookies: the second finds its handle in use, reads through an open of its own, and
+/// is answered first. The first, answered last, leaves the client with the listing's verifier
+#[test]
+fn a_readdir_answered_last_keeps_its_listing_alongside_one_opened_meanwhile() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    let (_, cookie_b) = first.entries[0];
+    let second = harness.read_page(dir, cookie_b, first.verifier, 200);
+    assert_eq!(
+        (second.names(), second.verifier),
+        (vec!["c"], first.verifier)
+    );
+    harness.ok(&remove_ops(&handle_of(dir), b"c"));
+    // The first process reads on, its READDIR waiting while "d" is looked up
+    *counters.held_name.lock() = Some("d".into());
+    let (_, cookie_c) = second.entries[0];
+    let ops = readdir_ops(&mut harness, dir, cookie_c, first.verifier, &[FATTR4_TYPE]);
+    let reading = harness.send_from_thread(&ops);
+    counters.wait_for_held_lookup();
+    // Another reads on from an earlier cookie, on slot 1
+    let other = read_page_on(&mut harness, (1, 1), dir, cookie_b, first.verifier);
+    assert_ne!(other.verifier, first.verifier);
+    assert_eq!(opened(), 2);
+    counters.answer_held_lookup();
+    let (status, body) = compound_result(&ops, &reading.join().unwrap());
+    assert_eq!(status, 0);
+    let page = Page::decode(&body);
+    assert_eq!((page.names(), page.verifier), (vec!["d"], first.verifier));
+    harness.ok(&remove_ops(&handle_of(dir), b"d"));
+    let (_, cookie_d) = page.entries[0];
+    let next = harness.read_page(dir, cookie_d, first.verifier, 200);
+    assert_eq!((next.names(), opened()), (vec!["e"], 2));
+    harness.finish();
+}
+
+/// A READDIR given up on as it waits for its directory, which another request is changing,
+/// fails with EINTR, which its client never sees: the client reads on with the listing's
+/// verifier, through the listing's handle
+#[test]
+fn a_readdir_given_up_on_as_it_waits_for_its_directory_keeps_its_listing() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let (chmod, changing) = held_chmod(&mut harness, dir);
+    let (_, cookie_b) = first.entries[0];
+    let ops = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &[FATTR4_TYPE]);
+    let reading = harness.send_from_thread(&ops);
+    // As it waits for the directory, its process is interrupted: the slot's next request gives
+    // the READDIR up
+    wait_until("the READDIR waits for its directory", || {
+        harness.fuse.lock_waiters() == 1
+    });
+    harness.ok(&[(OP_PUTROOTFH, vec![])]);
+    wait_until("the READDIR given up on stops waiting", || {
+        reading.is_finished()
+    });
+    assert_eq!(compound_result(&ops, &reading.join().unwrap()).0, IO);
+    counters.hold_setattrs.store(false, Ordering::SeqCst);
+    counters.answer_held_setattrs();
+    assert_eq!(compound_result(&chmod, &changing.join().unwrap()).0, 0);
+    let again = harness.read_page(dir, cookie_b, first.verifier, 200);
+    assert_eq!(again.names(), ["c"]);
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+/// A READDIR given up on as the filesystem reads its directory keeps its listing likewise,
+/// whether the filesystem answers the read or fails it with EINTR, as the interrupt asks
+#[test]
+fn a_readdir_given_up_on_as_its_directory_is_read_keeps_its_listing() {
+    for interrupted in [false, true] {
+        let mut harness = start(false);
+        let (dir, first) = listed_in_part(&mut harness);
+        let counters = harness.counters.clone();
+        counters.takes_interrupts.store(true, Ordering::SeqCst);
+        counters.hold_readdirs.store(true, Ordering::SeqCst);
+        let (_, cookie_b) = first.entries[0];
+        let attrs = [FATTR4_TYPE, FATTR4_RDATTR_ERROR];
+        let ops = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
+        let reading = harness.send_from_thread(&ops);
+        counters.wait_for_held_readdirs(1);
+        harness.ok(&[(OP_PUTROOTFH, vec![])]);
+        assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+        answer_held_readdirs(&counters, interrupted);
+        reading.join().unwrap();
+        let again = harness.read_page(dir, cookie_b, first.verifier, 200);
+        assert_eq!(again.names(), ["c"], "interrupted: {interrupted}");
+        assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+        harness.finish();
+    }
+}
+
+/// A process that reads on after EINTR, as Go's `os` package does, sends its READDIR again,
+/// as the slot's next request, which gives up the one the filesystem is reading the directory
+/// for. The retry waits for that one to hand the listing's handle back, and reads on through
+/// it, whether the filesystem answers the interrupted read or fails it with EINTR
+#[test]
+fn a_readdir_sent_again_reads_on_through_the_handle_of_the_one_given_up() {
+    for interrupted in [false, true] {
+        let mut harness = start(false);
+        let (dir, first) = listed_in_part(&mut harness);
+        let counters = harness.counters.clone();
+        counters.takes_interrupts.store(true, Ordering::SeqCst);
+        counters.hold_readdirs.store(true, Ordering::SeqCst);
+        let (_, cookie_b) = first.entries[0];
+        let attrs = [FATTR4_TYPE, FATTR4_RDATTR_ERROR];
+        let ops = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
+        let reading = harness.send_from_thread(&ops);
+        counters.wait_for_held_readdirs(1);
+        let retry = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
+        // Read as the connection reads it, which gives the other up
+        let (call, arrival) = harness.read_now(&retry);
+        assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+        let nfs = harness.nfs.clone();
+        let retrying = std::thread::spawn(move || answer_read(&nfs, &call, arrival));
+        wait_until("the retry waits for the handle", || {
+            harness.fuse.listing_waiters() == 1
+        });
+        answer_held_readdirs(&counters, interrupted);
+        reading.join().unwrap();
+        let (status, body) = compound_result(&retry, &retrying.join().unwrap());
+        assert_eq!(status, 0, "interrupted: {interrupted}");
+        let page = Page::decode(&body);
+        assert_eq!((page.names(), page.verifier), (vec!["c"], first.verifier));
+        assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+        harness.finish();
+    }
+}
+
+/// The same where the READDIR given up waits for its directory, which another request is
+/// changing: it stops waiting, and hands the handle back, whether before the retry comes to
+/// take it or after
+#[test]
+fn a_readdir_sent_again_reads_on_through_the_handle_of_the_one_given_up_waiting() {
+    for _ in 0..10 {
+        let mut harness = start(false);
+        let (dir, first) = listed_in_part(&mut harness);
+        let counters = harness.counters.clone();
+        let (chmod, changing) = held_chmod(&mut harness, dir);
+        let (_, cookie_b) = first.entries[0];
+        let attrs = [FATTR4_TYPE, FATTR4_RDATTR_ERROR];
+        let ops = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
+        let reading = harness.send_from_thread(&ops);
+        wait_until("the READDIR waits for its directory", || {
+            harness.fuse.lock_waiters() == 1
+        });
+        let retry = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
+        // Read as the connection reads it, which gives the other up
+        let (call, arrival) = harness.read_now(&retry);
+        let nfs = harness.nfs.clone();
+        let retrying = std::thread::spawn(move || answer_read(&nfs, &call, arrival));
+        wait_until("the READDIR given up on stops waiting", || {
+            reading.is_finished()
+        });
+        assert_eq!(compound_result(&ops, &reading.join().unwrap()).0, IO);
+        wait_until("the retry waits for the directory in its turn", || {
+            harness.fuse.lock_waiters() == 1
+        });
+        counters.hold_setattrs.store(false, Ordering::SeqCst);
+        counters.answer_held_setattrs();
+        assert_eq!(compound_result(&chmod, &changing.join().unwrap()).0, 0);
+        let (status, body) = compound_result(&retry, &retrying.join().unwrap());
+        assert_eq!(status, 0);
+        let page = Page::decode(&body);
+        assert_eq!((page.names(), page.verifier), (vec!["c"], first.verifier));
+        assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+        harness.finish();
+    }
+}
+
+/// A READDIR waiting for the handle of one given up on stops waiting once given up on itself,
+/// as by the next request on its slot. The one it waited for keeps its listing all the same
+#[test]
+fn a_readdir_given_up_on_as_it_waits_for_a_listings_handle_stops_waiting() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let (_, cookie_b) = first.entries[0];
+    let reading = held_readdir(&mut harness, dir, cookie_b, first.verifier);
+    let retry = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &[FATTR4_TYPE]);
+    let retrying = harness.send_from_thread(&retry);
+    // As it waits for the handle
+    wait_until("the retry waits for the handle", || {
+        harness.fuse.listing_waiters() == 1
+    });
+    assert!(!retrying.is_finished());
+    harness.ok(&[(OP_PUTROOTFH, vec![])]);
+    let started = Instant::now();
+    while !retrying.is_finished() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
+    let stopped = retrying.is_finished();
+    counters.answer_held_lookup();
+    reading.join().unwrap();
+    assert!(stopped, "it waited on once given up on");
+    assert_eq!(compound_result(&retry, &retrying.join().unwrap()).0, IO);
+    let again = harness.read_page(dir, cookie_b, first.verifier, 200);
+    assert_eq!(again.names(), ["c"]);
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+/// A READDIR given up on looks no more entries up, as nothing more of it reaches its client: so
+/// one sent again, which waits for the listing's handle, waits only for the request that the
+/// first had in flight, as getdents(2) waits for one interrupted on the same open
+#[test]
+fn a_readdir_given_up_on_looks_no_more_entries_up() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let (_, cookie_b) = first.entries[0];
+    // With room for all the rest, which tests' budget leaves the time to look up
+    let readdir = |harness: &mut Harness| -> Ops {
+        let readdir = listing_args(cookie_b, first.verifier, 4000, &[FATTR4_TYPE]);
+        vec![
+            harness.next_sequence(false),
+            (OP_PUTFH, opaque_args(&handle_of(dir))),
+            (OP_READDIR, readdir),
+        ]
+    };
+    *counters.held_name.lock() = Some("c".into());
+    let ops = readdir(&mut harness);
+    let reading = harness.send_from_thread(&ops);
+    counters.wait_for_held_lookup();
+    // Its process is interrupted, and reads on at once: the same READDIR, which gives it up
+    let retry = readdir(&mut harness);
+    let (call, arrival) = harness.read_now(&retry);
+    let nfs = harness.nfs.clone();
+    let retrying = std::thread::spawn(move || answer_read(&nfs, &call, arrival));
+    *counters.held_name.lock() = Some("d".into());
+    counters.answer_held_lookup();
+    wait_until("the READDIR given up on ends, without looking d up", || {
+        reading.is_finished()
+    });
+    reading.join().unwrap();
+    // As the retry looks it up
+    counters.wait_for_held_lookup();
+    counters.answer_held_lookup();
+    let (status, body) = compound_result(&retry, &retrying.join().unwrap());
+    assert_eq!(status, 0);
+    let page = Page::decode(&body);
+    let names = vec!["c", "d", "e", "f", "g"];
+    assert_eq!((page.names(), page.verifier), (names, first.verifier));
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
     harness.finish();
 }
 

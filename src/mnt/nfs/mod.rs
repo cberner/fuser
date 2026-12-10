@@ -23,6 +23,16 @@
 //!
 //! OPEN and CLOSE reach the filesystem as open and release, byte-range locks as getlk and
 //! setlk, and each session's reply cache keeps a retransmitted request from running twice.
+//! NFS has no open of a directory, yet a listing reaches the filesystem through one opendir,
+//! as through the kernel, however many READDIRs the client reads it with: their cookie
+//! verifier names the listing, whose handle is kept from one to the next. It is kept past the
+//! listing's end too, as the client reads a listing again from where its application has got
+//! to once it drops what it cached of it. It is released once a newer listing of the directory
+//! is kept in its place, as the client keeps one verifier for each directory, once the
+//! directory is removed, once the client has not read through it for a minute, or once 64
+//! others that the client read through more recently are kept. One that a READDIR opens as its
+//! directory is removed, or after, may be kept all the same, until it goes unused for a minute,
+//! a newer listing replaces it, or others push it out.
 //!
 //! The socket is in a directory made for it, which only the user running the filesystem can
 //! enter. So only that user's processes, root's and the kernel, whose NFS client the server
@@ -42,7 +52,7 @@
 //! checks in its place: a sticky directory's entries, and that no directory is moved below
 //! itself. It also locks a node as the kernel locks its inode, so that a file's writes, syncs,
 //! changes of attributes, renames, links and removals, which the client may send without
-//! waiting for each other, reach the filesystem one at a time, as do a directory's listings
+//! waiting for each other, reach the filesystem one at a time, as do a directory's `readdir`s
 //! and changes of entries or attributes. What was checked of an entry thus still holds when
 //! the filesystem is asked to change it. A filesystem that orders these itself asks at INIT for
 //! `InitFlags::FUSE_NODE_RWLOCK`, as with macFUSE: all but changes of entries then reach it as
@@ -58,6 +68,14 @@
 //! - What `flush` fails with is logged, and does not reach `close`: the macOS client loses
 //!   count of a file's opens when closing one fails. `write` and `fsync` are where to report
 //!   that data was not written.
+//! - A listing whose handle is no longer kept, or that another user reads on, is read through
+//!   a new open, from where the client got to: `readdir` offsets should hold from one open to
+//!   the next, as for any NFS export. So is a listing that a walk last read before listing 64
+//!   other directories, not counting those it removed. Through one open, the client may also
+//!   ask again from offsets answered before the last `readdir` reply, as an application that
+//!   seeks may through the kernel: after the listing's end, as above, and where a READDIR's
+//!   reply ends before the last `readdir` reply read for it, as when its entries take long to
+//!   look up. A directory handle that can only read on fails there.
 //! - No extended attributes. Of notifications, only what they invalidate: see below.
 //! - Node ids are never forgotten. NFS has no counterpart to `FUSE_FORGET`, and a file handle
 //!   is only a node id: were it forgotten, the filesystem could give the id to a new file,
