@@ -141,6 +141,12 @@ impl ChannelSender {
     pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         unsafe { BackingId::wrap_raw(&self.0, id) }
     }
+
+    /// Whether both send through the same device
+    #[cfg(test)]
+    pub(crate) fn same_device(&self, other: &ChannelSender) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// On NetBSD the device is a `SOCK_SEQPACKET` socket to perfused. A send there fails with

@@ -10,6 +10,7 @@ use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::os::fd::BorrowedFd;
+use std::sync::Arc;
 use std::time::Duration;
 
 use log::error;
@@ -21,6 +22,7 @@ use crate::FileType;
 use crate::PollEvents;
 use crate::StatxAttr;
 use crate::channel::ChannelSender;
+use crate::interrupt::LoopRequests;
 use crate::ll::Generation;
 use crate::ll::INodeNo;
 use crate::ll::flags::fopen_flags::FopenFlags;
@@ -37,6 +39,9 @@ use crate::passthrough::BackingId;
 #[derive(Debug)]
 pub(crate) enum ReplySender {
     Channel(ChannelSender),
+    /// For a request whose interrupts the session tracks, which it stops once it is answered.
+    /// Sent through the device that read it, as an untracked one is
+    Tracked(Arc<LoopRequests>),
     #[cfg(test)]
     Assert(AssertSender),
     #[cfg(test)]
@@ -50,6 +55,7 @@ impl ReplySender {
     pub(crate) fn send(&self, data: &[IoSlice<'_>]) -> std::io::Result<()> {
         match self {
             ReplySender::Channel(sender) => sender.send(data),
+            ReplySender::Tracked(requests) => requests.sender().send(data),
             #[cfg(test)]
             ReplySender::Assert(sender) => sender.send(data),
             #[cfg(test)]
@@ -76,6 +82,7 @@ impl ReplySender {
     pub(crate) fn open_backing(&self, fd: BorrowedFd<'_>) -> std::io::Result<BackingId> {
         match self {
             ReplySender::Channel(sender) => sender.open_backing(fd),
+            ReplySender::Tracked(requests) => requests.sender().open_backing(fd),
             #[cfg(test)]
             ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
                 unreachable!()
@@ -87,6 +94,7 @@ impl ReplySender {
     pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         match self {
             ReplySender::Channel(sender) => unsafe { sender.wrap_backing(id) },
+            ReplySender::Tracked(requests) => unsafe { requests.sender().wrap_backing(id) },
             #[cfg(test)]
             ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
                 unreachable!()
@@ -150,6 +158,10 @@ impl ReplyRaw {
     fn try_send_ll_mut(&mut self, response: &impl Response) -> std::io::Result<()> {
         assert!(self.sender.is_some());
         let sender = self.sender.take().unwrap();
+        if let ReplySender::Tracked(requests) = &sender {
+            // Before the kernel has the answer, and may give a new request the same unique
+            requests.answered(self.unique.0);
+        }
         response.with_iovec(self.unique, |iov| sender.send(iov))
     }
     pub(crate) fn try_send_ll(mut self, response: &impl Response) -> std::io::Result<()> {
