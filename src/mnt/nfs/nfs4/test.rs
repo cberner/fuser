@@ -1,15 +1,20 @@
 //! The NFSv4.1 server, called with RPC messages as a client would send them, against a real
 //! session over the in-process transport, with an in-memory filesystem behind it.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
 use super::super::fuse::Fuse;
 use super::super::fuse::ROOT;
 use super::super::rpc;
+use super::super::socket_dir::SocketDir;
 use super::super::test::Counters;
 use super::super::test::NAME_MAX;
 use super::super::test::TestMount;
@@ -26,6 +31,7 @@ use super::lock::ByteRange;
 use super::lock::LockType;
 use super::session::MAX_CLIENTS;
 use super::session::MAX_SESSIONS;
+use crate::Errno;
 use crate::INodeNo;
 use crate::InitFlags;
 use crate::SessionACL;
@@ -355,8 +361,14 @@ fn commit_args() -> Vec<u8> {
 
 /// Sends a COMPOUND's call message, returning the whole of its reply
 fn send_compound(nfs: &Nfs4, call: &[u8]) -> Vec<u8> {
+    answer_read(nfs, call, rpc::arrived(nfs, call).0)
+}
+
+/// Answers a COMPOUND's call message, of which the server said `arrival` as it read it,
+/// returning the whole of its reply
+fn answer_read(nfs: &Nfs4, call: &[u8], arrival: u64) -> Vec<u8> {
     let xid = u32::from_be_bytes(call[..4].try_into().unwrap());
-    let reply = rpc::answer(nfs, call).unwrap();
+    let reply = rpc::answer(nfs, call, arrival).unwrap();
     let (stat, results) = accepted(&reply, xid);
     assert_eq!(stat, 0);
     results
@@ -400,6 +412,15 @@ impl Harness {
         let call = self.compound_call(1, ops, ids);
         let nfs = self.nfs.clone();
         std::thread::spawn(move || send_compound(&nfs, &call))
+    }
+
+    /// Has the server read a COMPOUND of `ops` in the session, as a connection reads one that
+    /// waits for a thread: its call message, and what the server said of it, which
+    /// `answer_read` answers it with
+    fn read_now(&mut self, ops: &[(u32, Vec<u8>)]) -> (Vec<u8>, u64) {
+        let call = self.compound_call(1, ops, Some((test_user().uid, test_user().gid)));
+        let arrival = rpc::arrived(&*self.nfs, &call).0;
+        (call, arrival)
     }
 
     /// Sends a COMPOUND, the whole of whose reply is returned
@@ -617,6 +638,28 @@ fn sequence_args(session: &[u8; 16], sequence: u32, cache: bool) -> Vec<u8> {
     out.put_u32(0);
     out.put_bool(cache);
     out
+}
+
+/// SEQUENCE on `slot` of `session`, with `sequence`
+fn sequence_on(session: &[u8; 16], slot: u32, sequence: u32) -> (u32, Vec<u8>) {
+    let mut args = sequence_args(session, sequence, false);
+    args[20..24].copy_from_slice(&slot.to_be_bytes());
+    (OP_SEQUENCE, args)
+}
+
+/// A COMPOUND on `slot` of `session`, with `sequence`, that writes `data` at the start of
+/// `file`
+fn write_on(session: &[u8; 16], slot: u32, sequence: u32, file: &[u8], data: &[u8]) -> Ops {
+    let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+        // FILE_SYNC4
+        out.put_u32(2);
+        out.put_opaque(data);
+    });
+    vec![
+        sequence_on(session, slot, sequence),
+        (OP_PUTFH, opaque_args(file)),
+        (OP_WRITE, write),
+    ]
 }
 
 /// The status of a COMPOUND's reply to `ops`, and what its last operation answered after its
@@ -1297,8 +1340,7 @@ fn compound_errors() {
     out.put_u32(99);
     harness.xid += 1;
     let call = call_message(harness.xid, NFS, 4, 1, &out);
-    let reply = rpc::answer(&*harness.nfs, &call).unwrap();
-    let (_, results) = accepted(&reply, harness.xid);
+    let results = send_compound(&harness.nfs, &call);
     let illegal = 10044u32.to_be_bytes();
     assert_eq!(&results[..4], illegal);
     assert_eq!(&results[results.len() - 8..], [illegal, illegal].concat());
@@ -1893,7 +1935,8 @@ fn idle_handles_are_released() {
 #[test]
 fn rpc_errors() {
     let harness = start(false);
-    let answer = |call: &[u8]| rpc::answer(&*harness.nfs, call).unwrap();
+    let nfs = &*harness.nfs;
+    let answer = |call: &[u8]| rpc::answer(nfs, call, rpc::arrived(nfs, call).0).unwrap();
     // NFS version 4 only, and not the MOUNT program
     for version in [3, 5] {
         let (stat, rest) = accepted(&answer(&call_message(1, NFS, version, 0, &[])), 1);
@@ -2791,9 +2834,510 @@ fn a_sequence_that_fails_leaves_its_slot_as_it_was() {
         compound_result(&ops, &harness.compound_raw(1, &ops)).0,
         REP_TOO_BIG_TO_CACHE
     );
+    // and the one after is not: the request refused does not count among those read for it
+    let session = harness.session.unwrap();
+    let skipping = [(
+        OP_SEQUENCE,
+        sequence_args(&session, harness.sequence + 1, false),
+    )];
+    assert_eq!(
+        compound_result(&skipping, &harness.compound_raw(1, &skipping)).0,
+        SEQ_MISORDERED
+    );
     harness.sequence -= 1;
     harness.ok(&[(OP_PUTROOTFH, Vec::new())]);
     harness.finish();
+}
+
+/// The macOS client gives up on a request that waits for a thread, as on an interrupt, and
+/// sends the slot's next, such as its lease renewal: whichever of them a thread takes up
+/// first, the next takes the slot, the one given up on is not run, and the slot goes on as
+/// the client counts
+#[test]
+fn a_request_given_up_on_before_it_ran_is_not_run() {
+    for next_first in [false, true] {
+        let mut harness = start(false);
+        harness.start_session();
+        let session = harness.session.unwrap();
+        let file = harness.make_file("file", 0o644);
+        let last = harness.sequence;
+        let given_up_ops = write_on(&session, 0, last + 1, &file, b"given up");
+        let next_ops = [sequence_on(&session, 0, last + 2)];
+        let (given_up, next) = (harness.read_now(&given_up_ops), harness.read_now(&next_ops));
+        let status = |ops: &[(u32, Vec<u8>)], (call, arrival): &(Vec<u8>, u64)| {
+            compound_result(ops, &answer_read(&harness.nfs, call, *arrival)).0
+        };
+        let statuses = if next_first {
+            let next = status(&next_ops, &next);
+            (next, status(&given_up_ops, &given_up))
+        } else {
+            let given_up = status(&given_up_ops, &given_up);
+            (status(&next_ops, &next), given_up)
+        };
+        assert_eq!(statuses, (0, SEQ_MISORDERED), "next first: {next_first}");
+        harness.sequence = last + 2;
+        assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
+        harness.finish();
+    }
+}
+
+/// A request the client gave up on, and whose sequence id it gave the slot's next, as the macOS
+/// client does with one it lets time out: taken up after that one, it is not run, and the slot
+/// stays that one's
+#[test]
+fn a_request_read_before_the_slots_own_is_not_run() {
+    let mut harness = start(false);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let file = harness.make_file("file", 0o644);
+    let last = harness.sequence;
+    let timed_out_ops = write_on(&session, 0, last + 1, &file, b"timed out");
+    let next_ops = [
+        sequence_on(&session, 0, last + 1),
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_GETATTR, bitmap_of(&[FATTR4_SIZE])),
+    ];
+    let (timed_out, next) = (
+        harness.read_now(&timed_out_ops),
+        harness.read_now(&next_ops),
+    );
+    let reply = answer_read(&harness.nfs, &next.0, next.1);
+    assert_eq!(compound_result(&next_ops, &reply).0, 0);
+    let refused = answer_read(&harness.nfs, &timed_out.0, timed_out.1);
+    assert_eq!(compound_result(&timed_out_ops, &refused).0, SEQ_MISORDERED);
+    // A retransmission of the slot's request is answered as it was
+    assert_eq!(harness.compound_raw(1, &next_ops), reply);
+    harness.sequence = last + 1;
+    assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
+    harness.finish();
+}
+
+/// A copy of a request read after it, as one resent on a new connection is: whichever of them
+/// a thread takes up first, the request runs once, and both are answered alike
+#[test]
+fn a_copy_read_after_its_request_runs_it_once() {
+    for copy_first in [false, true] {
+        let mut harness = start(false);
+        harness.start_session();
+        let session = harness.session.unwrap();
+        let file = harness.make_file("file", 0o644);
+        let ops = write_on(&session, 0, harness.sequence + 1, &file, b"once");
+        let (original, copy) = (harness.read_now(&ops), harness.read_now(&ops));
+        let (first, second) = if copy_first {
+            (&copy, &original)
+        } else {
+            (&original, &copy)
+        };
+        let reply = answer_read(&harness.nfs, &first.0, first.1);
+        assert_eq!(compound_result(&ops, &reply).0, 0);
+        assert_eq!(answer_read(&harness.nfs, &second.0, second.1), reply);
+        assert_eq!(harness.counters.writes.load(Ordering::SeqCst), 1);
+        harness.sequence += 1;
+        harness.finish();
+    }
+}
+
+/// Serves the harness's filesystem from an RPC server on a socket, as a mount does, whose
+/// program the harness then calls too: each connection's calls are answered on threads of its
+/// own, priority ones apart. Returns where the socket is, what stops the server, and its thread
+fn serve(harness: &mut Harness) -> (SocketDir, rpc::StopHandle, JoinHandle<()>) {
+    let socket_dir = SocketDir::create().unwrap();
+    let nfs = Nfs4::new(harness.fuse.clone(), false, "export");
+    let server = rpc::Server::bind(nfs, socket_dir.socket()).unwrap();
+    harness.nfs = server.program();
+    let stop = server.stop_handle();
+    (socket_dir, stop, std::thread::spawn(move || server.run()))
+}
+
+/// Sends a COMPOUND of `ops` over `stream`: its xid
+fn send_over(harness: &mut Harness, stream: &mut UnixStream, ops: &[(u32, Vec<u8>)]) -> u32 {
+    let call = harness.compound_call(1, ops, Some((test_user().uid, test_user().gid)));
+    rpc::write_record(stream, &call).unwrap();
+    harness.xid
+}
+
+/// The status of a COMPOUND's reply read from `stream`, by its xid
+fn reply_over(stream: &mut UnixStream) -> std::io::Result<(u32, u32)> {
+    let reply = rpc::read_record(stream)?;
+    let xid = u32::from_be_bytes(reply[..4].try_into().unwrap());
+    let (stat, results) = accepted(&reply, xid);
+    assert_eq!(stat, 0);
+    Ok((xid, u32::from_be_bytes(results[..4].try_into().unwrap())))
+}
+
+/// Through the RPC server, which answers a lease renewal (SEQUENCE alone) while the filesystem
+/// holds every thread that waits on it: the renewal takes the slot of a request that waits for
+/// one of them, given up on, and the slot goes on as the client counts. The request given up
+/// on is not run
+#[test]
+fn a_renewal_that_overtakes_a_request_given_up_on_keeps_the_slot_in_step() {
+    let mut harness = start(false);
+    let (socket_dir, stop, running) = serve(&mut harness);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let large = large_file(&mut harness);
+    let file = harness.make_file("file", 0o644);
+    let mut stream = UnixStream::connect(socket_dir.socket()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // Reads that the filesystem holds, on slots 1 to 16, take every thread that waits on it
+    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(100));
+    let reads: Vec<u32> = (1..=rpc::WORKERS as u32)
+        .map(|slot| {
+            let ops = [
+                sequence_on(&session, slot, 1),
+                (OP_PUTFH, opaque_args(&large)),
+                (OP_READ, read.clone()),
+            ];
+            send_over(&mut harness, &mut stream, &ops)
+        })
+        .collect();
+    harness.counters.wait_for_held_reads(rpc::WORKERS);
+    // A write on slot 0 waits for one. Its process is interrupted, and the client's renewal,
+    // on the lowest free slot, takes the slot's next sequence id
+    let last = harness.sequence;
+    let write = write_on(&session, 0, last + 1, &file, b"given up");
+    let given_up = send_over(&mut harness, &mut stream, &write);
+    let renewal_ops = [sequence_on(&session, 0, last + 2)];
+    let renewal = send_over(&mut harness, &mut stream, &renewal_ops);
+    let answered = reply_over(&mut stream);
+    harness.counters.hold_reads.store(false, Ordering::SeqCst);
+    harness.counters.answer_held_reads();
+    assert_eq!(answered.unwrap(), (renewal, 0));
+    let mut statuses = HashMap::new();
+    for _ in 0..=rpc::WORKERS {
+        let (xid, status) = reply_over(&mut stream).unwrap();
+        statuses.insert(xid, status);
+    }
+    assert_eq!(statuses.remove(&given_up), Some(SEQ_MISORDERED));
+    assert_eq!(statuses, reads.iter().map(|xid| (*xid, 0)).collect());
+    harness.sequence = last + 2;
+    assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
+    drop(stream);
+    stop.stop();
+    running.join().unwrap();
+    harness.finish();
+}
+
+/// The client gives up on a request that the filesystem holds, for the slot's next: the request
+/// is interrupted as soon as that is read, before any thread takes it up, as none may be free
+/// to. Only once, though that tells it again as it takes the slot, and the filesystem takes
+/// interrupts
+#[test]
+fn a_request_given_up_on_is_interrupted_as_the_next_on_its_slot_is_read() {
+    let mut harness = start(false);
+    harness.start_session();
+    let large = large_file(&mut harness);
+    let interrupts = |harness: &Harness| harness.mounted.transport().interrupts_sent();
+    let counters = harness.counters.clone();
+    counters.takes_interrupts.store(true, Ordering::SeqCst);
+    counters.hold_reads.store(true, Ordering::SeqCst);
+    let slow = read_large_file(&mut harness, &large);
+    let reading = harness.send_from_thread(&slow);
+    counters.wait_for_held_reads(1);
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    let (call, arrival) = harness.read_now(&next);
+    let when_read = interrupts(&harness);
+    let reply = answer_read(&harness.nfs, &call, arrival);
+    let when_answered = interrupts(&harness);
+    counters.hold_reads.store(false, Ordering::SeqCst);
+    counters.answer_held_reads();
+    reading.join().unwrap();
+    assert_eq!(compound_result(&next, &reply).0, 0);
+    assert_eq!((when_read, when_answered), (1, 1));
+    harness.finish();
+}
+
+/// Through the RPC server: a write that the filesystem holds, and 15 more of the file, which
+/// wait for its lock, take every thread. The client gives up on them all, as on an interrupt,
+/// and sends each slot's next request: those waiting are told as that is read, and fail, and
+/// the held write is interrupted. So the next requests are answered while the filesystem still
+/// holds the write, and the writes given up on never reach it
+#[test]
+fn requests_given_up_on_are_told_while_every_thread_waits() {
+    let mut harness = start(false);
+    let (socket_dir, stop, running) = serve(&mut harness);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let file = harness.make_file("file", 0o644);
+    let mut stream = UnixStream::connect(socket_dir.socket()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let counters = harness.counters.clone();
+    let writes = || counters.writes.load(Ordering::SeqCst);
+    let writes_before = writes();
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    let slots = 1..=rpc::WORKERS as u32;
+    for slot in slots.clone() {
+        let ops = write_on(&session, slot, 1, &file, b"given up");
+        send_over(&mut harness, &mut stream, &ops);
+    }
+    counters.wait_for_held_writes(1);
+    // Each taken up by a thread, so that none still waits in the queue, where the next request
+    // for its slot would drop it unanswered
+    wait_until("the others wait for the file's lock", || {
+        harness.fuse.lock_waiters() == rpc::WORKERS - 1
+    });
+    let nexts: Vec<u32> = slots
+        .map(|slot| {
+            let ops = [sequence_on(&session, slot, 2), (OP_PUTROOTFH, Vec::new())];
+            send_over(&mut harness, &mut stream, &ops)
+        })
+        .collect();
+    // Every reply but the held write's
+    let mut statuses = HashMap::new();
+    while statuses.len() < 2 * rpc::WORKERS - 1 {
+        let Ok((xid, status)) = reply_over(&mut stream) else {
+            break;
+        };
+        statuses.insert(xid, status);
+    }
+    let interrupts = harness.mounted.transport().interrupts_sent();
+    counters.hold_writes.store(false, Ordering::SeqCst);
+    counters.answer_held_writes();
+    let held_write = reply_over(&mut stream);
+    assert_eq!(statuses.len(), 2 * rpc::WORKERS - 1);
+    assert!(nexts.iter().all(|xid| statuses.get(xid) == Some(&0)));
+    assert_eq!((held_write.unwrap().1, writes() - writes_before), (0, 1));
+    assert!(interrupts > 0);
+    drop(stream);
+    stop.stop();
+    running.join().unwrap();
+    harness.finish();
+}
+
+/// As `an_open_given_up_on_is_closed`, where the OPEN is answered once the request sent in its
+/// place has been read, but before a thread takes that up: the slot is still the OPEN's, and
+/// its open is ended all the same
+#[test]
+fn an_open_given_up_on_is_closed_though_answered_while_its_slot_is_its_own() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let file = harness.make_file("file", 0o644);
+    harness.attrs(&file, &[FATTR4_TYPE]);
+    let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
+    *harness.counters.held_name.lock() = Some("file".into());
+    let open = vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&root)),
+        (
+            OP_OPEN,
+            open_args(clientid, b"owner", 1, None, Some(b"file")),
+        ),
+    ];
+    let opening = harness.send_from_thread(&open);
+    harness.counters.wait_for_held_lookup();
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    let (call, arrival) = harness.read_now(&next);
+    harness.counters.answer_held_lookup();
+    assert_eq!(compound_result(&open, &opening.join().unwrap()).0, 0);
+    await_releases(&harness.fuse);
+    assert_eq!(open_handles(&harness), 0);
+    let reply = answer_read(&harness.nfs, &call, arrival);
+    assert_eq!(compound_result(&next, &reply).0, 0);
+    harness.finish();
+}
+
+/// A FILE_SYNC write is told that its client gave it up as its slot's next request is read,
+/// while the filesystem holds its FUSE_WRITE, which the filesystem answers all the same, as it
+/// may. The FSYNC sent then, which it holds until interrupted, is interrupted once the next
+/// request takes the slot, which tells the write again: so the write ends
+#[test]
+fn a_request_sent_since_its_call_was_told_is_interrupted_as_the_next_takes_the_slot() {
+    let mut harness = start(false);
+    harness.start_session();
+    let file = harness.make_file("file", 0o644);
+    let interrupts = |harness: &Harness| harness.mounted.transport().interrupts_sent();
+    let counters = harness.counters.clone();
+    counters.takes_interrupts.store(true, Ordering::SeqCst);
+    counters.interruptible_fsyncs.store(true, Ordering::SeqCst);
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+        // FILE_SYNC4
+        out.put_u32(2);
+        out.put_opaque(b"data");
+    });
+    let ops = vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_WRITE, write),
+    ];
+    let writing = harness.send_from_thread(&ops);
+    counters.wait_for_held_writes(1);
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    let (call, arrival) = harness.read_now(&next);
+    let when_read = interrupts(&harness);
+    counters.hold_writes.store(false, Ordering::SeqCst);
+    counters.answer_held_writes();
+    counters.wait_for_interruptible_fsyncs(1);
+    let reply = answer_read(&harness.nfs, &call, arrival);
+    let when_taken = interrupts(&harness);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !writing.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ended = writing.is_finished();
+    // Should it not have been interrupted
+    for (_, reply) in counters.fsyncs_until_interrupted.lock().drain(..) {
+        reply.error(Errno::EINTR);
+    }
+    let written = compound_result(&ops, &writing.join().unwrap()).0;
+    assert_eq!(compound_result(&next, &reply).0, 0);
+    assert!(ended, "the FSYNC sent since was not interrupted");
+    assert_eq!((when_read, when_taken), (1, 2));
+    assert_ne!(written, 0);
+    harness.finish();
+}
+
+/// A COMPOUND on `slot` of `session`, with `sequence`, that asks for the root's type
+fn getattr_on(session: &[u8; 16], slot: u32, sequence: u32) -> Ops {
+    vec![
+        sequence_on(session, slot, sequence),
+        (OP_PUTROOTFH, Vec::new()),
+        (OP_GETATTR, bitmap_of(&[FATTR4_TYPE])),
+    ]
+}
+
+/// Through the RPC server, with the slots as the macOS client takes them, lowest free first: a
+/// write on slot 0 that the filesystem holds, and 15 more of the file on slots 1 to 15 that
+/// wait for its lock, take every thread. COMPOUNDs that `queued` makes in the session then wait
+/// for one, each marked if it is the last its client sent on its slot: it gave up on the others
+/// for the one after. Then the client gives up on the 16 too, and sends each slot's next
+/// request. These are read all the same, so those waiting for the lock fail, and the next
+/// requests and the last queued on each slot are answered while the filesystem still holds
+/// the write, which alone reaches it. Those given up on while queued are not answered at all
+fn given_up_on_while_every_thread_waits(
+    takes_interrupts: bool,
+    queued: impl FnOnce(&[u8; 16]) -> Vec<(Ops, bool)>,
+) {
+    let mut harness = start(false);
+    let (socket_dir, stop, running) = serve(&mut harness);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let file = harness.make_file("file", 0o644);
+    let mut stream = UnixStream::connect(socket_dir.socket()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let counters = harness.counters.clone();
+    counters
+        .takes_interrupts
+        .store(takes_interrupts, Ordering::SeqCst);
+    let writes = || counters.writes.load(Ordering::SeqCst);
+    let writes_before = writes();
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    // Slot 0 is the harness's too: its sequence ids go on from the harness's
+    let first = harness.sequence + 1;
+    let sequence = |slot: u32, n: u32| if slot == 0 { first + n - 1 } else { n };
+    let slots = 0..rpc::WORKERS as u32;
+    let mut written = Vec::new();
+    for slot in slots.clone() {
+        let ops = write_on(&session, slot, sequence(slot, 1), &file, b"given up");
+        written.push(send_over(&mut harness, &mut stream, &ops));
+        if slot == 0 {
+            counters.wait_for_held_writes(1);
+        }
+    }
+    // Each taken up by a thread, so that none still waits in the queue, where the next request
+    // for its slot would drop it unanswered, nor has yet to lock the file: one given up on as its
+    // WRITE began would lock it once the held write is answered, as an operation begun finishes
+    wait_until("the others wait for the file's lock", || {
+        harness.fuse.lock_waiters() == rpc::WORKERS - 1
+    });
+    let (mut wanted, mut given_up) = (Vec::new(), Vec::new());
+    for (ops, last) in queued(&session) {
+        let xid = send_over(&mut harness, &mut stream, &ops);
+        if last { &mut wanted } else { &mut given_up }.push(xid);
+    }
+    for slot in slots {
+        let ops = [
+            sequence_on(&session, slot, sequence(slot, 2)),
+            (OP_PUTROOTFH, Vec::new()),
+        ];
+        wanted.push(send_over(&mut harness, &mut stream, &ops));
+    }
+    let mut statuses = HashMap::new();
+    while !wanted.iter().all(|xid| statuses.contains_key(xid)) {
+        let Ok((xid, status)) = reply_over(&mut stream) else {
+            break;
+        };
+        statuses.insert(xid, status);
+    }
+    let while_held = wanted.iter().all(|xid| statuses.get(xid) == Some(&0));
+    let interrupts = harness.mounted.transport().interrupts_sent();
+    counters.hold_writes.store(false, Ordering::SeqCst);
+    counters.answer_held_writes();
+    let held = written[0];
+    while !statuses.contains_key(&held) {
+        let Ok((xid, status)) = reply_over(&mut stream) else {
+            break;
+        };
+        statuses.insert(xid, status);
+    }
+    let reached = writes() - writes_before;
+    drop(stream);
+    stop.stop();
+    running.join().unwrap();
+    harness.finish();
+    assert!(while_held, "replies: {statuses:?}");
+    assert_eq!(statuses.get(&held), Some(&0));
+    // Those waiting for the lock failed
+    assert!(written[1..].iter().all(|xid| statuses.get(xid) != Some(&0)));
+    assert!(given_up.iter().all(|xid| !statuses.contains_key(xid)));
+    assert!(interrupts > 0);
+    assert_eq!(reached, 1);
+}
+
+/// As the macOS client has it when the processes waiting on calls queued on slots 16 to 31 are
+/// interrupted, then those waiting on the 16 that take every thread: each queued call is given
+/// up on for another on its slot, which would leave no room for the next requests that tell of
+/// the 16, were the calls given up on not dropped
+#[test]
+fn calls_given_up_on_while_they_wait_for_a_thread_leave_room() {
+    given_up_on_while_every_thread_waits(false, |session| {
+        let slots = rpc::WORKERS as u32..2 * rpc::WORKERS as u32;
+        let round = |sequence: u32| {
+            let last = sequence == 2;
+            slots
+                .clone()
+                .map(move |slot| (getattr_on(session, slot, sequence), last))
+        };
+        round(1).chain(round(2)).collect()
+    });
+}
+
+/// Calls on one slot, each given up on for the next while every thread is taken: more than
+/// there is room for, of which only the last waits
+#[test]
+fn calls_given_up_on_one_slot_while_they_wait_for_a_thread_leave_room() {
+    given_up_on_while_every_thread_waits(false, |session| {
+        let count = rpc::QUEUE_DEPTH as u32 + 1;
+        let slot = rpc::WORKERS as u32;
+        let call = |n: u32| (getattr_on(session, slot, n), n == count);
+        (1..=count).map(call).collect()
+    });
+}
+
+/// As the macOS client has it once it lets requests time out, such as statfs, which it sends
+/// again under the sequence id it gave the one timed out: more copies under one sequence id
+/// than there is room for, of which only the last waits, then a lease renewal on another slot.
+/// Whether or not the filesystem takes interrupts
+#[test]
+fn copies_under_one_sequence_id_leave_room_for_others_and_a_renewal() {
+    for takes_interrupts in [false, true] {
+        given_up_on_while_every_thread_waits(takes_interrupts, |session| {
+            let count = rpc::QUEUE_DEPTH + 1;
+            let slot = rpc::WORKERS as u32;
+            let copy = |n| (getattr_on(session, slot, 1), n == count);
+            let mut queued: Vec<_> = (1..=count).map(copy).collect();
+            queued.push((vec![sequence_on(session, slot + 1, 1)], true));
+            queued
+        });
+    }
 }
 
 #[test]
