@@ -139,6 +139,19 @@ pub(crate) struct Counters {
     pub(crate) getattr_uids: Mutex<Vec<Option<u32>>>,
     /// Whether a directory is listed as "." without end, as by a filesystem gone wrong
     pub(crate) endless_listing: AtomicBool,
+    /// Whether a directory is listed as it was when it was opened, at offsets into what it held
+    /// then, as by a filesystem that keeps a listing with its handle, as libfuse's high-level
+    /// API does
+    pub(crate) snapshot_listings: AtomicBool,
+    /// How often a directory was opened
+    pub(crate) dirs_opened: AtomicU64,
+    /// Directory handles open now
+    pub(crate) open_dirs: AtomicU64,
+    /// How often a directory's entries were asked for
+    pub(crate) readdirs: AtomicU64,
+    /// Whether directory listings are left unanswered once read, until `answer_held_readdirs`
+    pub(crate) hold_readdirs: AtomicBool,
+    pub(crate) held_readdirs: Mutex<Vec<ReplyDirectory>>,
     /// Whether files are answered to be larger than FUSE's offsets reach, as by such a one
     pub(crate) oversized: AtomicBool,
     /// Whether statfs panics, as a filesystem with a bug does
@@ -177,6 +190,8 @@ pub(crate) struct Counters {
     pub(crate) destroyed: AtomicBool,
     /// The file handles that were open when the filesystem was destroyed
     pub(crate) open_when_destroyed: AtomicU64,
+    /// And the directory handles
+    pub(crate) open_dirs_when_destroyed: AtomicU64,
 }
 
 impl Counters {
@@ -226,6 +241,7 @@ impl Counters {
         self.hold_flushes.store(false, Ordering::SeqCst);
         self.hold_writes.store(false, Ordering::SeqCst);
         self.hold_fsyncs.store(false, Ordering::SeqCst);
+        self.hold_readdirs.store(false, Ordering::SeqCst);
         let lookup = self.held_lookup.lock().take();
         if let Some((reply, found)) = lookup {
             answer_lookup(reply, found);
@@ -234,6 +250,7 @@ impl Counters {
         self.answer_held_flushes();
         self.answer_held_writes();
         self.answer_held_fsyncs();
+        self.answer_held_readdirs();
     }
 
     /// Waits for `count` writes to be held, failing should they not be within 10 seconds
@@ -269,6 +286,21 @@ impl Counters {
             self.fsyncs_until_interrupted.lock().len() >= count
         });
     }
+    /// Waits for `count` directory listings to be held, failing should they not be within 10
+    /// seconds
+    pub(crate) fn wait_for_held_readdirs(&self, count: usize) {
+        wait_until("directory listings held", || {
+            self.held_readdirs.lock().len() >= count
+        });
+    }
+
+    /// Answers the directory listings held so far
+    pub(crate) fn answer_held_readdirs(&self) {
+        let held = std::mem::take(&mut *self.held_readdirs.lock());
+        for reply in held {
+            reply.ok();
+        }
+    }
 }
 
 /// Answers a lookup with the attributes found, or with why none were
@@ -289,7 +321,15 @@ pub(crate) struct MemFs {
     capabilities: InitFlags,
     /// The first of a pair of opens, yet to be answered
     first_open: Mutex<Option<ReplyOpen>>,
+    /// The last directory handle opened
+    last_dir_handle: AtomicU64,
+    /// What each directory open now held when it was opened, by its handle: see
+    /// `Counters::snapshot_listings`
+    snapshots: Mutex<HashMap<u64, Vec<Entry>>>,
 }
+
+/// A directory's entry, as listed: its node, type and name
+type Entry = (u64, FileType, OsString);
 
 impl MemFs {
     pub(crate) fn new(counters: Arc<Counters>) -> Self {
@@ -299,6 +339,8 @@ impl MemFs {
             counters,
             capabilities: InitFlags::empty(),
             first_open: Mutex::default(),
+            last_dir_handle: AtomicU64::new(0),
+            snapshots: Mutex::default(),
         };
         let root = fs.node(1, 1, FileType::Directory, 0o755);
         fs.nodes.lock().insert(1, root);
@@ -403,6 +445,20 @@ impl MemFs {
         nodes.get_mut(&parent).unwrap().children.remove(name);
         Ok(())
     }
+
+    /// What a directory holds, "." and ".." first, in the order it is listed
+    fn entries(&self, ino: u64) -> Vec<Entry> {
+        let nodes = self.nodes.lock();
+        let node = &nodes[&ino];
+        let mut entries = vec![
+            (ino, FileType::Directory, OsString::from(".")),
+            (node.parent, FileType::Directory, OsString::from("..")),
+        ];
+        for (name, child) in &node.children {
+            entries.push((*child, nodes[child].attr.kind, name.clone()));
+        }
+        entries
+    }
 }
 
 impl Filesystem for MemFs {
@@ -418,6 +474,10 @@ impl Filesystem for MemFs {
         self.counters
             .open_when_destroyed
             .store(open, Ordering::SeqCst);
+        let open_dirs = self.counters.open_dirs.load(Ordering::SeqCst);
+        self.counters
+            .open_dirs_when_destroyed
+            .store(open_dirs, Ordering::SeqCst);
         self.counters.destroyed.store(true, Ordering::SeqCst);
     }
 
@@ -830,32 +890,55 @@ impl Filesystem for MemFs {
         reply.ok();
     }
 
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        self.counters.dirs_opened.fetch_add(1, Ordering::SeqCst);
+        self.counters.open_dirs.fetch_add(1, Ordering::SeqCst);
+        let fh = self.last_dir_handle.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.counters.snapshot_listings.load(Ordering::SeqCst) {
+            self.snapshots.lock().insert(fh, self.entries(ino.0));
+        }
+        reply.opened(FileHandle(fh), FopenFlags::empty());
+    }
+
+    fn releasedir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        self.snapshots.lock().remove(&fh.0);
+        self.counters.open_dirs.fetch_sub(1, Ordering::SeqCst);
+        reply.ok();
+    }
+
     fn readdir(
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        self.counters.readdirs.fetch_add(1, Ordering::SeqCst);
         if self.counters.endless_listing.load(Ordering::SeqCst) {
             let _ = reply.add(ino, offset + 1, FileType::Directory, ".");
             return reply.ok();
         }
-        let nodes = self.nodes.lock();
-        let node = &nodes[&ino.0];
-        let mut entries = vec![
-            (ino.0, FileType::Directory, OsString::from(".")),
-            (node.parent, FileType::Directory, OsString::from("..")),
-        ];
-        for (name, child) in &node.children {
-            entries.push((*child, nodes[child].attr.kind, name.clone()));
-        }
+        let snapshot = self.snapshots.lock().get(&fh.0).cloned();
+        let entries = snapshot.unwrap_or_else(|| self.entries(ino.0));
         for (index, (ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
             if reply.add(INodeNo(ino), index as u64 + 1, kind, &name) {
                 break;
             }
         }
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_readdirs.lock();
+        if self.counters.hold_readdirs.load(Ordering::SeqCst) {
+            return held.push(reply);
+        }
+        drop(held);
         reply.ok();
     }
 
@@ -1050,14 +1133,16 @@ impl TestMount {
         self.counters.open.load(Ordering::SeqCst)
     }
 
-    /// Ends the session, checking that every file handle was released before the filesystem
-    /// was destroyed
+    /// Ends the session, checking that every file and directory handle was released before the
+    /// filesystem was destroyed
     pub(crate) fn finish(self) {
         self.fuse.shutdown();
         self.background.join().unwrap();
         assert!(self.counters.destroyed.load(Ordering::SeqCst));
         assert_eq!(self.counters.open_when_destroyed.load(Ordering::SeqCst), 0);
         assert_eq!(self.counters.open.load(Ordering::SeqCst), 0);
+        let open_dirs = &self.counters.open_dirs_when_destroyed;
+        assert_eq!(open_dirs.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -1949,6 +2034,75 @@ fn directories_are_listed_a_page_at_a_time() {
     let mut expected = vec![".".to_string(), "..".to_string()];
     expected.extend((0..30).map(|number| format!("f{number:02}")));
     assert_eq!(names, expected);
+    mounted.finish();
+}
+
+/// No client reads a removed directory on: its listing's handle is released as it is removed,
+/// by RMDIR or by a rename over it, or once the READDIR reading through it meanwhile is done
+#[test]
+fn a_removed_directorys_listing_is_released() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let open = || {
+        await_releases(fuse);
+        counters.open_dirs.load(Ordering::SeqCst)
+    };
+    let mkdir = |name: &[u8]| fuse.mkdir(ROOT, name, 0o755).unwrap().nodeid;
+    let listed = |dir| {
+        let mut listing = fuse.listing(dir, 0).unwrap();
+        listing.read(0, |_| true).unwrap();
+        listing.keep();
+        listing
+    };
+    for name in ["kept", "removed", "replaced"] {
+        drop(listed(mkdir(name.as_bytes())));
+    }
+    mkdir(b"other");
+    assert_eq!(open(), 3);
+    fuse.remove(ROOT, b"removed").unwrap();
+    fuse.rename(ROOT, b"other", ROOT, b"replaced").unwrap();
+    assert_eq!(open(), 1);
+    // Emptied and removed while a READDIR looks its entries up
+    let dir = mkdir(b"dir");
+    fuse.mknod(dir, b"entry", S_IFREG | 0o644, 0).unwrap();
+    let reading = listed(dir);
+    fuse.remove(dir, b"entry").unwrap();
+    fuse.remove(ROOT, b"dir").unwrap();
+    assert_eq!(open(), 2);
+    drop(reading);
+    assert_eq!(open(), 1);
+    mounted.finish();
+}
+
+/// Shutting down releases the listings' handles before it closes the connection, as
+/// `close_listings` does: one that a READDIR holds between its reads is read through no more,
+/// nor released again, but one that the filesystem is reading through is left to its READDIR
+#[test]
+fn listings_are_released_at_shutdown_but_not_under_their_reads() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    let mut listing = fuse.listing(dir, 0).unwrap();
+    listing.read(0, |_| true).unwrap();
+    counters.hold_readdirs.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _let_go = OnDrop(|| counters.let_held_go());
+        let reading = scope.spawn(|| fuse.listing(ROOT, 0)?.read(0, |_| true).map(drop));
+        counters.wait_for_held_readdirs(1);
+        fuse.close_listings();
+        await_releases(fuse);
+        assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 1);
+        counters.let_held_go();
+        assert_eq!(reading.join().unwrap(), Ok(()));
+    });
+    let readdirs = counters.readdirs.load(Ordering::SeqCst);
+    assert_eq!(listing.read(0, |_| true).map(drop), Err(libc::ENOTCONN));
+    assert_eq!(counters.readdirs.load(Ordering::SeqCst), readdirs);
+    listing.keep();
+    drop(listing);
+    await_releases(fuse);
+    // Each released once: a second release would wrap the count
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
     mounted.finish();
 }
 

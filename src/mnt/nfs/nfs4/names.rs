@@ -6,12 +6,14 @@ use std::time::Instant;
 use log::warn;
 
 use super::super::fuse::DirEntry;
+use super::super::fuse::Listing;
 use super::super::fuse::ROOT;
 use super::super::fuse::S_IFBLK;
 use super::super::fuse::S_IFCHR;
 use super::super::fuse::S_IFIFO;
 use super::super::fuse::S_IFLNK;
 use super::super::fuse::S_IFSOCK;
+use super::super::fuse::is_call_given_up;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
 use super::Context;
@@ -37,8 +39,9 @@ const NAME_MAX: usize = 255;
 
 /// How long a listing may spend looking its entries up before it answers with those it has:
 /// its caller waits, and clients take a server that is seconds over a call for one that is not
-/// responding
-const READDIR_BUDGET: Duration = Duration::from_millis(100);
+/// responding. Tests count on one READDIR reading all that fits in its reply, however slowly
+/// they run
+const READDIR_BUDGET: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 100 });
 
 /// How long a listing may go on finding nothing to answer with, where the filesystem lists
 /// what cannot be looked up, before it fails: there may be no end to such entries
@@ -229,25 +232,63 @@ impl Nfs4 {
     ) -> Result {
         let dir = context.current()?;
         let cookie = args.u64()?;
-        // The cookie verifier, which is not checked
-        args.fixed(8)?;
+        // The cookie verifier, 8 bytes that name the listing the cookie is of: see
+        // `Fuse::listing`
+        let verifier = args.u64()?;
         // dircount is a hint; maxcount bounds the reply
         args.u32()?;
         let maxcount = args.u32()? as usize;
         let requested = Bitmap::decode(args)?;
-        out.put_fixed(&[0; 8]);
         if dir == PSEUDO_ROOT {
             // The export is not listed: a client mounts it by its name
+            out.put_fixed(&[0; 8]);
             out.put_bool(false);
             out.put_bool(true);
             return Ok(());
         }
         // Cookies 1 and 2 are reserved, so FUSE offsets are shifted past them
-        let mut offset = match cookie {
+        let offset = match cookie {
             0 => 0,
             1 | 2 => return Err(NFS4ERR_BAD_COOKIE.into()),
             cookie => cookie - 2,
         };
+        // A listing whose verifier names none kept is read through a new open, not refused:
+        // macOS's client takes NFS4ERR_BAD_COOKIE for the end of the listing, and fails on
+        // NFS4ERR_NOT_SAME. One read from the start is a new listing
+        let named = if cookie == 0 { 0 } else { verifier };
+        let mut listing = self.fuse.listing(dir, named)?;
+        out.put_u64(listing.id);
+        let listed = self.put_entries(dir, &listing, offset, maxcount, &requested, out);
+        // Kept for the listing's next READDIR, which comes with the verifier answered here,
+        // unless this fails. A client that gave this READDIR up sees nothing of what came of
+        // it, though, and reads on with the verifier it has: the listing that names is kept
+        // whatever came of it, as by a READDIR that ran to its end, but not one begun here,
+        // whose verifier the client never learns
+        let keep = if context.call.is_given_up() {
+            listing.id == named
+        } else {
+            listed.is_ok()
+        };
+        if keep {
+            listing.keep();
+        }
+        let eof = listed?;
+        out.put_bool(false);
+        out.put_bool(eof);
+        Ok(())
+    }
+
+    /// Puts READDIR's entries, those of `listing` of `dir` from `offset` on with the attributes
+    /// `requested`, as many as fit `maxcount`: returns whether they reach the end
+    fn put_entries(
+        &self,
+        dir: u64,
+        listing: &Listing<'_>,
+        mut offset: u64,
+        maxcount: usize,
+        requested: &Bitmap,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
         // status, verifier, the list's end and eof
         let fixed_size = 4 + 8 + 4 + 4;
         // NFSv4 lists neither "." nor "..", which clients make up themselves
@@ -263,7 +304,7 @@ impl Nfs4 {
             let mut estimate = fixed_size;
             let mut candidates = 0;
             let mut dots = 0;
-            let (entries, eof) = self.fuse.read_dir(dir, offset, |name| {
+            let (entries, eof) = listing.read(offset, |name| {
                 if is_dot_or_dotdot(name) {
                     // One of each, of a filesystem that lists them: more are not read on and
                     // on, as they take no room in the reply
@@ -277,6 +318,11 @@ impl Nfs4 {
             for DirEntry { name, cookie } in &entries {
                 if is_dot_or_dotdot(name) {
                     continue;
+                }
+                // Nothing more of it reaches a client that gave it up, which may wait to read on
+                // through the listing's handle
+                if is_call_given_up() {
+                    break 'listing false;
                 }
                 // Looking each entry up may take long: the client asks again for the rest
                 if listed > 0 && started.elapsed() > READDIR_BUDGET {
@@ -294,7 +340,7 @@ impl Nfs4 {
                 entry.put_opaque(name);
                 match self.fuse.lookup(dir, name) {
                     Ok(found) => {
-                        self.put_fattr(&mut entry, found.nodeid, &found.attr, &requested)?;
+                        self.put_fattr(&mut entry, found.nodeid, &found.attr, requested)?;
                     }
                     // Gone since it was listed
                     Err(libc::ENOENT) => continue,
@@ -322,13 +368,14 @@ impl Nfs4 {
                 Some(next) if listed == 0 && !eof => offset = next,
                 _ => break eof || listed == 0,
             }
+            if is_call_given_up() {
+                break 'listing false;
+            }
             if started.elapsed() > READDIR_LIMIT {
                 warn!("NFSv4 READDIR: the filesystem lists no entry that can be looked up");
                 return Err(NFS4ERR_IO.into());
             }
         };
-        out.put_bool(false);
-        out.put_bool(eof);
-        Ok(())
+        Ok(eof)
     }
 }
