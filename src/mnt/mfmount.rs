@@ -39,6 +39,14 @@ pub(crate) const FSKIT_BACKEND_OPTION: &str = "backend=fskit";
 /// when its own failure is what ended it
 const ENDED_WAIT: Duration = Duration::from_secs(5);
 
+/// The oldest MFMount that fuser loads, by the build number that Xcode exports from it as
+/// `MFMountVersionNumber`: 4 in macFUSE 5.3.3, 5 in 5.4.0 and 6 in 5.5.0, as fuser supports the
+/// latest macFUSE only. 5.3.3 also passes on no caller ids, which `SessionACL::Owner` and
+/// `SessionACL::RootAndOwner` rely on, and hands the filesystem small writes zero-filled
+/// (macfuse/macfuse#1187). MFMount gained no function from 5.3.3 to 5.5.0, so its version is all
+/// that tells them apart
+const MIN_MFMOUNT_BUILD: f64 = 6.0;
+
 type MFTypeRef = *mut c_void;
 
 type ReleaseFn = unsafe extern "C" fn(MFTypeRef);
@@ -78,10 +86,17 @@ fn load() -> Result<Api, String> {
     if handle.is_null() {
         return Err(format!(
             "{FRAMEWORK_PATH:?} could not be loaded ({}); \
-             the FSKit backend needs macFUSE 5.3.3 or later",
+             fuser needs macFUSE 5.5.0 or later",
             dl_error()
         ));
     }
+    // SAFETY: handle is a valid dlopen handle and the name is NUL-terminated
+    let build = unsafe { libc::dlsym(handle, c"MFMountVersionNumber".as_ptr()) }.cast::<f64>();
+    check_mfmount_build((!build.is_null()).then(|| {
+        // SAFETY: the symbol is the `const double` of Xcode's versioning, which lives as long
+        // as the handle, and so for the life of the process
+        unsafe { build.read() }
+    }))?;
     macro_rules! symbol {
         ($name:literal, $ty:ty) => {{
             let name = CString::new($name).unwrap();
@@ -105,6 +120,18 @@ fn load() -> Result<Api, String> {
         channel_close: symbol!("MFChannelClose", ChannelCloseFn),
         mount: symbol!("MFMount", MountFn),
     })
+}
+
+/// Refuses an MFMount older than macFUSE 5.5.0's, or one that does not say which it is
+fn check_mfmount_build(build: Option<f64>) -> Result<(), String> {
+    match build {
+        Some(build) if build >= MIN_MFMOUNT_BUILD => Ok(()),
+        _ => Err(format!(
+            "fuser needs macFUSE 5.5.0 or later, and this macFUSE's MFMount is older \
+             (build {}): install the latest macFUSE",
+            build.map_or_else(|| "unknown".to_owned(), |build| build.to_string())
+        )),
+    }
 }
 
 fn dl_error() -> String {
@@ -562,8 +589,8 @@ pub(crate) fn fskit_options(
 ///
 /// macFUSE makes requests of its own, such as the STATFS that it mounts with, and they read as
 /// root's. A session cannot tell them from a root user's, so one for its owner answers root
-/// too. It is mounted without allow_other all the same, which leaves it to macFUSE whether
-/// root reaches the volume
+/// too. It is mounted without allow_other all the same, though macFUSE's FSKit backend keeps no
+/// user out with or without it: this filter is all that does
 pub(crate) fn filtered_acl(acl: crate::SessionACL) -> crate::SessionACL {
     match acl {
         crate::SessionACL::Owner => crate::SessionACL::RootAndOwner,
@@ -573,30 +600,34 @@ pub(crate) fn filtered_acl(acl: crate::SessionACL) -> crate::SessionACL {
 
 /// Refuses a session that tells users apart where macFUSE does not say who makes a request.
 ///
-/// macFUSE's FSKit backend passes on the caller's user and group ids on macOS 27 or later only.
-/// Before that every request reads as root's: a session for its owner would refuse them all,
-/// and one for root and its owner would refuse none
+/// macFUSE's FSKit backend passes on the caller's user and group ids on macOS 27 or later only,
+/// from macFUSE 5.4.0 (`load()` requires 5.5.0). Before that every request reads as root's: a
+/// session for its owner would refuse them all, and one for root and its owner would refuse none
 pub(crate) fn check_caller_ids(acl: crate::SessionACL) -> io::Result<()> {
     caller_ids_known(acl, macos_version().as_deref())
 }
 
 fn caller_ids_known(acl: crate::SessionACL, macos_version: Option<&str>) -> io::Result<()> {
-    // A version that cannot be read is not held against the session
-    let Some(version) = macos_version else {
-        return Ok(());
-    };
-    let major = version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse().ok());
-    if acl == crate::SessionACL::All || major.is_none_or(|major: u32| major >= 27) {
+    if acl == crate::SessionACL::All {
         return Ok(());
     }
+    // A version that cannot be read is held against the session, which would keep nobody out
+    // were it older
+    let major = macos_version
+        .and_then(|version| version.split('.').next())
+        .and_then(|major| major.parse().ok());
+    if major.is_some_and(|major: u32| major >= 27) {
+        return Ok(());
+    }
+    let this = macos_version.map_or_else(
+        || "a version of macOS that could not be read".to_owned(),
+        |version| format!("macOS {version}"),
+    );
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
             "SessionACL::{acl:?} needs macOS 27 or later, where macFUSE's FSKit backend says who \
-             makes a request: this is macOS {version}, which only SessionACL::All can be mounted on"
+             makes a request: this is {this}, which only SessionACL::All can be mounted on"
         ),
     ))
 }
@@ -797,10 +828,41 @@ mod test {
             let err = caller_ids_known(acl, Some("26.7.1")).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
             assert!(err.to_string().contains("macOS 26.7.1"), "{err}");
-            for version in [Some("27.0"), Some("27.0.1"), Some("28.1"), None] {
+            for version in [Some("27.0"), Some("27.0.1"), Some("28.1")] {
                 assert!(caller_ids_known(acl, version).is_ok(), "{version:?}");
             }
+            // Nor is a version that cannot be read taken to be new enough
+            let err = caller_ids_known(acl, None).unwrap_err();
+            assert!(err.to_string().contains("could not be read"), "{err}");
+            for version in [Some(""), Some("x.1")] {
+                assert!(caller_ids_known(acl, version).is_err(), "{version:?}");
+            }
         }
-        assert!(caller_ids_known(SessionACL::All, Some("15.4")).is_ok());
+        for version in [Some("15.4"), None] {
+            assert!(caller_ids_known(SessionACL::All, version).is_ok());
+        }
+    }
+
+    /// fuser supports the latest macFUSE only, and 5.3.3 passes on no caller ids at all
+    #[test]
+    fn macfuse_older_than_5_5_is_refused() {
+        use super::check_mfmount_build;
+
+        // MFMount's builds in macFUSE 5.3.3, 5.4.0 and 5.5.0, and later ones
+        for build in [4.0, 5.0] {
+            let err = check_mfmount_build(Some(build)).unwrap_err();
+            assert!(
+                err.contains("5.5.0") && err.contains(&format!("build {build}")),
+                "{err}"
+            );
+        }
+        assert!(
+            check_mfmount_build(None)
+                .unwrap_err()
+                .contains("build unknown")
+        );
+        for build in [6.0, 10.0] {
+            assert!(check_mfmount_build(Some(build)).is_ok(), "{build}");
+        }
     }
 }

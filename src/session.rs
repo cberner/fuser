@@ -89,10 +89,16 @@ pub(crate) const MIN_WRITE_SIZE: usize = 4096;
 #[derive(Default, Debug, Eq, PartialEq, Clone, Copy)]
 /// How requests should be filtered based on the calling UID.
 ///
-/// macFUSE's FSKit backend says who makes a request on macOS 27 or later only, with macFUSE
-/// 5.4.0 or later. Before macOS 27 every request reads as root's, and mounting fails unless
-/// the session allows [`All`](Self::All). The requests that macFUSE makes itself, as when it
-/// mounts, read as root's on any macOS: with it, [`Owner`](Self::Owner) allows root's too.
+/// # macOS
+///
+/// With macFUSE, nothing below fuser keeps other users out: its FSKit backend implements
+/// neither `allow_other` nor `allow_root`. [`Owner`](Self::Owner) is therefore enforced by
+/// fuser alone, as [`RootAndOwner`](Self::RootAndOwner) is, so it allows root too and has the
+/// same limits. The requests that macFUSE makes itself, as when it mounts, read as root's.
+///
+/// macFUSE's FSKit backend says who makes a request on macOS 27 or later only. Before macOS 27
+/// every request reads as root's, and mounting fails unless the session allows
+/// [`All`](Self::All).
 pub enum SessionACL {
     /// Allow requests from any user. Corresponds to the `allow_other` mount option.
     All,
@@ -110,8 +116,19 @@ pub enum SessionACL {
     /// opens, so those are never checked either. To keep other users out, use
     /// [`MountOption::DefaultPermissions`](crate::MountOption::DefaultPermissions) with
     /// accurate permissions, so that the kernel checks every access itself.
+    ///
+    /// That is no remedy with macFUSE on macOS, which mounts with `noowners`: macOS ignores
+    /// the owner that a filesystem reports, so permissions do not tell users apart. macFUSE
+    /// may also answer requests from its own caches, and let a process that opens a file share
+    /// a handle that another process opened, without an open that fuser could refuse. To keep
+    /// other users out there, mount where they cannot reach the mount point, as in a directory
+    /// that only its owner may enter (mode 0700).
     RootAndOwner,
-    /// Allow requests from the owning UID. This is FUSE's default mode of operation.
+    /// Allow requests from the owning UID. This is FUSE's default mode of operation, in which
+    /// the kernel itself keeps other users out.
+    ///
+    /// Not with macFUSE on macOS: there this allows root too, and is enforced by fuser alone,
+    /// with the limits of [`RootAndOwner`](Self::RootAndOwner).
     #[default]
     Owner,
 }

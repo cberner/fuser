@@ -41,10 +41,10 @@ pub(crate) async fn run_macos_mount_tests() -> anyhow::Result<()> {
     run_acl_test(&features, &["--allow-root"], false, Some(true))
         .await
         .context("Tests failed: SessionACL::RootAndOwner")?;
-    // A session for its owner answers root's requests with macFUSE, whose own read as root's.
-    // Whether root reaches a mount without allow_other is then macFUSE's to say
+    // With macFUSE, a session for its owner lets root in, as macFUSE's own requests read as
+    // root's. Over NFS it refuses root unless root owns it
     let nfs = features.contains(&Feature::ExperimentalMacosNfs);
-    let root = nfs.then_some(Uid::effective().is_root());
+    let root = Some(!nfs || Uid::effective().is_root());
     run_acl_test(&features, &[], false, root)
         .await
         .context("Tests failed: SessionACL::Owner")?;
