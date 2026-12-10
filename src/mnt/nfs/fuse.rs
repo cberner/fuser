@@ -201,6 +201,34 @@ pub(crate) struct DirEntry {
     pub(crate) cookie: u64,
 }
 
+/// What the kernel knows of a node from its inode, of one that the filesystem answered was not a
+/// regular file: see `Fuse::note_node`
+#[derive(Debug, Clone, Copy)]
+struct KnownNode {
+    /// Of `S_IFMT`: a regular file's only where the node was known as another type
+    file_type: u32,
+    /// The directory that the last entry answered of it is in, unless only attributes were
+    /// answered of it since it became of this type: of a directory, its parent, for "..",
+    /// which FUSE filesystems need not answer
+    dir: Option<u64>,
+    /// The `unique` of the request whose answer this is, or the last one sent once the request
+    /// that made or moved an entry of it was answered: see `Answer`
+    sent: u64,
+}
+
+/// An answer of the filesystem's that says what a node is: see `Fuse::note_node`
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    /// Its attributes, which do not say where it is, answered to the request `sent`
+    Attributes { sent: u64 },
+    /// An entry of it in `dir`, answered to the LOOKUP `sent`
+    Found { dir: u64, sent: u64 },
+    /// An entry of it in `dir` made, or moved there, by a request that had `dir` locked: so of
+    /// the node that has the id now. A request sent before this was answered may have been
+    /// answered from the node that had the id before, whatever order they were read in
+    Made { dir: u64 },
+}
+
 #[derive(Debug)]
 struct Inner {
     transport: Arc<Transport>,
@@ -215,11 +243,9 @@ struct Inner {
     handles: HandleCache,
     /// Directory handles kept from one READDIR of a listing to the next: see `Fuse::listing`
     listings: ListingCache,
-    /// The parent of each directory looked up, for "..", which FUSE filesystems need not answer
-    parents: Mutex<HashMap<u64, u64>>,
-    /// The type of each node an entry was answered for that is neither a directory nor a
-    /// regular file: what the kernel knows of a node from its inode. See `Fuse::file_type`
-    special: Mutex<HashMap<u64, u32>>,
+    /// What is known of each node that the filesystem answered was not a regular file: see
+    /// `Fuse::note_node`
+    nodes: Mutex<HashMap<u64, KnownNode>>,
     /// What requests have locked: see `Fuse::lock_nodes` and `Fuse::start_moving`
     locks: Mutex<Locks>,
     /// Signalled when a lock is let go, or a call is given up on, for those waiting for one
@@ -336,8 +362,7 @@ impl Fuse {
             initialized: Condvar::new(),
             handles: HandleCache::default(),
             listings: ListingCache::default(),
-            parents: Mutex::default(),
-            special: Mutex::default(),
+            nodes: Mutex::default(),
             locks: Mutex::default(),
             unlocked: Condvar::new(),
             sticky: Mutex::default(),
@@ -420,6 +445,18 @@ impl Fuse {
     /// Within a call its client has given up on, it is sent all the same, and is interrupted
     /// only should the call be told so again while it waits: see `give_up`
     fn call(&self, opcode: fuse_opcode, nodeid: u64, args: &[&[u8]]) -> FuseResult<Vec<u8>> {
+        self.call_numbered(opcode, nodeid, args)
+            .map(|(_, reply)| reply)
+    }
+
+    /// `call`, returning also the request's `unique`: the session reads requests in the order
+    /// of theirs
+    fn call_numbered(
+        &self,
+        opcode: fuse_opcode,
+        nodeid: u64,
+        args: &[&[u8]],
+    ) -> FuseResult<(u64, Vec<u8>)> {
         let submit = || {
             self.0
                 .transport
@@ -429,21 +466,21 @@ impl Fuse {
         // Sent though the call was given up on: what an operation begun must do, such as undo
         // a lock it took, still reaches the filesystem. COMPOUND begins no more operations
         let call = CALL.with_borrow(Clone::clone);
-        let receiver = match &call {
+        let (unique, receiver) = match &call {
             Some(call) => {
                 let mut progress = call.0.lock();
                 let (unique, receiver) = submit()?;
                 progress.waiting_for = Some(unique);
-                receiver
+                (unique, receiver)
             }
-            None => submit()?.1,
+            None => submit()?,
         };
         // Dropped without a reply once the connection has closed
         let reply = receiver.recv().map_err(|_| libc::EIO);
         if let Some(call) = &call {
             call.0.lock().waiting_for = None;
         }
-        parse_reply(&reply?).map(<[u8]>::to_vec)
+        parse_reply(&reply?).map(|reply| (unique, reply.to_vec()))
     }
 
     /// Notes that the client gave up on `call`, which then begins no more operations, and has
@@ -673,62 +710,108 @@ impl Fuse {
 
 /// Names
 impl Fuse {
-    /// Sends a request that is answered with an entry, recording a directory's parent, or the
-    /// type of a node that is not a regular file
+    /// Sends a request that is answered with an entry in `dir`, noting the node's type: a LOOKUP,
+    /// or one that makes the entry, with `dir` locked, of a node of the type `made`. An entry of
+    /// another type fails with EIO, as the kernel fails it, and is not noted
     fn call_for_entry(
         &self,
         opcode: fuse_opcode,
         dir: u64,
+        made: Option<u32>,
         args: &[&[u8]],
     ) -> FuseResult<fuse_entry_out> {
-        let is_lookup = matches!(opcode, fuse_opcode::FUSE_LOOKUP);
-        let entry: fuse_entry_out = decode(&self.call(opcode, dir, args)?)?;
-        check_entry(&entry, is_lookup)?;
-        match entry.attr.mode & S_IFMT {
-            S_IFDIR => {
-                self.0.parents.lock().insert(entry.nodeid, dir);
-            }
-            S_IFREG => {}
-            file_type => {
-                self.0.special.lock().insert(entry.nodeid, file_type);
-            }
-        }
+        let (sent, reply) = self.call_numbered(opcode, dir, args)?;
+        let entry: fuse_entry_out = decode(&reply)?;
+        check_entry(&entry, made.is_none())?;
+        let answer = match made {
+            None => Answer::Found { dir, sent },
+            Some(file_type) if entry.attr.mode & S_IFMT == file_type => Answer::Made { dir },
+            Some(_) => return Err(libc::EIO),
+        };
+        self.note_node(entry.nodeid, &entry.attr, answer);
         self.track_attr(entry.nodeid, &entry.attr);
         Ok(entry)
     }
 
-    /// Sends a request that makes an entry in `dir`, which is locked meanwhile
+    /// Notes the type of a node that the filesystem answered an entry or attributes of, and the
+    /// directory that an entry of it is in. The type answered to the request sent last holds, as
+    /// the kernel takes a node whose type changed for a new one: a filesystem may give a removed
+    /// node's id to a new node of another type. Answers are noted in any order, as threads come
+    /// to them, so one to a request sent before that of the answer noted, which may be of the
+    /// node that had the id before, is not taken, as the kernel takes no attributes older than
+    /// those it has. An entry made or moved counts as answered to the request sent last when it
+    /// is noted: see `Answer::Made`
+    fn note_node(&self, nodeid: u64, attr: &fuse_attr, answer: Answer) {
+        if nodeid == ROOT {
+            return;
+        }
+        let (dir, sent) = match answer {
+            Answer::Attributes { sent } => (None, sent),
+            Answer::Found { dir, sent } => (Some(dir), sent),
+            Answer::Made { dir } => (Some(dir), self.0.transport.last_unique()),
+        };
+        let file_type = attr.mode & S_IFMT;
+        let mut nodes = self.0.nodes.lock();
+        let known = nodes.get(&nodeid).copied();
+        let made = matches!(answer, Answer::Made { .. });
+        if !made && known.is_some_and(|known| sent <= known.sent) {
+            return;
+        }
+        // A regular file is recorded only over a record of another type, to tell the answers to
+        // requests sent before by: NFS forgets no node, so a record of every file would be kept
+        // for good
+        if file_type == S_IFREG && known.is_none() {
+            return;
+        }
+        // Attributes do not say where a node is: where it was holds, unless it is another
+        let dir = match known {
+            Some(known) if known.file_type == file_type => dir.or(known.dir),
+            _ => dir,
+        };
+        let node = KnownNode {
+            file_type,
+            dir,
+            sent,
+        };
+        nodes.insert(nodeid, node);
+    }
+
+    /// Sends a request that makes an entry in `dir`, which is locked meanwhile, of a node of the
+    /// type `file_type`
     fn make_entry(
         &self,
         opcode: fuse_opcode,
         dir: u64,
+        file_type: u32,
         args: &[&[u8]],
     ) -> FuseResult<fuse_entry_out> {
         self.check_dir(dir)?;
         let _lock = self.lock_dir(dir)?;
-        self.call_for_entry(opcode, dir, args)
+        self.call_for_entry(opcode, dir, Some(file_type), args)
     }
 
     pub(crate) fn lookup(&self, dir: u64, name: &[u8]) -> FuseResult<fuse_entry_out> {
         self.check_dir(dir)?;
-        self.call_for_entry(fuse_opcode::FUSE_LOOKUP, dir, &[name, b"\0"])
+        self.call_for_entry(fuse_opcode::FUSE_LOOKUP, dir, None, &[name, b"\0"])
     }
 
-    /// Whether the node is a directory: the root, or one an entry was answered for
+    /// Whether the node is a directory: the root, or one the filesystem answered was one (see
+    /// `note_node`)
     pub(crate) fn is_dir(&self, nodeid: u64) -> bool {
-        nodeid == ROOT || self.0.parents.lock().contains_key(&nodeid)
+        self.file_type(nodeid) == S_IFDIR
     }
 
-    /// The node's type, of `S_IFMT`, as the entry it was found by gave it. The kernel asks a
-    /// filesystem for data, locks and a size of regular files alone, and for the target of
-    /// symlinks alone, by the type its inode has. A node no entry was answered for, which
-    /// only a handle a client made up could name, is taken for a regular file
+    /// The node's type, of `S_IFMT`, as the filesystem answered it, in an entry or with
+    /// attributes, to the request sent last: see `note_node`. The kernel asks a filesystem for
+    /// data, locks and a size of regular files alone, and for the target of symlinks alone, by
+    /// the type its inode has. A node nothing was answered of, which only a handle a client made
+    /// up could name, is taken for a regular file
     pub(crate) fn file_type(&self, nodeid: u64) -> u32 {
-        if self.is_dir(nodeid) {
+        if nodeid == ROOT {
             return S_IFDIR;
         }
-        let special = self.0.special.lock().get(&nodeid).copied();
-        special.unwrap_or(S_IFREG)
+        let known = self.0.nodes.lock().get(&nodeid).copied();
+        known.map_or(S_IFREG, |known| known.file_type)
     }
 
     /// Fails with ENOTDIR unless the node is a directory: the filesystem is asked of the
@@ -741,31 +824,55 @@ impl Fuse {
         }
     }
 
-    /// The directory that a directory was last looked up in: its "..", which the filesystem
-    /// is not asked for, as the kernel does not ask. The root is its own
+    /// The directory that a directory's entry is in, as noted from what the filesystem answered
+    /// (see `note_node`): its "..", which the filesystem is not asked for, as the kernel does not
+    /// ask. The root is its own
     pub(crate) fn parent(&self, dir: u64) -> FuseResult<u64> {
         if dir == ROOT {
             return Ok(ROOT);
         }
-        let parent = self.0.parents.lock().get(&dir).copied();
-        parent.ok_or(libc::ENOTDIR)
+        let known = self.0.nodes.lock().get(&dir).copied();
+        match known {
+            Some(KnownNode {
+                file_type: S_IFDIR,
+                dir: Some(parent),
+                ..
+            }) => Ok(parent),
+            // A directory by its attributes alone, which took the id of a node of another type:
+            // where it is is not known, and a handle of that node, which is gone, names it too
+            Some(KnownNode {
+                file_type: S_IFDIR,
+                dir: None,
+                ..
+            }) => Err(libc::ENOENT),
+            _ => Err(libc::ENOTDIR),
+        }
     }
 
-    /// Whether `dir` is `ancestor` or somewhere below it, by the parents recorded
+    /// Whether `dir` is `ancestor`, or may be somewhere below it, by the parents recorded. Where
+    /// a directory's parent is not known, it may be: so no move that might put a directory below
+    /// itself is let through
     fn is_within(&self, dir: u64, ancestor: u64) -> bool {
-        let parents = self.0.parents.lock();
+        let nodes = self.0.nodes.lock();
         let mut dir = dir;
-        // No more steps than there are directories, should the parents recorded go round
-        for _ in 0..=parents.len() {
+        // No more steps than there are nodes, should the parents recorded go round
+        for _ in 0..=nodes.len() {
             if dir == ancestor {
                 return true;
             }
-            match parents.get(&dir) {
-                Some(parent) => dir = *parent,
-                None => return false,
+            if dir == ROOT {
+                return false;
+            }
+            match nodes.get(&dir) {
+                Some(KnownNode {
+                    file_type: S_IFDIR,
+                    dir: Some(parent),
+                    ..
+                }) => dir = *parent,
+                _ => return true,
             }
         }
-        false
+        true
     }
 
     /// Whether the caller may remove or rename the entry of `dir` whose attributes are
@@ -786,7 +893,8 @@ impl Fuse {
 
     pub(crate) fn mkdir(&self, dir: u64, name: &[u8], mode: u32) -> FuseResult<fuse_entry_out> {
         let arg = fuse_mkdir_in { mode, umask: 0 };
-        self.make_entry(fuse_opcode::FUSE_MKDIR, dir, &[arg.as_bytes(), name, b"\0"])
+        let args = [arg.as_bytes(), name, b"\0"];
+        self.make_entry(fuse_opcode::FUSE_MKDIR, dir, S_IFDIR, &args)
     }
 
     pub(crate) fn symlink(
@@ -795,11 +903,8 @@ impl Fuse {
         name: &[u8],
         target: &[u8],
     ) -> FuseResult<fuse_entry_out> {
-        self.make_entry(
-            fuse_opcode::FUSE_SYMLINK,
-            dir,
-            &[name, b"\0", target, b"\0"],
-        )
+        let args = [name, b"\0", target, b"\0"];
+        self.make_entry(fuse_opcode::FUSE_SYMLINK, dir, S_IFLNK, &args)
     }
 
     /// Makes a node of the type in `mode`: a regular file, or a special one
@@ -816,11 +921,14 @@ impl Fuse {
             umask: 0,
             padding: 0,
         };
-        self.make_entry(fuse_opcode::FUSE_MKNOD, dir, &[arg.as_bytes(), name, b"\0"])
+        let args = [arg.as_bytes(), name, b"\0"];
+        self.make_entry(fuse_opcode::FUSE_MKNOD, dir, mode & S_IFMT, &args)
     }
 
-    /// Makes `name` in `dir` another name of `nodeid`, which a directory cannot have. The node
-    /// is locked along with the directory: see `entry_node`
+    /// Makes `name` in `dir` another name of `nodeid`, which a directory cannot have, and which
+    /// is to stay of its type. The node is locked along with the directory (see `entry_node`),
+    /// and its type read again then: while the locks were waited for, the node may have been
+    /// removed, and its id given to a directory
     pub(crate) fn link(&self, nodeid: u64, dir: u64, name: &[u8]) -> FuseResult<fuse_entry_out> {
         if self.is_dir(nodeid) {
             return Err(libc::EPERM);
@@ -828,8 +936,13 @@ impl Fuse {
         self.check_dir(dir)?;
         let file = self.entry_node(nodeid, false)?;
         let _lock = self.lock_dirs(&[dir], file.as_slice())?;
+        let file_type = self.file_type(nodeid);
+        if file_type == S_IFDIR {
+            return Err(libc::EPERM);
+        }
         let arg = fuse_link_in { oldnodeid: nodeid };
-        self.call_for_entry(fuse_opcode::FUSE_LINK, dir, &[arg.as_bytes(), name, b"\0"])
+        let args = [arg.as_bytes(), name, b"\0"];
+        self.call_for_entry(fuse_opcode::FUSE_LINK, dir, Some(file_type), &args)
     }
 
     /// Removes the entry `name` of `dir`, if the caller may: see `check_sticky`. It is looked
@@ -923,7 +1036,8 @@ impl Fuse {
                 &[arg.as_bytes(), from, b"\0", to, b"\0"],
             )?;
             if let Some(moved_dir) = moved_dir {
-                self.0.parents.lock().insert(moved_dir, to_dir);
+                let moved = Answer::Made { dir: to_dir };
+                self.note_node(moved_dir, &source.attr, moved);
             }
             if let Some(replaced) = replaced.filter(|replaced| is_dir(&replaced.attr)) {
                 self.release_listings(replaced.nodeid);
@@ -942,9 +1056,11 @@ impl Fuse {
 impl Fuse {
     pub(crate) fn getattr(&self, nodeid: u64) -> FuseResult<fuse_attr> {
         let arg = fuse_getattr_in::new_zeroed();
-        let out: fuse_attr_out =
-            decode(&self.call(fuse_opcode::FUSE_GETATTR, nodeid, &[arg.as_bytes()])?)?;
+        let (sent, reply) =
+            self.call_numbered(fuse_opcode::FUSE_GETATTR, nodeid, &[arg.as_bytes()])?;
+        let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
+        self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
         self.track_attr(nodeid, &out.attr);
         Ok(out.attr)
     }
@@ -979,9 +1095,11 @@ impl Fuse {
     }
 
     fn send_setattr(&self, nodeid: u64, arg: &fuse_setattr_in) -> FuseResult<fuse_attr> {
-        let out: fuse_attr_out =
-            decode(&self.call(fuse_opcode::FUSE_SETATTR, nodeid, &[arg.as_bytes()])?)?;
+        let (sent, reply) =
+            self.call_numbered(fuse_opcode::FUSE_SETATTR, nodeid, &[arg.as_bytes()])?;
+        let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
+        self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
         self.track_attr(nodeid, &out.attr);
         Ok(out.attr)
     }
@@ -1130,29 +1248,33 @@ impl Fuse {
             umask: 0,
             open_flags: 0,
         };
-        // Unlocked once answered: `mknod`, which may follow, locks the directory itself
+        // Noted with the directory locked, as what made the entry. Unlocked once answered:
+        // `mknod`, which may follow, locks the directory itself
         let created = self.lock_dir(dir).and_then(|_lock| {
-            self.call(
-                fuse_opcode::FUSE_CREATE,
-                dir,
-                &[arg.as_bytes(), name, b"\0"],
-            )
+            let args = [arg.as_bytes(), name, b"\0"];
+            let reply = self.call(fuse_opcode::FUSE_CREATE, dir, &args)?;
+            let entry: fuse_entry_out = decode(&reply)?;
+            let open: fuse_open_out =
+                decode(reply.get(size_of::<fuse_entry_out>()..).unwrap_or_default())?;
+            let opened = OpenFile::new(&open, libc::O_RDWR);
+            // As the kernel has it, what CREATE makes is a regular file. The handle opened with
+            // anything else, or with an entry the kernel would not take, is released, under the
+            // node id answered, which the kernel leaves open
+            if check_entry(&entry, false).is_err() || entry.attr.mode & S_IFMT != S_IFREG {
+                self.release_file(entry.nodeid, opened);
+                return Err(libc::EIO);
+            }
+            self.note_node(entry.nodeid, &entry.attr, Answer::Made { dir });
+            self.track_attr(entry.nodeid, &entry.attr);
+            Ok((entry, Some(opened)))
         });
         match created {
-            Ok(reply) => {
-                let entry: fuse_entry_out = decode(&reply)?;
-                check_entry(&entry, false)?;
-                self.track_attr(entry.nodeid, &entry.attr);
-                let open: fuse_open_out =
-                    decode(reply.get(size_of::<fuse_entry_out>()..).unwrap_or_default())?;
-                Ok((entry, Some(OpenFile::new(&open, libc::O_RDWR))))
-            }
             // As the kernel does, and without asking again
             Err(libc::ENOSYS) => {
                 self.0.no_create.store(true, Ordering::Relaxed);
                 Ok((self.mknod(dir, name, mode, 0)?, None))
             }
-            Err(errno) => Err(errno),
+            created => created,
         }
     }
 
