@@ -328,6 +328,11 @@ impl Transport {
         self.state.lock().submitted
     }
 
+    /// The `unique` of the request submitted last: one submitted later has a greater one
+    pub(crate) fn last_unique(&self) -> u64 {
+        self.state.lock().next_unique
+    }
+
     /// How many interrupts have been sent
     #[cfg(test)]
     pub(crate) fn interrupts_sent(&self) -> u64 {
