@@ -9,8 +9,11 @@ Breaking changes:
   `InitFlags::FUSE_CASE_INSENSITIVE` to enable it
 * macOS: `InitFlags` only contains flags supported by macFUSE. Linux-only flags previously enabled
   unrelated macFUSE flags
-* macOS: require macFUSE's FSKit backend, on macOS 27 or later. The kernel extension is no longer
-  supported, and libfuse is no longer linked
+* macOS: require macFUSE 5.5.0 or later and its FSKit backend, on macOS 27 or later. The kernel
+  extension is no longer supported, and libfuse is no longer linked
+* macOS: `SessionACL::Owner` is enforced by fuser rather than by macFUSE, as
+  `SessionACL::RootAndOwner` is: it allows root, and cannot refuse what macFUSE answers from its
+  caches
 * Remove the `macos-no-mount` feature flag
 * macOS: remove `Filesystem::getxtimes()`, `Filesystem::exchange()` and `ReplyXTimes`, which the
   FSKit backend never sends
@@ -51,7 +54,7 @@ Bug fixes:
 * Allow `MountOption::AutoUnmount` with `SessionACL::Owner` when running as root, or with
   fusermount3 3.15 or later
 * Improve the error message when `MountOption::AutoUnmount` requires a missing mount helper
-* macOS: enforce `SessionACL::Owner` and `SessionACL::RootAndOwner`
+* macOS: refuse other users' requests with `SessionACL::Owner` and `SessionACL::RootAndOwner`
 * macOS: ignore `MountOption::AutoUnmount`, `MountOption::Subtype` and `MountOption::DirSync`,
   which macFUSE does not support
 * macOS: fix the INIT reply size and RENAME parsing to match the negotiated protocol

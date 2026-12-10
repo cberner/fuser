@@ -73,10 +73,10 @@ sudo yum install fuse-devel pkgconfig
 
 Install [FUSE for macOS], which can be obtained from their website or installed using Homebrew.
 Building does not need it, nor `pkg-config`: fuser loads macFUSE's MFMount framework when it
-mounts. Only the latest macFUSE release is supported, on the latest macOS release: macOS 27 or
-later. fuser mounts with macFUSE's FSKit backend, which needs no kernel extension. macFUSE's
-file system extensions must be enabled in System Settings > General > Login Items & Extensions >
-File System Extensions. fuser's macOS CI tests this backend.
+mounts. Only the latest macFUSE release is supported, on the latest macOS release: macFUSE
+5.5.0 or later, on macOS 27 or later. fuser mounts with macFUSE's FSKit backend, which needs no
+kernel extension. macFUSE's file system extensions must be enabled in System Settings > General >
+Login Items & Extensions > File System Extensions. fuser's macOS CI tests this backend.
 
 What differs from Linux:
 
@@ -88,7 +88,11 @@ What differs from Linux:
   is in use.
 * A process that exits without unmounting leaves its filesystem mounted, until
   `umount <mountpoint>`. `MountOption::AutoUnmount` is ignored.
-* `SessionACL::Owner`, the default, also allows root: macFUSE's own requests read as root's.
+* `SessionACL::Owner`, the default, is enforced by fuser rather than the kernel, as
+  `SessionACL::RootAndOwner` is: macFUSE's FSKit backend has no `allow_other`. It also allows
+  root, as macFUSE's own requests read as root's, and cannot refuse what macFUSE answers from its
+  caches, or through a handle that another process opened. To keep other users out, mount under a
+  directory that they cannot enter.
 * `chown` succeeds without reaching the filesystem, as macFUSE mounts with `noowners`.
 * macFUSE speaks FUSE protocol 7.19, and its FSKit backend does not support the notification
   API yet.
