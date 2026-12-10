@@ -16,6 +16,7 @@
 //! answered here, as the kernel goes by its cache.
 
 mod handles;
+mod listings;
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -76,6 +77,7 @@ use crate::ll::fuse_abi::fuse_write_out;
 use handles::EvictedHandle;
 use handles::HandleCache;
 use handles::HandleGuard;
+use listings::ListingCache;
 
 /// FUSE's node id of the root
 pub(crate) const ROOT: u64 = 1;
@@ -87,6 +89,9 @@ pub(crate) const READDIR_SIZE: u32 = 64 * 1024;
 const DIRENT_NAME_MAX: usize = 1024;
 /// How long an open file handle stays cached for further reads and writes once unused
 pub(crate) const HANDLE_IDLE: Duration = Duration::from_secs(2);
+/// How long a listing's directory handle is kept for its next READDIR once unused: a client
+/// reads on as its application reads the directory, which may take its time
+const LISTING_IDLE: Duration = Duration::from_secs(60);
 
 // File types in a mode, as FUSE carries them on every platform: libc's are as wide as mode_t
 pub(crate) const S_IFMT: u32 = 0o170000;
@@ -147,6 +152,11 @@ pub(crate) fn within_call<T>(call: Arc<PendingCall>, answer: impl FnOnce() -> T)
     result
 }
 
+/// Whether the client gave up on the NFS call being answered on this thread
+pub(crate) fn is_call_given_up() -> bool {
+    CALL.with_borrow(|call| call.as_ref().is_some_and(|call| call.is_given_up()))
+}
+
 /// Runs `answer` with the FUSE requests it makes carrying `caller`: whom the NFS call being
 /// answered was made by. Requests made outside any call carry the mounting user
 pub(crate) fn as_caller<T>(caller: Caller, answer: impl FnOnce() -> T) -> T {
@@ -203,6 +213,8 @@ struct Inner {
     initialized: Condvar,
     /// File handles cached for reads and writes made without an open
     handles: HandleCache,
+    /// Directory handles kept from one READDIR of a listing to the next: see `Fuse::listing`
+    listings: ListingCache,
     /// The parent of each directory looked up, for "..", which FUSE filesystems need not answer
     parents: Mutex<HashMap<u64, u64>>,
     /// The type of each node an entry was answered for that is neither a directory nor a
@@ -323,6 +335,7 @@ impl Fuse {
             init_settings: Mutex::new(None),
             initialized: Condvar::new(),
             handles: HandleCache::default(),
+            listings: ListingCache::default(),
             parents: Mutex::default(),
             special: Mutex::default(),
             locks: Mutex::default(),
@@ -435,9 +448,10 @@ impl Fuse {
 
     /// Notes that the client gave up on `call`, which then begins no more operations, and has
     /// the request it waits for interrupted, as the kernel does when the process waiting for
-    /// one is interrupted. Should it wait for a lock instead, it stops: see `wait_while`. Told
-    /// again, as it may be by the request sent in its place, it has a request that the call
-    /// sent since it was first told interrupted, and none twice
+    /// one is interrupted. Should it wait for a lock, or for a listing's handle, instead, it
+    /// stops: see `wait_while` and `ListingCache::take`. Told again, as it may be by the
+    /// request sent in its place, it has a request that the call sent since it was first told
+    /// interrupted, and none twice
     pub(crate) fn give_up(&self, call: &PendingCall) {
         let mut progress = call.0.lock();
         let told = std::mem::replace(&mut progress.given_up, true);
@@ -450,6 +464,7 @@ impl Fuse {
         if told {
             return;
         }
+        self.0.listings.wake();
         // Under the lock that waiters check the call under, so that none misses this
         let _locks = self.0.locks.lock();
         self.0.unlocked.notify_all();
@@ -465,10 +480,11 @@ impl Fuse {
         let _ = self.0.transport.submit(opcode, nodeid, self.caller(), args);
     }
 
-    /// Releases every cached file handle, as closing every descriptor would, and closes the
-    /// connection. No `FUSE_DESTROY` is sent: the session destroys the filesystem as it ends,
-    /// once each of its threads has returned from the last request it read. Nothing here waits
-    /// for the session, which may not be running
+    /// Releases every cached file handle, and every directory handle but one that the
+    /// filesystem is opening or reading through right now (see `close_listings`), as closing
+    /// every descriptor would, and closes the connection. No `FUSE_DESTROY` is sent: the session
+    /// destroys the filesystem as it ends, once each of its threads has returned from the last
+    /// request it read. Nothing here waits for the session, which may not be running
     pub(crate) fn shutdown(&self) {
         if self.0.transport.is_closed() {
             return;
@@ -476,7 +492,16 @@ impl Fuse {
         for EvictedHandle { node, file } in self.0.handles.close() {
             self.close_file_no_wait(node, file);
         }
+        self.close_listings();
         self.0.transport.close();
+    }
+
+    /// Releases the handles of listings, and keeps none from then on, as `shutdown` does before
+    /// it closes the connection: all but one that the filesystem is opening or reading through
+    /// right now, which its READDIR releases once done, too late should the connection have
+    /// closed by then (see `ListingCache::close`)
+    pub(crate) fn close_listings(&self) {
+        self.0.listings.close(self.release_listed());
     }
 }
 
@@ -828,7 +853,11 @@ impl Fuse {
             } else {
                 fuse_opcode::FUSE_UNLINK
             };
-            return self.call(opcode, dir, &[name, b"\0"]).map(drop);
+            self.call(opcode, dir, &[name, b"\0"])?;
+            if is_dir {
+                self.release_listings(entry.nodeid);
+            }
+            return Ok(());
         }
     }
 
@@ -895,6 +924,9 @@ impl Fuse {
             )?;
             if let Some(moved_dir) = moved_dir {
                 self.0.parents.lock().insert(moved_dir, to_dir);
+            }
+            if let Some(replaced) = replaced.filter(|replaced| is_dir(&replaced.attr)) {
+                self.release_listings(replaced.nodeid);
             }
             return Ok(());
         }
@@ -1236,17 +1268,25 @@ impl Fuse {
         self.0.locks.lock().waiting
     }
 
+    /// How many READDIRs wait for the handle of a listing right now
+    #[cfg(test)]
+    pub(crate) fn listing_waiters(&self) -> usize {
+        self.0.listings.waiting()
+    }
+
     /// How often a handle written through was let go although the filesystem failed to sync
     /// it, so that what was written may not last, and no later sync could tell
     pub(crate) fn writes_lost(&self) -> u64 {
         self.0.writes_lost.load(Ordering::SeqCst)
     }
 
-    /// Runs `release_idle` periodically, until the connection closes
+    /// Runs `release_idle` and `release_idle_listings` periodically, until the connection
+    /// closes
     pub(crate) fn run_idle_sweep(&self) {
         while !self.0.transport.is_closed() {
             std::thread::sleep(HANDLE_IDLE / 2);
             self.release_idle(HANDLE_IDLE);
+            self.release_idle_listings(LISTING_IDLE);
         }
     }
 
@@ -1447,27 +1487,139 @@ impl Fuse {
     }
 }
 
-/// Directories
-impl Fuse {
+/// A listing of a directory, which a READDIR reads through an open of it: a new one, or the
+/// one kept since the listing's last READDIR. Released once dropped, unless kept
+#[derive(Debug)]
+pub(crate) struct Listing<'a> {
+    fuse: &'a Fuse,
+    dir: u64,
+    /// The cookie verifier that names it to its client
+    pub(crate) id: u64,
+    /// None where the filesystem has no opendir
+    opened: Option<OpenFile>,
+    keep: bool,
+}
+
+impl Listing<'_> {
     /// Lists the directory from `cookie` on, while `accept` accepts each entry's name. Returns
     /// the entries, "." and ".." among them where the filesystem lists them, and whether they
-    /// reach the end. The directory is opened for each listing, as NFS calls are stateless: a
-    /// filesystem's offsets must hold from one open to the next, as for any NFS export. It is
-    /// locked meanwhile: see `lock_node`
+    /// reach the end. The directory is locked meanwhile, as for getdents(2): see `lock_node`.
+    /// Once shut down, fails with ENOTCONN, asking nothing: see `ListingCache::close`
+    pub(crate) fn read(
+        &self,
+        cookie: u64,
+        accept: impl FnMut(&[u8]) -> bool,
+    ) -> FuseResult<(Vec<DirEntry>, bool)> {
+        let (fuse, dir) = (self.fuse, self.dir);
+        let _lock = fuse.lock_node(dir)?;
+        let reading = self.opened.map(|_| fuse.0.listings.reading(self.id));
+        let _reading = reading.transpose()?;
+        fuse.read_dir_with(dir, self.opened, cookie, accept)
+    }
+
+    /// Keeps the handle once dropped, for the listing's next READDIR: see `Fuse::listing`
+    pub(crate) fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for Listing<'_> {
+    fn drop(&mut self) {
+        if self.opened.is_none() {
+            return;
+        }
+        let release = self.fuse.release_listed();
+        self.fuse.0.listings.done(self.id, self.keep, release);
+    }
+}
+
+/// Directories
+impl Fuse {
+    /// The listing of `dir` that a client names by `verifier`, for a READDIR to read through.
+    /// Through the kernel, one open serves every read of a directory stream, so a filesystem's
+    /// offsets need hold within that open alone. So a listing's handle is kept from one READDIR
+    /// to the next, and past its end, as a client reads a listing again from where its
+    /// application has got to once it drops what it cached of it. A client keeps one verifier
+    /// for each directory, that of the READDIR reply it took last: a handle is kept until a
+    /// listing of its directory begun since is kept in its place (see `ListingCache::done`),
+    /// the directory is removed, the handle goes unused for `LISTING_IDLE`, or 64 others read
+    /// through more recently are kept. One that a READDIR opens as its directory is removed,
+    /// or after, may be kept all the same, until it goes unused, a newer listing replaces it, or
+    /// others push it out. A listing whose handle is no longer kept, is in use by another
+    /// READDIR (see `ListingCache::take`), or was opened by another user, is read through a new
+    /// open, from the same offset, which must then hold from one open to the next, as for any
+    /// NFS export. A verifier of 0, with which a listing starts, names none
+    pub(crate) fn listing(&self, dir: u64, verifier: u64) -> FuseResult<Listing<'_>> {
+        self.check_dir(dir)?;
+        let caller = self.caller();
+        let owner = (caller.uid, caller.gid);
+        let call = CALL.with_borrow(Clone::clone);
+        let listings = &self.0.listings;
+        let kept = match verifier {
+            0 => None,
+            verifier => listings.take(verifier, dir, owner, &call)?,
+        };
+        let (id, opened) = match kept {
+            Some(file) => (verifier, Some(file)),
+            None => match self.open(fuse_opcode::FUSE_OPENDIR, dir, libc::O_RDONLY) {
+                Ok(file) => {
+                    let id = listings.insert(dir, owner, file, call).map_err(|file| {
+                        // Shut down meanwhile
+                        self.release(fuse_opcode::FUSE_RELEASEDIR, dir, file);
+                        libc::ENOTCONN
+                    })?;
+                    (id, Some(file))
+                }
+                // As the kernel does, carry on without opening
+                Err(libc::ENOSYS) => (listings.new_id(), None),
+                Err(errno) => return Err(errno),
+            },
+        };
+        Ok(Listing {
+            fuse: self,
+            dir,
+            id,
+            opened,
+            keep: false,
+        })
+    }
+
+    /// Lists the directory through a new open of it, as `Listing::read` does
+    #[cfg(test)]
     pub(crate) fn read_dir(
         &self,
         dir: u64,
         cookie: u64,
+        accept: impl FnMut(&[u8]) -> bool,
+    ) -> FuseResult<(Vec<DirEntry>, bool)> {
+        self.listing(dir, 0)?.read(cookie, accept)
+    }
+
+    /// Releases the handles kept for listings that went unused for `idle`
+    pub(crate) fn release_idle_listings(&self, idle: Duration) {
+        self.0.listings.evict_idle(idle, self.release_listed());
+    }
+
+    /// Releases the handles of the listings of `dir`, which was removed, as no client reads it
+    /// on: those kept, and those that READDIRs read through once they are done
+    fn release_listings(&self, dir: u64) {
+        self.0.listings.release_dir(dir, self.release_listed());
+    }
+
+    /// Releases each directory handle that the listings let go, as they hand it over: before
+    /// they are unlocked, so that `close_listings` finds each one kept or released
+    fn release_listed(&self) -> impl Fn(EvictedHandle) + '_ {
+        |EvictedHandle { node, file }| self.release(fuse_opcode::FUSE_RELEASEDIR, node, file)
+    }
+
+    /// `Listing::read`, through `opened`, with the directory locked
+    fn read_dir_with(
+        &self,
+        dir: u64,
+        opened: Option<OpenFile>,
+        cookie: u64,
         mut accept: impl FnMut(&[u8]) -> bool,
     ) -> FuseResult<(Vec<DirEntry>, bool)> {
-        self.check_dir(dir)?;
-        let _lock = self.lock_node(dir)?;
-        let opened = match self.open(fuse_opcode::FUSE_OPENDIR, dir, libc::O_RDONLY) {
-            Ok(opened) => Some(opened),
-            // As the kernel does, carry on without opening
-            Err(libc::ENOSYS) => None,
-            Err(errno) => return Err(errno),
-        };
         let mut entries = Vec::new();
         let mut offset = cookie;
         let result = 'pages: loop {
@@ -1511,9 +1663,6 @@ impl Fuse {
                 break Ok(true);
             }
         };
-        if let Some(opened) = opened {
-            self.release(fuse_opcode::FUSE_RELEASEDIR, dir, opened);
-        }
         result.map(|eof| (entries, eof))
     }
 }
