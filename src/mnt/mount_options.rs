@@ -56,7 +56,14 @@ pub enum MountOption {
     /// On macOS there is no helper. macFUSE's FSKit backend cannot unmount once the process
     /// has gone, so this has no effect there: the mount stays, answering "Device not
     /// configured", until unmounted with `umount`. The experimental NFS backend has macOS
-    /// unmount it a minute after the process has gone.
+    /// drop the mount, once the process has gone, about a minute after it is next used, which that
+    /// use waits for, rather than five minutes after. So too that of a live process that answers
+    /// nothing for a minute, as one stopped in a debugger, or one whose filesystem holds up every
+    /// request that the client may have outstanding, which macOS drops as `umount -f` would: calls
+    /// to it fail, what applications wrote there but the client had not yet sent to the filesystem
+    /// is lost, though write(2) succeeded, and the session ends with the mount. With
+    /// `MountOption::CUSTOM("deadtimeout=0")`, macOS never drops the mount: that of a process
+    /// that has gone stays until `umount -f`.
     AutoUnmount,
     /// Enable permission checking in the kernel
     DefaultPermissions,
