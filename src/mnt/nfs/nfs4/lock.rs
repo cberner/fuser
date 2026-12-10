@@ -94,6 +94,20 @@ impl LockType {
             LockType::Unlock => F_UNLCK,
         }
     }
+
+    /// The handle of `open` that this goes through: one that can read for a read lock, or
+    /// write for a write lock, as fcntl takes a lock through a descriptor open for that, and
+    /// else the last opened. A lock is not refused for its open's access, which RFC 8881
+    /// leaves to the server: macOS sends a write lock through an open only for reading for
+    /// flock(LOCK_EX), which flock(2) allows on a descriptor open only to read
+    fn handle_of(self, open: &Open) -> &Arc<Handle> {
+        let fitting = match self {
+            LockType::Read => open.handle_for(false),
+            LockType::Write => open.handle_for(true),
+            LockType::Unlock => None,
+        };
+        fitting.unwrap_or_else(|| open.last_handle())
+    }
 }
 
 /// The owner id that FUSE locks carry for one who holds no lock: those of lock-owners are
@@ -136,7 +150,7 @@ impl Locker {
     }
 }
 
-/// Where a lock stateid's locks go: the file, the FUSE handle of the open they are taken
+/// Where a lock stateid's lock goes: the file, the FUSE handle of the open it is taken
 /// through, and the owner id FUSE locks carry
 #[derive(Debug)]
 pub(super) struct LockTarget {
@@ -261,7 +275,7 @@ impl Nfs4 {
         let range = ByteRange::new(offset, length)?;
         let (id, is_new) = self.lock_stateid(locker, node)?;
         let locked = self
-            .lock_target(id, node)
+            .lock_target(id, node, lock_type)
             .and_then(|target| self.change_lock(id, &target, range, lock_type));
         if locked.is_err() && is_new {
             self.forget_unused_lock_stateid(id);
@@ -289,7 +303,7 @@ impl Nfs4 {
                 opens.find(|open| open.node == node && open.owner.clientid == owner.clientid);
             (
                 state.lock_owners.get(&owner).copied(),
-                open.map(|open| Arc::clone(&open.handle)),
+                open.map(|open| Arc::clone(lock_type.handle_of(open))),
             )
         };
         let fh = handle.as_ref().map(|handle| handle.file.fh);
@@ -351,7 +365,7 @@ impl Nfs4 {
         let id = context.regular_stateid(args)?;
         let offset = args.u64()?;
         let length = args.u64()?;
-        let target = self.lock_target(id, context.file()?)?;
+        let target = self.lock_target(id, context.file()?, LockType::Unlock)?;
         let range = ByteRange::new(offset, length)?;
         let seqid = self.change_lock(id, &target, range, LockType::Unlock)?;
         put_stateid(out, seqid, id);
@@ -395,7 +409,7 @@ impl Nfs4 {
         // The filesystem's locks cannot be seen to answer NFS4ERR_LOCKS_HELD: the lock-owner's
         // go with its stateid, rather than be left with no way to drop them
         if !self.local_locks.load(Ordering::Relaxed) {
-            if let Some(target) = self.find_lock_target(id) {
+            if let Some(target) = self.find_lock_target(id, LockType::Unlock) {
                 let _ = self.set_lock(&target, ByteRange::WHOLE_FILE, LockType::Unlock);
             }
         }
@@ -423,7 +437,7 @@ impl Nfs4 {
         for &owner in lock_owners {
             let target = LockTarget {
                 node: open.node,
-                handle: Arc::clone(&open.handle),
+                handle: Arc::clone(LockType::Unlock.handle_of(open)),
                 owner,
             };
             let _ = self.set_lock(&target, ByteRange::WHOLE_FILE, LockType::Unlock);
@@ -467,22 +481,27 @@ impl Nfs4 {
         }
     }
 
-    /// Where the locks of the lock stateid `id` go, which must be of `node`
-    pub(super) fn lock_target(&self, id: u64, node: u64) -> Result<LockTarget> {
-        let target = self.find_lock_target(id);
+    /// Where a lock of `lock_type` of the lock stateid `id` goes, which must be of `node`
+    pub(super) fn lock_target(
+        &self,
+        id: u64,
+        node: u64,
+        lock_type: LockType,
+    ) -> Result<LockTarget> {
+        let target = self.find_lock_target(id, lock_type);
         Ok(target
             .filter(|target| target.node == node)
             .ok_or(NFS4ERR_BAD_STATEID)?)
     }
 
-    /// Where the locks of the lock stateid `id` go, if there is one
-    fn find_lock_target(&self, id: u64) -> Option<LockTarget> {
+    /// Where a lock of `lock_type` of the lock stateid `id` goes, if there is one
+    fn find_lock_target(&self, id: u64, lock_type: LockType) -> Option<LockTarget> {
         let state = self.state.lock();
         let lock = state.locks.get(&id)?;
         let open = state.opens.get(&lock.open)?;
         Some(LockTarget {
             node: open.node,
-            handle: Arc::clone(&open.handle),
+            handle: Arc::clone(lock_type.handle_of(open)),
             owner: lock.owner,
         })
     }
