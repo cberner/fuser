@@ -19,6 +19,7 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
@@ -72,6 +73,7 @@ use crate::TimeOrNow;
 use crate::WriteFlags;
 use crate::channel::Channel;
 use crate::dev_fuse::DevFuse;
+use crate::interrupt::PARKED_FOR;
 use crate::ll::flags::fattr_flags::FattrFlags;
 use crate::ll::fuse_abi::fuse_entry_out;
 use crate::ll::fuse_abi::fuse_mkdir_in;
@@ -402,11 +404,11 @@ impl Counters {
         }
     }
 
-    /// Waits for `count` syncs to be left until interrupted, failing should they not be within
-    /// 10 seconds
-    pub(crate) fn wait_for_interruptible_fsyncs(&self, count: usize) {
-        wait_until("syncs left until interrupted", || {
-            self.fsyncs_until_interrupted.lock().len() >= count
+    /// Waits for `count` syncs to have reached the filesystem, whether or not they were answered
+    /// since, failing should they not have within 10 seconds
+    pub(crate) fn wait_for_fsyncs(&self, count: u64) {
+        wait_until("syncs reached", || {
+            self.fsyncs.load(Ordering::SeqCst) >= count
         });
     }
 
@@ -1536,6 +1538,335 @@ fn a_call_given_up_on_still_sends_what_it_has_to() {
     within_call(call, || {
         assert_eq!(mounted.fuse.getattr(ROOT).unwrap().ino, ROOT);
     });
+    mounted.finish();
+}
+
+/// What `InterruptibleFs` was asked, in order: "getattr" or "interrupt", and the `unique`
+type Events = Arc<Mutex<Vec<(&'static str, u64)>>>;
+
+/// Longer than any request here should wait
+const INTERRUPT_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Getattr of node 2 holds the session thread it is called on until let go. Getattr of node
+/// 3 is answered from a thread of its own once interrupted, as by a filesystem waiting for a
+/// server: no session thread is held, and the interrupt can reach it. Its `interrupt` is
+/// written to `Filesystem::interrupt`'s docs: EAGAIN for a request it has not recorded
+struct InterruptibleFs {
+    events: Events,
+    /// How many more getattrs of node 2 may return
+    let_go: Arc<(Mutex<usize>, Condvar)>,
+    /// The requests waiting to be interrupted, and whether they are
+    waiting: Arc<(Mutex<HashMap<u64, bool>>, Condvar)>,
+}
+
+impl Filesystem for InterruptibleFs {
+    fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let unique = req.unique().0;
+        self.events.lock().push(("getattr", unique));
+        if ino.0 == 3 {
+            self.waiting.0.lock().insert(unique, false);
+            let waiting = self.waiting.clone();
+            std::thread::spawn(move || {
+                let (waiting, interrupted) = &*waiting;
+                let mut waiting = waiting.lock();
+                let timed_out = interrupted
+                    .wait_while_for(&mut waiting, |w| !w[&unique], INTERRUPT_PATIENCE)
+                    .timed_out();
+                waiting.remove(&unique);
+                reply.error(if timed_out {
+                    Errno::ETIMEDOUT
+                } else {
+                    Errno::EINTR
+                });
+            });
+            return;
+        }
+        if ino.0 == 2 {
+            let (let_go, freed) = &*self.let_go;
+            let mut let_go = let_go.lock();
+            freed.wait_while(&mut let_go, |let_go| *let_go == 0);
+            *let_go -= 1;
+        }
+        reply.error(Errno::ENOENT);
+    }
+
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+        self.events.lock().push(("interrupt", unique.0));
+        let (waiting, interrupted) = &*self.waiting;
+        match waiting.lock().get_mut(&unique.0) {
+            Some(flag) => {
+                *flag = true;
+                interrupted.notify_all();
+                Ok(())
+            }
+            None => Err(Errno::EAGAIN),
+        }
+    }
+}
+
+/// Several event loops only where a session may have them
+fn thread_counts() -> &'static [usize] {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        &[1, 2, 4]
+    } else {
+        &[1]
+    }
+}
+
+/// A session of `n_threads` threads on an `InterruptibleFs`, with INIT answered
+struct InterruptibleMount {
+    fuse: Fuse,
+    transport: Arc<Transport>,
+    events: Events,
+    /// How many more getattrs of node 2 may return
+    let_go: Arc<(Mutex<usize>, Condvar)>,
+    background: BackgroundSession,
+    n_threads: usize,
+}
+
+impl InterruptibleMount {
+    fn new(n_threads: usize) -> Self {
+        let events = Events::default();
+        let let_go = Arc::new((Mutex::new(0), Condvar::new()));
+        let transport = Arc::new(Transport::default());
+        let fuse = Fuse::new(transport.clone(), test_user(), SessionACL::Owner);
+        let init = fuse.start_init().unwrap();
+        let device = Arc::new(DevFuse::from_transport(transport.clone()).unwrap());
+        let fs = InterruptibleFs {
+            events: events.clone(),
+            let_go: let_go.clone(),
+            waiting: Arc::default(),
+        };
+        let config = Config {
+            n_threads: Some(n_threads),
+            ..Config::default()
+        };
+        let session =
+            Session::from_channel(fs, Channel::new(device), SessionACL::Owner, config).unwrap();
+        let background = session.spawn().unwrap();
+        fuse.finish_init(&init).unwrap();
+        Self {
+            fuse,
+            transport,
+            events,
+            let_go,
+            background,
+            n_threads,
+        }
+    }
+
+    /// Has getattrs of node 2 hold every session thread up
+    fn hold_threads(&self) -> Vec<std::thread::JoinHandle<Result<(), i32>>> {
+        let holders = (0..self.n_threads)
+            .map(|_| {
+                let fuse = self.fuse.clone();
+                std::thread::spawn(move || fuse.getattr(2).map(drop))
+            })
+            .collect();
+        wait_until("every session thread held", || {
+            self.events.lock().len() >= self.n_threads
+        });
+        holders
+    }
+
+    /// Lets `threads` more of those return
+    fn let_go(&self, threads: usize) {
+        *self.let_go.0.lock() += threads;
+        self.let_go.1.notify_all();
+    }
+
+    /// Sends a getattr of node 3 within `call`, from a thread of its own: once it is queued,
+    /// returns that thread, and the request's `unique`
+    fn getattr_within(
+        &self,
+        call: &Arc<PendingCall>,
+    ) -> (std::thread::JoinHandle<Result<(), i32>>, u64) {
+        self.send_getattr(3, Some(call))
+    }
+
+    /// Sends a getattr of `ino`, within `call` if any, from a thread of its own: once it is
+    /// queued, returns that thread, and the request's `unique`
+    fn send_getattr(
+        &self,
+        ino: u64,
+        call: Option<&Arc<PendingCall>>,
+    ) -> (std::thread::JoinHandle<Result<(), i32>>, u64) {
+        let submitted = self.transport.submitted();
+        let (fuse, call) = (self.fuse.clone(), call.cloned());
+        let sent = std::thread::spawn(move || {
+            let getattr = || fuse.getattr(ino).map(drop);
+            match call {
+                Some(call) => within_call(call, getattr),
+                None => getattr(),
+            }
+        });
+        wait_until("the getattr queued", || {
+            self.transport.submitted() != submitted
+        });
+        (sent, self.transport.last_unique())
+    }
+}
+
+/// The client gives up on a call whose request waits to be read, every session thread being
+/// held up. The session is sent the interrupt only once it has read the request, as the
+/// kernel sends it: so the filesystem has been passed the request by then, where one thread
+/// reads both, and the interrupt reaches it
+#[test]
+fn a_queued_request_given_up_on_is_interrupted_once_read() {
+    for &n_threads in thread_counts() {
+        let mount = InterruptibleMount::new(n_threads);
+        let holders = mount.hold_threads();
+        let call = Arc::new(PendingCall::default());
+        let (given_up, unique) = mount.getattr_within(&call);
+        // As a request that takes the call's slot has `sequence` do
+        mount.fuse.give_up(&call);
+        // The one thread let go of reads the request, passes it on, and then the interrupt
+        mount.let_go(1);
+        assert_eq!(
+            given_up.join().unwrap(),
+            Err(libc::EINTR),
+            "with {n_threads} threads: {:?}",
+            mount.events.lock()
+        );
+        mount.let_go(n_threads - 1);
+        for holder in holders {
+            assert_eq!(holder.join().unwrap(), Err(libc::ENOENT));
+        }
+        assert_eq!(
+            mount.events.lock()[n_threads..],
+            [("getattr", unique), ("interrupt", unique)],
+            "with {n_threads} threads"
+        );
+        assert_eq!(mount.transport.interrupts_sent(), 1);
+        mount.fuse.shutdown();
+        mount.background.join().unwrap();
+    }
+}
+
+/// The same where the connection closes before any thread is let go of, as when the session is
+/// unmounted meanwhile: the request is still read, and then its interrupt, as its handler may
+/// wait for nothing else, and the session's end for that handler
+#[test]
+fn a_queued_request_given_up_on_is_interrupted_once_read_after_the_connection_closes() {
+    for &n_threads in thread_counts() {
+        let mount = InterruptibleMount::new(n_threads);
+        let holders = mount.hold_threads();
+        let call = Arc::new(PendingCall::default());
+        let (given_up, unique) = mount.getattr_within(&call);
+        mount.fuse.give_up(&call);
+        mount.fuse.shutdown();
+        // Its caller sees it fail, as do theirs
+        assert_eq!(given_up.join().unwrap(), Err(libc::EIO));
+        for holder in holders {
+            assert_eq!(holder.join().unwrap(), Err(libc::EIO));
+        }
+        mount.let_go(1);
+        let interrupted = ("interrupt", unique);
+        let patience = Instant::now() + INTERRUPT_PATIENCE;
+        while !mount.events.lock().contains(&interrupted) && Instant::now() < patience {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        mount.let_go(n_threads - 1);
+        mount.background.join().unwrap();
+        assert_eq!(
+            mount.events.lock()[n_threads..],
+            [("getattr", unique), interrupted],
+            "with {n_threads} threads"
+        );
+        assert_eq!(mount.transport.interrupts_sent(), 1);
+    }
+}
+
+/// One session thread, held up by another request for longer than the session keeps an
+/// interrupt read before its request (`PARKED_FOR`), then reading yet another: the interrupt,
+/// sent only once the request given up on is read, still reaches it. Read first, it would have
+/// been let go of by then, and the request run in full for a caller that has gone
+#[test]
+fn a_request_given_up_on_long_before_it_is_read_is_interrupted() {
+    let mount = InterruptibleMount::new(1);
+    let holders = mount.hold_threads();
+    // Queued ahead of it: one that holds the thread up in turn, and one answered at once
+    let (slow, _) = mount.send_getattr(2, None);
+    let (quick, _) = mount.send_getattr(4, None);
+    let call = Arc::new(PendingCall::default());
+    let (given_up, unique) = mount.getattr_within(&call);
+    mount.fuse.give_up(&call);
+    mount.let_go(1);
+    wait_until("the thread held up in turn", || {
+        mount.events.lock().len() >= 2
+    });
+    std::thread::sleep(PARKED_FOR + Duration::from_millis(100));
+    mount.let_go(1);
+    assert_eq!(
+        given_up.join().unwrap(),
+        Err(libc::EINTR),
+        "{:?}",
+        mount.events.lock()
+    );
+    for other in holders.into_iter().chain([slow, quick]) {
+        assert_eq!(other.join().unwrap(), Err(libc::ENOENT));
+    }
+    assert_eq!(
+        mount.events.lock()[3..],
+        [("getattr", unique), ("interrupt", unique)]
+    );
+    assert_eq!(mount.transport.interrupts_sent(), 1);
+    mount.fuse.shutdown();
+    mount.background.join().unwrap();
+}
+
+/// A request that a call given up on sends from then on, as an operation begun finishes, is
+/// interrupted once the session has read it, as the kernel interrupts one made while a signal
+/// is pending
+#[test]
+fn a_request_sent_once_its_call_was_given_up_on_is_interrupted_once_read() {
+    // One thread, which reads the request before the interrupt that follows it
+    let mount = InterruptibleMount::new(1);
+    let call = Arc::new(PendingCall::default());
+    mount.fuse.give_up(&call);
+    let (given_up, unique) = mount.getattr_within(&call);
+    assert_eq!(given_up.join().unwrap(), Err(libc::EINTR));
+    assert_eq!(
+        *mount.events.lock(),
+        [("getattr", unique), ("interrupt", unique)]
+    );
+    assert_eq!(mount.transport.interrupts_sent(), 1);
+    mount.fuse.shutdown();
+    mount.background.join().unwrap();
+}
+
+/// Not so one that drops a lock or flushes a file, as an operation sends to undo or end what
+/// it did: the filesystem gets it whole, so that one that acts on interrupts leaves no lock
+/// behind
+#[test]
+fn a_call_given_up_on_drops_a_lock_and_flushes_a_file_uninterrupted() {
+    let mounted = mount();
+    mounted
+        .counters
+        .takes_interrupts
+        .store(true, Ordering::SeqCst);
+    mounted.counters.setlk.store(true, Ordering::SeqCst);
+    let (entry, opened) = mounted
+        .fuse
+        .create_open(ROOT, b"file", 0o644, true)
+        .unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    let call = Arc::new(PendingCall::default());
+    mounted.fuse.give_up(&call);
+    within_call(call.clone(), || {
+        mounted
+            .fuse
+            .setlk(node, file.fh, 1, 0, 10, F_UNLCK)
+            .unwrap();
+        mounted.fuse.flush_file(node, file).unwrap();
+    });
+    assert_eq!(*mounted.counters.setlks.lock(), [(file.fh, F_UNLCK)]);
+    assert_eq!(mounted.counters.flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(mounted.transport().interrupts_sent(), 0);
+    // While what else it sends is interrupted
+    within_call(call, || mounted.fuse.getattr(node)).unwrap();
+    assert_eq!(mounted.transport().interrupts_sent(), 1);
+    mounted.fuse.release_file(node, file);
     mounted.finish();
 }
 

@@ -46,14 +46,26 @@ pub(crate) struct Caller {
 /// A request to queue: what it asks, of which node, and its argument
 pub(crate) type Request<'a> = (fuse_opcode, u64, &'a [u8]);
 
+/// A request whose reply is waited for
+#[derive(Debug)]
+struct Pending {
+    /// Where its reply goes, until the connection closes
+    reply: Option<mpsc::SyncSender<Vec<u8>>>,
+    /// The session has read it: the kernel's FR_SENT
+    read: bool,
+    /// Its caller was interrupted: the kernel's FR_INTERRUPTED. FUSE_INTERRUPT is queued for
+    /// it once, when the session has read it
+    interrupted: bool,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Requests the session has yet to read, each with its `unique`
     requests: VecDeque<(u64, Vec<u8>)>,
     /// Requests that are queued once another has been answered, by that one's `unique`
     following: HashMap<u64, (u64, Vec<u8>)>,
-    /// Where the reply to each request goes, by its `unique`
-    pending: HashMap<u64, mpsc::SyncSender<Vec<u8>>>,
+    /// The requests whose replies are waited for, by their `unique`
+    pending: HashMap<u64, Pending>,
     next_unique: u64,
     /// Requests submitted so far
     submitted: u64,
@@ -101,6 +113,26 @@ impl State {
         }
         Ok((unique, request))
     }
+
+    /// Queues FUSE_INTERRUPT for the request `unique`, which the session has read, ahead of
+    /// every other request
+    fn queue_interrupt(&mut self, unique: u64) {
+        let arg = fuse_interrupt_in { unique };
+        let header = fuse_in_header {
+            len: (size_of::<fuse_in_header>() + size_of::<fuse_interrupt_in>()) as u32,
+            opcode: fuse_opcode::FUSE_INTERRUPT as u32,
+            unique: unique | 1,
+            nodeid: 0,
+            // The kernel's own, as interrupts are
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            padding: 0,
+        };
+        let request = [header.as_bytes(), arg.as_bytes()].concat();
+        self.requests.push_front((unique | 1, request));
+        self.interrupts_sent += 1;
+    }
 }
 
 /// What the filesystem said, by notifications, that the kernel should no longer hold cached
@@ -141,13 +173,32 @@ impl Transport {
         caller: Caller,
         args: &[&[u8]],
     ) -> Result<(u64, mpsc::Receiver<Vec<u8>>), Errno> {
+        self.submit_interrupted(opcode, nodeid, caller, args, false)
+    }
+
+    /// `submit`, of a request interrupted already should `interrupted` be true, as the kernel
+    /// interrupts one made while a signal is pending: FUSE_INTERRUPT follows it once the
+    /// session has read it, as after `interrupt`
+    pub(crate) fn submit_interrupted(
+        &self,
+        opcode: fuse_opcode,
+        nodeid: u64,
+        caller: Caller,
+        args: &[&[u8]],
+        interrupted: bool,
+    ) -> Result<(u64, mpsc::Receiver<Vec<u8>>), Errno> {
         let mut state = self.state.lock();
         if state.closed {
             return Err(Errno::ENOTCONN);
         }
         let (unique, request) = state.request(opcode, nodeid, caller, args)?;
         let (sender, receiver) = mpsc::sync_channel(1);
-        state.pending.insert(unique, sender);
+        let pending = Pending {
+            reply: Some(sender),
+            read: false,
+            interrupted,
+        };
+        state.pending.insert(unique, pending);
         state.requests.push_back((unique, request));
         drop(state);
         self.readable.notify_one();
@@ -179,28 +230,23 @@ impl Transport {
 
     /// Asks the session to interrupt the request `unique`, as the kernel does for a request
     /// whose caller was interrupted: if it is still unanswered, and the session has not said
-    /// that it does not take interrupts. Ahead of every other request, and with no reply
-    /// waited for
+    /// that it does not take interrupts. As by the kernel, FUSE_INTERRUPT is queued only once
+    /// the session has read the request, so that it never comes first, and then ahead of
+    /// every other request. Only once, with no reply waited for, and it is dropped should the
+    /// request be answered before it is read
     pub(crate) fn interrupt(&self, unique: u64) {
         let mut state = self.state.lock();
-        if state.closed || state.no_interrupts || !state.pending.contains_key(&unique) {
+        if state.closed || state.no_interrupts {
             return;
         }
-        let arg = fuse_interrupt_in { unique };
-        let header = fuse_in_header {
-            len: (size_of::<fuse_in_header>() + size_of::<fuse_interrupt_in>()) as u32,
-            opcode: fuse_opcode::FUSE_INTERRUPT as u32,
-            unique: unique | 1,
-            nodeid: 0,
-            // The kernel's own, as interrupts are
-            uid: 0,
-            gid: 0,
-            pid: 0,
-            padding: 0,
+        let Some(pending) = state.pending.get_mut(&unique) else {
+            return;
         };
-        let request = [header.as_bytes(), arg.as_bytes()].concat();
-        state.requests.push_front((unique | 1, request));
-        state.interrupts_sent += 1;
+        if std::mem::replace(&mut pending.interrupted, true) || !pending.read {
+            // Already interrupted, or `receive` queues it once the request is read
+            return;
+        }
+        state.queue_interrupt(unique);
         drop(state);
         self.readable.notify_one();
     }
@@ -226,6 +272,16 @@ impl Transport {
                     return Err(Errno::EIO);
                 };
                 destination.copy_from_slice(&request);
+                // The interrupt of a request read only now goes next, as the kernel queues it
+                let interrupted = state.pending.get_mut(&unique).is_some_and(|pending| {
+                    pending.read = true;
+                    pending.interrupted
+                });
+                if interrupted && !state.no_interrupts {
+                    state.queue_interrupt(unique);
+                    // For another thread of the session, should this one's handler not return
+                    self.readable.notify_one();
+                }
                 return Ok(request.len());
             }
             if !state.closed {
@@ -288,7 +344,14 @@ impl Transport {
             return Ok(());
         }
         let mut state = self.state.lock();
-        let sender = state.pending.remove(&header.unique);
+        let pending = state.pending.remove(&header.unique);
+        if pending.as_ref().is_some_and(|pending| pending.interrupted) {
+            // Its interrupt, if still queued, is not read: the kernel drops it once the request
+            // is answered
+            let interrupt = header.unique | 1;
+            state.requests.retain(|(unique, _)| *unique != interrupt);
+        }
+        let sender = pending.and_then(|pending| pending.reply);
         if let Some(then) = state.following.remove(&header.unique) {
             state.requests.push_back(then);
             // Each reader of a closed connection waits for this, or to end once nothing follows
@@ -308,11 +371,15 @@ impl Transport {
 
     /// Ends the connection. Requests already queued are still delivered, as are those that
     /// follow an answer, but their replies go nowhere, and requests still waiting for one see
-    /// it fail
+    /// it fail. One whose caller was interrupted before is still followed by its interrupt once
+    /// read, which is dropped should it be answered first
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
-        state.pending.clear();
+        state.pending.retain(|_, pending| {
+            pending.reply = None;
+            pending.interrupted
+        });
         drop(state);
         self.readable.notify_all();
     }
@@ -476,25 +543,29 @@ mod test {
         assert!(invalidated.nodes.is_empty());
     }
 
+    /// Reads the next request, which is to be FUSE_INTERRUPT: the `unique` it interrupts
+    fn next_interrupt(transport: &Transport) -> u64 {
+        let mut buf = [0u8; 64];
+        let len = transport.receive(&mut buf).unwrap();
+        let (header, arg) = fuse_in_header::read_from_prefix(&buf[..len]).unwrap();
+        assert_eq!(header.opcode, fuse_opcode::FUSE_INTERRUPT as u32);
+        let interrupted = fuse_interrupt_in::read_from_bytes(arg).unwrap().unique;
+        assert_eq!(header.unique, interrupted | 1);
+        interrupted
+    }
+
     #[test]
     fn an_interrupt_goes_ahead_of_other_requests_until_refused() {
         let transport = Transport::default();
         let (unique, _reply) = transport
             .submit(fuse_opcode::FUSE_READ, 7, CALLER, &[])
             .unwrap();
+        assert_eq!(next(&transport).unwrap().2, unique);
         let (_, _other) = transport
             .submit(fuse_opcode::FUSE_GETATTR, 7, CALLER, &[])
             .unwrap();
         transport.interrupt(unique);
-        let mut buf = [0u8; 64];
-        let len = transport.receive(&mut buf).unwrap();
-        let (header, arg) = fuse_in_header::read_from_prefix(&buf[..len]).unwrap();
-        assert_eq!(header.opcode, fuse_opcode::FUSE_INTERRUPT as u32);
-        assert_eq!(header.unique, unique | 1);
-        assert_eq!(
-            fuse_interrupt_in::read_from_bytes(arg).unwrap().unique,
-            unique
-        );
+        assert_eq!(next_interrupt(&transport), unique);
         // ENOSYS: no more are sent
         let refused = fuse_out_header {
             len: 16,
@@ -502,7 +573,90 @@ mod test {
             unique: unique | 1,
         };
         transport.send(&[IoSlice::new(refused.as_bytes())]).unwrap();
+        let (later, _reply) = transport
+            .submit(fuse_opcode::FUSE_READ, 7, CALLER, &[])
+            .unwrap();
+        transport.interrupt(later);
+        assert_eq!(
+            next(&transport).unwrap().0,
+            fuse_opcode::FUSE_GETATTR as u32
+        );
+        assert_eq!(next(&transport).unwrap().2, later);
+        transport.interrupt(later);
+        assert_eq!(transport.interrupts_sent(), 1);
+        transport.close();
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+    }
+
+    /// As the kernel does: the session is never told to interrupt a request it has not read
+    #[test]
+    fn an_interrupt_follows_the_request_it_interrupts() {
+        let transport = Transport::default();
+        let (unique, _reply) = transport
+            .submit(fuse_opcode::FUSE_READ, 7, CALLER, &[])
+            .unwrap();
+        let (other, _reply) = transport
+            .submit(fuse_opcode::FUSE_GETATTR, 7, CALLER, &[])
+            .unwrap();
         transport.interrupt(unique);
+        // Interrupted again, it is still sent only once
+        transport.interrupt(unique);
+        assert_eq!(next(&transport).unwrap().2, unique);
+        // Then at once, ahead of the request queued before it was interrupted
+        assert_eq!(next_interrupt(&transport), unique);
+        assert_eq!(next(&transport).unwrap().2, other);
+        transport.interrupt(unique);
+        assert_eq!(transport.interrupts_sent(), 1);
+        transport.close();
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+    }
+
+    /// As the kernel drops the interrupt of a request once that is answered
+    #[test]
+    fn an_interrupt_of_a_request_answered_is_not_read() {
+        let transport = Transport::default();
+        let (unique, reply) = transport
+            .submit(fuse_opcode::FUSE_READ, 7, CALLER, &[])
+            .unwrap();
+        assert_eq!(next(&transport).unwrap().2, unique);
+        transport.interrupt(unique);
+        answer(&transport, unique);
+        assert!(reply.try_recv().is_ok());
+        transport.close();
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+    }
+
+    /// Likewise where the connection closes before the answer comes
+    #[test]
+    fn an_interrupt_of_a_request_answered_after_close_is_not_read() {
+        let transport = Transport::default();
+        let (unique, _reply) = transport
+            .submit(fuse_opcode::FUSE_READ, 7, CALLER, &[])
+            .unwrap();
+        assert_eq!(next(&transport).unwrap().2, unique);
+        transport.interrupt(unique);
+        transport.close();
+        answer(&transport, unique);
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+        assert_eq!(transport.interrupts_sent(), 1);
+    }
+
+    /// A request interrupted before the connection closed, and read only after, is still
+    /// followed by its interrupt: its handler may wait for nothing else, and the session for
+    /// that handler before it ends
+    #[test]
+    fn an_interrupt_of_a_request_unread_at_close_follows_it() {
+        let transport = Transport::default();
+        let (unique, reply) = transport
+            .submit(fuse_opcode::FUSE_READ, 7, CALLER, &[])
+            .unwrap();
+        transport.interrupt(unique);
+        transport.close();
+        // Its caller sees it fail
+        assert!(reply.recv().is_err());
+        assert_eq!(next(&transport).unwrap().2, unique);
+        assert_eq!(next_interrupt(&transport), unique);
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
         assert_eq!(transport.interrupts_sent(), 1);
     }
 

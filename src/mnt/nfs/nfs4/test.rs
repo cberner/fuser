@@ -4306,53 +4306,75 @@ fn an_open_given_up_on_is_closed_though_answered_while_its_slot_is_its_own() {
 
 /// A FILE_SYNC write is told that its client gave it up as its slot's next request is read,
 /// while the filesystem holds its FUSE_WRITE, which the filesystem answers all the same, as it
-/// may. The FSYNC sent then, which it holds until interrupted, is interrupted once the next
-/// request takes the slot, which tells the write again: so the write ends
+/// may: before the next request takes the slot, which tells the write again, or after. The
+/// FSYNC sent then, which the filesystem holds until interrupted, is interrupted from the start,
+/// its call having been given up on, even once told for the last time: so the write ends. No
+/// request is interrupted twice
 #[test]
-fn a_request_sent_since_its_call_was_told_is_interrupted_as_the_next_takes_the_slot() {
-    let mut harness = start(false);
-    harness.start_session();
-    let file = harness.make_file("file", 0o644);
-    let interrupts = |harness: &Harness| harness.mounted.transport().interrupts_sent();
-    let counters = harness.counters.clone();
-    counters.takes_interrupts.store(true, Ordering::SeqCst);
-    counters.interruptible_fsyncs.store(true, Ordering::SeqCst);
-    counters.hold_writes.store(true, Ordering::SeqCst);
-    let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
-        // FILE_SYNC4
-        out.put_u32(2);
-        out.put_opaque(b"data");
-    });
-    let ops = vec![
-        harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_WRITE, write),
-    ];
-    let writing = harness.send_from_thread(&ops);
-    counters.wait_for_held_writes(1);
-    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
-    let (call, arrival) = harness.read_now(&next);
-    let when_read = interrupts(&harness);
-    counters.hold_writes.store(false, Ordering::SeqCst);
-    counters.answer_held_writes();
-    counters.wait_for_interruptible_fsyncs(1);
-    let reply = answer_read(&harness.nfs, &call, arrival);
-    let when_taken = interrupts(&harness);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !writing.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+fn a_request_sent_once_its_call_was_told_is_interrupted_from_the_start() {
+    for answered_first in [true, false] {
+        let mut harness = start(false);
+        harness.start_session();
+        let file = harness.make_file("file", 0o644);
+        let interrupts = |harness: &Harness| harness.mounted.transport().interrupts_sent();
+        let counters = harness.counters.clone();
+        counters.takes_interrupts.store(true, Ordering::SeqCst);
+        counters.interruptible_fsyncs.store(true, Ordering::SeqCst);
+        counters.hold_writes.store(true, Ordering::SeqCst);
+        let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+            // FILE_SYNC4
+            out.put_u32(2);
+            out.put_opaque(b"data");
+        });
+        let ops = vec![
+            harness.next_sequence(false),
+            (OP_PUTFH, opaque_args(&file)),
+            (OP_WRITE, write),
+        ];
+        let writing = harness.send_from_thread(&ops);
+        counters.wait_for_held_writes(1);
+        let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+        let (call, arrival) = harness.read_now(&next);
+        let when_read = interrupts(&harness);
+        // Its interrupt is queued as the session reads it, before it reaches the filesystem
+        let answer_write = |harness: &Harness| {
+            counters.hold_writes.store(false, Ordering::SeqCst);
+            counters.answer_held_writes();
+            counters.wait_for_fsyncs(1);
+            interrupts(harness)
+        };
+        let mut when_synced = 0;
+        if answered_first {
+            when_synced = answer_write(&harness);
+        }
+        let reply = answer_read(&harness.nfs, &call, arrival);
+        if !answered_first {
+            when_synced = answer_write(&harness);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !writing.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ended = writing.is_finished();
+        let at_end = interrupts(&harness);
+        // Should it not have been interrupted
+        for (_, reply) in counters.fsyncs_until_interrupted.lock().drain(..) {
+            reply.error(Errno::EINTR);
+        }
+        let written = compound_result(&ops, &writing.join().unwrap()).0;
+        assert_eq!(compound_result(&next, &reply).0, 0);
+        assert!(
+            ended,
+            "the FSYNC sent once told was not interrupted ({answered_first})"
+        );
+        assert_eq!(
+            (when_read, when_synced, at_end),
+            (1, 2, 2),
+            "{answered_first}"
+        );
+        assert_ne!(written, 0);
+        harness.finish();
     }
-    let ended = writing.is_finished();
-    // Should it not have been interrupted
-    for (_, reply) in counters.fsyncs_until_interrupted.lock().drain(..) {
-        reply.error(Errno::EINTR);
-    }
-    let written = compound_result(&ops, &writing.join().unwrap()).0;
-    assert_eq!(compound_result(&next, &reply).0, 0);
-    assert!(ended, "the FSYNC sent since was not interrupted");
-    assert_eq!((when_read, when_taken), (1, 2));
-    assert_ne!(written, 0);
-    harness.finish();
 }
 
 /// A COMPOUND on `slot` of `session`, with `sequence`, that asks for the root's type

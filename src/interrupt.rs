@@ -62,7 +62,7 @@ const LINGER: Duration = Duration::from_secs(1);
 /// the event loop that read the request to say that it is dispatching it, which it does
 /// microseconds after reading it. It is then kept for as long as the request is being
 /// dispatched, and otherwise let go of: the request was answered as it came
-const PARKED_FOR: Duration = Duration::from_secs(1);
+pub(crate) const PARKED_FOR: Duration = Duration::from_secs(1);
 
 /// The most interrupts kept for requests that are neither tracked nor being dispatched
 const PARKED_MAX: usize = 256;
