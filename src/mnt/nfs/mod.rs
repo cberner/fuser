@@ -23,6 +23,13 @@
 //!
 //! OPEN and CLOSE reach the filesystem as open and release, byte-range locks as getlk and
 //! setlk, and each session's reply cache keeps a retransmitted request from running twice.
+//! macOS's client sends the opens of a file by one user's processes as one NFS open, which
+//! CLOSE ends once the last of them is closed. The file is opened again only for access that
+//! none of the open's handles has, and then for just that access, as open(2) asks; reads and
+//! writes go through a handle that can do them, and a lock through one open for reading or
+//! writing as it is, or else the last opened, as for flock(LOCK_EX) on a file open only to
+//! read, which macOS sends as a write lock. The client asks to read as well when it opens a
+//! file to write, and to write alone if that is refused.
 //! NFS has no open of a directory, yet a listing reaches the filesystem through one opendir,
 //! as through the kernel, however many READDIRs the client reads it with: their cookie
 //! verifier names the listing, whose handle is kept from one to the next. It is kept past the

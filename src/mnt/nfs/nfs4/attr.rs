@@ -452,7 +452,8 @@ impl Nfs4 {
         let stateid = context.stateid(args)?;
         let SetAttrArgs { attrs, mask } = SetAttrArgs::decode(args)?;
         let node = context.file()?;
-        let open = self.open_handle(stateid, node)?;
+        // Its handle for writing, which only a size is set through
+        let open = self.open_handle(stateid, node, true)?;
         self.set_attrs(node, &attrs, open.as_deref())?;
         mask.put(out);
         Ok(())
