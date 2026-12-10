@@ -24,6 +24,7 @@ use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
+use super::fuse::CASE_INSENSITIVE;
 use super::fuse::Fuse;
 use super::fuse::OpenFile;
 use super::fuse::PendingCall;
@@ -698,7 +699,16 @@ impl Filesystem for MemFs {
                 left.checked_sub(1)
             })
             .is_ok();
-        let found = match dir.children.get(name).map(|ino| nodes[ino].attr) {
+        // One that asked to be case-insensitive finds a name in any case, as on APFS
+        let ignore_case = self.capabilities.contains(CASE_INSENSITIVE);
+        let in_any_case = |(child, _): &(&OsString, &u64)| {
+            ignore_case && child.as_bytes().eq_ignore_ascii_case(name.as_bytes())
+        };
+        let child = dir.children.get(name).or_else(|| {
+            let mut children = dir.children.iter();
+            children.find(in_any_case).map(|(_, child)| child)
+        });
+        let found = match child.map(|ino| nodes[ino].attr) {
             Some(attr) if !missed => Ok(self.entry_attr(attr)),
             _ => Err(Errno::ENOENT),
         };
@@ -1559,6 +1569,33 @@ fn names_and_attributes() {
     assert_eq!(fuse.access(fifo.nodeid, libc::R_OK), Ok(true));
     assert_eq!(fuse.access(fifo.nodeid, libc::W_OK), Ok(false));
     assert_eq!(fuse.statfs(ROOT).unwrap().namelen, NAME_MAX);
+    mounted.finish();
+}
+
+/// One whose names match whatever their case, as on a default APFS volume, says so at INIT. A
+/// rename between two names of one node, as one that changes only the case of a name, then
+/// reaches it, as from macOS's kernel, and replaces nothing. One to the very same name does not
+#[test]
+fn a_case_insensitive_filesystem_is_asked_to_change_the_case_of_a_name() {
+    let mounted = mount_with(CASE_INSENSITIVE, SessionACL::Owner);
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    assert_eq!(fuse.is_case_insensitive(), Ok(true));
+    let file = fuse.mknod(ROOT, b"readme", S_IFREG | 0o644, 0).unwrap();
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    assert_eq!(fuse.lookup(ROOT, b"README").unwrap().nodeid, file.nodeid);
+    fuse.rename(ROOT, b"readme", ROOT, b"README").unwrap();
+    fuse.rename(ROOT, b"dir", ROOT, b"DIR").unwrap();
+    // The directory is not taken for one that a rename over it removed: its handle, which a
+    // client keeps, still has entries made in it
+    fuse.mkdir(dir, b"made", 0o755).unwrap();
+    fuse.rename(ROOT, b"DIR", ROOT, b"DIR").unwrap();
+    assert_eq!(counters.name_changes.load(Ordering::SeqCst), 2);
+    let (entries, _) = fuse.read_dir(ROOT, 0, |_| true).unwrap();
+    let names: Vec<String> = entries
+        .into_iter()
+        .map(|entry| String::from_utf8(entry.name).unwrap())
+        .collect();
+    assert_eq!(names, [".", "..", "DIR", "README"]);
     mounted.finish();
 }
 

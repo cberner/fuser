@@ -313,6 +313,8 @@ struct InitSettings {
     kill_priv: KillPriv,
     /// The filesystem orders the requests on a node itself: see `Fuse::lock_node`
     node_rwlock: bool,
+    /// The filesystem is case-insensitive: see `CASE_INSENSITIVE`
+    case_insensitive: bool,
 }
 
 /// What a filesystem asks for at INIT to order the requests on a node itself: macFUSE's
@@ -321,6 +323,16 @@ struct InitSettings {
 const NODE_RWLOCK: InitFlags = InitFlags::FUSE_NODE_RWLOCK;
 #[cfg(not(target_os = "macos"))]
 const NODE_RWLOCK: InitFlags = InitFlags::empty();
+
+/// What a filesystem asks for at INIT to be presented as case-insensitive, as one over a
+/// default APFS volume is: macFUSE's `FUSE_CASE_INSENSITIVE`. The client is told so, and then
+/// asks to rename between two names of one node, which may differ only in case: see
+/// `Fuse::rename`. Elsewhere, where this side is built only for its tests, the same bit stands
+/// in: `FUSE_SETXATTR_EXT`, which changes only requests that this side does not send
+#[cfg(target_os = "macos")]
+pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_CASE_INSENSITIVE;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_SETXATTR_EXT;
 
 /// Who takes a file's set-user-ID and set-group-ID bits away when a write, a new size or a
 /// new owner calls for it, as INIT settles for the kernel too
@@ -408,7 +420,8 @@ impl Fuse {
         let offered = InitFlags::FUSE_BIG_WRITES
             | InitFlags::FUSE_POSIX_LOCKS
             | KillPriv::OFFERED
-            | NODE_RWLOCK;
+            | NODE_RWLOCK
+            | CASE_INSENSITIVE;
         let (flags, flags2) = offered.pair();
         let arg = fuse_init_in {
             major: FUSE_KERNEL_VERSION,
@@ -439,6 +452,7 @@ impl Fuse {
             max_write: field(20).unwrap_or(4096).clamp(4096, super::MAX_IO),
             kill_priv: KillPriv::from_init_flags(flags & KillPriv::OFFERED),
             node_rwlock: flags.intersects(NODE_RWLOCK),
+            case_insensitive: flags.intersects(CASE_INSENSITIVE),
         };
         *self.0.init_settings.lock() = Some(init_settings);
         self.0.initialized.notify_all();
@@ -460,6 +474,11 @@ impl Fuse {
                 .initialized
                 .wait_for(&mut init_settings, Duration::from_millis(100));
         }
+    }
+
+    /// Whether the filesystem asked at INIT to be case-insensitive: see `CASE_INSENSITIVE`
+    pub(crate) fn is_case_insensitive(&self) -> FuseResult<bool> {
+        Ok(self.init_settings()?.case_insensitive)
     }
 
     /// Whom requests are made as: the caller of the NFS call being answered, if any
@@ -1160,11 +1179,13 @@ impl Fuse {
     /// Renames `from` in `from_dir` to `to` in `to_dir`, once checked as the kernel checks
     /// before it asks the filesystem: both are directories, a directory is not moved into
     /// itself or below, and what is renamed replaces only its like, a directory a directory and
-    /// anything else anything but one. Two names of the same node are left as they are. A
-    /// directory with the sticky bit lets its entries go only to those it should. A directory
-    /// moved to another one has its parent recorded anew, for "..". The node renamed, and one
-    /// replaced, are locked along with the directories (see `entry_node`), and a directory
-    /// replaced noted removed: see `note_removed`
+    /// anything else anything but one. Two names of the same node are left as they are, unless
+    /// the filesystem is case-insensitive (see `CASE_INSENSITIVE`) and they are not the same
+    /// name in the same directory: as macOS's kernel does, the filesystem is then asked to
+    /// rename, which replaces nothing. A directory with the sticky bit lets its entries go only
+    /// to those it should. A directory moved to another one has its parent recorded anew, for
+    /// "..". The node renamed, and one replaced, are locked along with the directories (see
+    /// `entry_node`), and a directory replaced noted removed: see `note_removed`
     pub(crate) fn rename(
         &self,
         from_dir: u64,
@@ -1193,10 +1214,14 @@ impl Fuse {
                 Err(libc::ENOENT) => None,
                 Err(errno) => return Err(errno),
             };
-            if replaced
+            // Two names of one node: the kernel leaves them as they are, as POSIX has it, unless
+            // the filesystem is case-insensitive, when one may be the other in another case:
+            // macOS's then asks the filesystem, unless they are the same name in the same
+            // directory, and nothing is replaced
+            let same_node = replaced
                 .as_ref()
-                .is_some_and(|replaced| replaced.nodeid == source.nodeid)
-            {
+                .is_some_and(|replaced| replaced.nodeid == source.nodeid);
+            if same_node && (!self.is_case_insensitive()? || (from_dir == to_dir && from == to)) {
                 return Ok(());
             }
             self.check_sticky(from_dir, &source.attr)?;
@@ -1207,6 +1232,7 @@ impl Fuse {
                     _ => self.check_sticky(to_dir, &replaced.attr)?,
                 }
             }
+            let replaced = replaced.filter(|_| !same_node);
             entries.clear();
             for entry in std::iter::once(&source).chain(&replaced) {
                 entries.extend(self.entry_node(entry.nodeid, is_dir(&entry.attr))?);
