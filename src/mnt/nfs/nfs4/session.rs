@@ -7,6 +7,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::super::fuse::PendingCall;
+use super::super::rpc::CallKey;
 use super::super::rpc::MAX_RECORD;
 use super::super::rpc::QUEUE_DEPTH;
 use super::super::rpc::WORKERS;
@@ -21,6 +22,7 @@ use super::Result;
 use super::attr::Bitmap;
 use super::proto::*;
 use super::random;
+use super::reply_overhead;
 use super::state::EndedOpen;
 use super::state::State;
 
@@ -35,8 +37,13 @@ const CREATE_SESSION4_FLAG_CONN_BACK_CHAN: u32 = 2;
 
 /// Slots in a session's table: requests a client may have outstanding at once. More than
 /// there are threads to answer requests that wait on the filesystem, so that a client whose
-/// requests all wait has a slot left to renew its lease with, which has priority. No
-/// more than are read while those wait, so that the renewal is read
+/// requests all wait has a slot left to renew its lease with, which has priority. No more than
+/// are read while those wait, so that the renewal is read, and so is the next request on any
+/// slot, which tells of the one given up on there: a request placed as it is read replaces
+/// any queued for its slot, which its client no longer waits for (see `Nfs4::place_request`),
+/// so that one at most is queued for each. Requests out of order, or not placed, are not
+/// replaced, though, and a second session on the connection has slots of its own: with these
+/// the queue may fill, but the macOS client sends none of them on a mount
 const MAX_SLOTS: u32 = 32;
 const _: () = assert!(MAX_SLOTS as usize > WORKERS && MAX_SLOTS as usize <= QUEUE_DEPTH);
 /// Operations in a COMPOUND
@@ -67,6 +74,10 @@ pub(super) const PRIORITY_OPERATIONS: &[u32] = &[
     OP_DESTROY_SESSION,
     OP_BIND_CONN_TO_SESSION,
 ];
+/// The place among those read for its slot of a request not placed as it was read, which
+/// SEQUENCE then places, and that of one whose sequence id is out of order there: see [`Slot`]
+pub(super) const UNPLACED: u64 = 0;
+const OUT_OF_ORDER: u64 = u64::MAX;
 /// What a COMPOUND without SEQUENCE may do, alone
 pub(super) const SESSIONLESS: &[u32] = &[
     OP_EXCHANGE_ID,
@@ -120,16 +131,34 @@ pub(super) struct Session {
 /// last: only one that is the same as it, to the byte and from the same caller, is a
 /// retransmission.
 ///
-/// This gives up two things the protocol promises, neither of which that client counts on. A
-/// request given up on may still be running when the next one runs, and its reply is not
-/// kept. And a late copy of a request, coming after another took its sequence id, is run
-/// again rather than refused with NFS4ERR_SEQ_FALSE_RETRY: a client resends only what it
-/// still waits for, so none should come
+/// Last as the client sent them, that is, as its connection read them: the threads answering a
+/// connection take requests up in an order of their own, and SEQUENCE alone, which has
+/// priority, overtakes those queued. So each request is placed among those read for its slot
+/// as it is read, if it has the last one's sequence id or the next: others are refused. It
+/// takes the slot from one read before it, which may be more than one sequence id behind when
+/// those read between have yet to be taken up. One read before the slot's own, or before one
+/// of another sequence id, was given up on, and is not run: it is refused, or dropped
+/// unanswered should it still wait in the same queue for a thread (see `MAX_SLOTS`). The
+/// one being answered when one of another sequence id is read was given up on too: it is told
+/// then (see `Fuse::give_up`), rather than once a thread takes that one up, as every thread
+/// may be held up meanwhile. Under the same sequence id, a request may be a retransmission,
+/// which only SEQUENCE knows: one that is not tells the request it replaces once a thread
+/// takes it up.
+///
+/// This gives up three things the protocol promises, none of which that client counts on. A request
+/// given up on may still be running when the next one runs, and its reply is not kept. One that
+/// still waits in a queue for a thread when another for its slot joins that queue is dropped
+/// without a reply, where RFC 8881 2.9.2 has a server answer every request, if only with an error,
+/// or close the connection: that client no longer waits for it. And a late copy of a request,
+/// coming after another took its sequence id, is run again rather than refused with
+/// NFS4ERR_SEQ_FALSE_RETRY: a client resends only what it still waits for, so none should come
 #[derive(Debug, Default, Clone)]
 struct Slot {
-    /// The sequence id of the request last taken, and what tells that request from another
+    /// The sequence id of the request last taken, what tells that request from another, and
+    /// its place among those read
     sequence: u32,
     digest: u64,
+    place: u64,
     /// A request has been taken, so a retransmission of `sequence` is one
     used: bool,
     /// That request is being answered
@@ -141,6 +170,86 @@ struct Slot {
     reply: Option<Vec<u8>>,
     /// The call answering it, for a request that takes the slot meanwhile to give up
     call: Option<Arc<PendingCall>>,
+    /// How many requests were read for the slot, and the sequence id of the last
+    reads: u64,
+    read_sequence: u32,
+}
+
+impl Slot {
+    /// Places a request of `sequence` read for the slot: returns its place, or `OUT_OF_ORDER`
+    /// unless `sequence` is that of the last read or the next
+    fn place_read(&mut self, sequence: u32) -> u64 {
+        let is_last = self.reads > 0 && sequence == self.read_sequence;
+        if !is_last && sequence != self.read_sequence.wrapping_add(1) {
+            return OUT_OF_ORDER;
+        }
+        self.reads += 1;
+        self.read_sequence = sequence;
+        self.reads
+    }
+
+    /// Whether a new request of `sequence` takes the slot from the request it has, as [`Slot`]
+    /// says: its place if so, which is `place`, or one it is given now if it was not placed as
+    /// it was read
+    fn taken_by(&mut self, sequence: u32, place: u64) -> Option<u64> {
+        let place = match place {
+            UNPLACED => self.place_read(sequence),
+            place => place,
+        };
+        let is_latest = place == self.reads || sequence == self.read_sequence;
+        (place != OUT_OF_ORDER && place > self.place && is_latest).then_some(place)
+    }
+}
+
+/// What SEQUENCE names: a session, the slot of it the request takes and the request's sequence
+/// id there, and whether the client asks for the reply to be kept
+#[derive(Debug, Clone, Copy)]
+struct SequenceArgs {
+    session: [u8; 16],
+    sequence: u32,
+    slot: u32,
+    cache_reply: bool,
+}
+
+impl SequenceArgs {
+    fn decode(args: &mut Reader<'_>) -> Result<Self> {
+        let session = args.fixed(16)?.try_into().expect("16 bytes");
+        let sequence = args.u32()?;
+        let slot = args.u32()?;
+        // The highest slot the client uses
+        args.u32()?;
+        let cache_reply = args.bool()?;
+        Ok(Self {
+            session,
+            sequence,
+            slot,
+            cache_reply,
+        })
+    }
+}
+
+impl Session {
+    /// The slot that SEQUENCE's `args` name, in a COMPOUND of `count` operations whose reply is
+    /// `reply_overhead` besides their results, once the session is known to take such a
+    /// COMPOUND: one that it does not leaves the slot as it was
+    fn slot(
+        &mut self,
+        args: &SequenceArgs,
+        count: u32,
+        reply_overhead: usize,
+    ) -> Result<&mut Slot> {
+        if count > self.max_ops {
+            return Err(NFS4ERR_TOO_MANY_OPS.into());
+        }
+        let slot = self
+            .slots
+            .get_mut(args.slot as usize)
+            .ok_or(NFS4ERR_BADSLOT)?;
+        // SEQUENCE's own answer is to fit
+        let size = reply_overhead + SEQUENCE_RESULT;
+        check_reply_size(size, args.cache_reply, self.max_response, self.max_cached)?;
+        Ok(slot)
+    }
 }
 
 /// The slot SEQUENCE took for the request being answered
@@ -160,15 +269,26 @@ pub(super) struct TakenSlot {
 impl TakenSlot {
     /// Whether the session takes a reply of `size`
     pub(super) fn check_reply_size(&self, size: usize) -> Result {
-        if size > self.max_response {
-            return Err(NFS4ERR_REP_TOO_BIG.into());
-        }
-        // A reply the client asked to be kept must fit what the session keeps
-        if self.cache_reply && size > self.max_cached {
-            return Err(NFS4ERR_REP_TOO_BIG_TO_CACHE.into());
-        }
-        Ok(())
+        check_reply_size(size, self.cache_reply, self.max_response, self.max_cached)
     }
+}
+
+/// Whether a session whose replies are at most `max_response`, and those kept `max_cached`,
+/// takes a reply of `size`, to be kept if `cache_reply`
+fn check_reply_size(
+    size: usize,
+    cache_reply: bool,
+    max_response: usize,
+    max_cached: usize,
+) -> Result {
+    if size > max_response {
+        return Err(NFS4ERR_REP_TOO_BIG.into());
+    }
+    // A reply the client asked to be kept must fit what the session keeps
+    if cache_reply && size > max_cached {
+        return Err(NFS4ERR_REP_TOO_BIG_TO_CACHE.into());
+    }
+    Ok(())
 }
 
 /// What tells a request from every other: who made it and all that it carries, hashed. The
@@ -218,8 +338,9 @@ impl<'a> SlotGuard<'a> {
         Self { nfs, taken: None }
     }
 
-    /// Gives the slot back once the request is answered with `reply`. Returns whether the
-    /// client gave the request up meanwhile, so that the reply never reaches it
+    /// Gives the slot back once the request is answered with `reply`. Returns whether another
+    /// took the slot meanwhile, which the client gave this one up for, so that the reply never
+    /// reaches it
     pub(super) fn finish(mut self, reply: &[u8]) -> bool {
         self.taken
             .take()
@@ -326,12 +447,13 @@ impl Nfs4 {
         count: u32,
         context: &mut Context,
     ) -> Result {
-        let id: [u8; 16] = args.fixed(16)?.try_into().expect("16 bytes");
-        let sequence = args.u32()?;
-        let slotid = args.u32()?;
-        // The highest slot the client uses
-        args.u32()?;
-        let cache_reply = args.bool()?;
+        let args = SequenceArgs::decode(args)?;
+        let SequenceArgs {
+            session: id,
+            sequence,
+            slot: slotid,
+            cache_reply,
+        } = args;
         let digest = context.request_digest;
         let mut waited = false;
         let mut state = self.state.lock();
@@ -343,9 +465,6 @@ impl Nfs4 {
         }
         let highest_slot = loop {
             let session = state.sessions.get_mut(&id).ok_or(NFS4ERR_BADSESSION)?;
-            if count > session.max_ops {
-                return Err(NFS4ERR_TOO_MANY_OPS.into());
-            }
             let highest_slot = session.slots.len() as u32 - 1;
             // Whoever names a session is its client, whatever comes of the request
             context.clientid = Some(session.clientid);
@@ -358,15 +477,10 @@ impl Nfs4 {
                 max_response: session.max_response,
                 max_cached: session.max_cached,
             };
-            let slot = session
-                .slots
-                .get_mut(slotid as usize)
-                .ok_or(NFS4ERR_BADSLOT)?;
             // A SEQUENCE that fails leaves its slot as it was: so before the slot is touched,
-            // its own answer is known to fit
-            taken.check_reply_size(context.reply_overhead + SEQUENCE_RESULT)?;
+            // the session is known to take the request
+            let slot = session.slot(&args, count, context.reply_overhead)?;
             let is_last = sequence == slot.sequence && slot.used;
-            let is_next = sequence == slot.sequence.wrapping_add(1);
             if is_last && digest == slot.digest {
                 // A retransmission, which waits for the request to be answered: its reply
                 // is then kept for it
@@ -383,7 +497,7 @@ impl Nfs4 {
             } else if waited {
                 // The request it waited for was given up on, for the one the slot has now
                 return Err(NFS4ERR_SEQ_MISORDERED.into());
-            } else if is_next || is_last {
+            } else if let Some(place) = slot.taken_by(sequence, context.place) {
                 // A new request. Should the last one still be being answered, its client has
                 // given up on it: the filesystem is told, and its reply is not kept
                 if slot.busy {
@@ -394,11 +508,14 @@ impl Nfs4 {
                 *slot = Slot {
                     sequence,
                     digest,
+                    place,
                     used: true,
                     busy: true,
                     retransmitted: false,
                     reply: None,
                     call: Some(context.call.clone()),
+                    reads: slot.reads,
+                    read_sequence: slot.read_sequence,
                 };
                 context.slot = Some(taken);
                 self.slot_changed.notify_all();
@@ -416,6 +533,52 @@ impl Nfs4 {
         // No status flags
         out.put_u32(0);
         Ok(())
+    }
+
+    /// Places a COMPOUND among the requests read for the slot its SEQUENCE names, as its
+    /// connection reads it, before any thread takes it up: see [`Slot`]. Returns its place, or
+    /// `UNPLACED` for one that names no slot that SEQUENCE would look at, and, for one placed,
+    /// the key of the requests it replaces: those read before it for the slot, which the
+    /// connection drops should they still wait for a thread in the queue it joins (see
+    /// `MAX_SLOTS`). It runs on the thread reading the connection, so it hashes nothing, and
+    /// holds `state` as briefly as others do. The request the slot is busy with, should the
+    /// client have given it up for this one, is told so here: no thread may be free to take
+    /// this one up, which is read all the same
+    pub(super) fn place_request(&self, request: &[u8]) -> (u64, Option<CallKey>) {
+        // The tag, the minor version and the number of operations, the first of which is to
+        // be SEQUENCE
+        let named = || -> Result<Option<(SequenceArgs, u32, usize)>> {
+            let args = &mut Reader::new(request);
+            let tag = args.opaque()?;
+            let (minor, count) = (args.u32()?, args.u32()?);
+            if minor != 1 || count == 0 || args.u32()? != OP_SEQUENCE {
+                return Ok(None);
+            }
+            Ok(Some((
+                SequenceArgs::decode(args)?,
+                count,
+                reply_overhead(tag),
+            )))
+        };
+        let Ok(Some((args, count, overhead))) = named() else {
+            return (UNPLACED, None);
+        };
+        let mut state = self.state.lock();
+        let session = state.sessions.get_mut(&args.session);
+        let Some(Ok(slot)) = session.map(|session| session.slot(&args, count, overhead)) else {
+            return (UNPLACED, None);
+        };
+        let place = slot.place_read(args.sequence);
+        if place == OUT_OF_ORDER {
+            return (place, None);
+        }
+        // Under the same sequence id, this may be a retransmission, which only SEQUENCE tells
+        if slot.busy && args.sequence != slot.sequence {
+            if let Some(call) = &slot.call {
+                self.fuse.give_up(call);
+            }
+        }
+        (place, Some((args.session, args.slot)))
     }
 
     /// Frees a slot once its request is answered. The reply is kept if the client asked, if it
