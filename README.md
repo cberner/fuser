@@ -106,6 +106,8 @@ Experimental: with the `experimental-macos-nfs` feature, fuser needs no macFUSE,
 later. It serves the filesystem over NFSv4.1 from within the process, on a
 Unix-domain socket that only the user running it can reach, and mounts it with macOS's own
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
+As with FUSE, a file's writes, syncs, attribute changes, renames, links and removals reach the
+filesystem one at a time, unless it asks for `InitFlags::FUSE_NODE_RWLOCK`.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
 carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
 notifications only invalidate what the client cached, within a second. As with FUSE, a request

@@ -40,8 +40,14 @@
 //! filesystem checks permissions against the user who made the call, and `ACCESS` asks it
 //! with `FUSE_ACCESS`. What the kernel checks before it asks a FUSE filesystem, [`fuse`]
 //! checks in its place: a sticky directory's entries, and that no directory is moved below
-//! itself. As the kernel does, it locks a directory while a request changes its entries, so
-//! that what was checked still holds. What NFS, or this server, does not carry is lost:
+//! itself. It also locks a node as the kernel locks its inode, so that a file's writes, syncs,
+//! changes of attributes, renames, links and removals, which the client may send without
+//! waiting for each other, reach the filesystem one at a time, as do a directory's listings
+//! and changes of entries or attributes. What was checked of an entry thus still holds when
+//! the filesystem is asked to change it. A filesystem that orders these itself asks at INIT for
+//! `InitFlags::FUSE_NODE_RWLOCK`, as with macFUSE: all but changes of entries then reach it as
+//! they come, those ordered on their directories, and on a directory they rename or remove.
+//! What NFS, or this server, does not carry is lost:
 //! - Supplementary groups: a FUSE request names one group.
 //! - `MountOption::DefaultPermissions`: nothing checks file modes but the filesystem, so it
 //!   is refused together with `SessionACL::All`. A filesystem that admits other users checks
@@ -79,10 +85,13 @@
 //!   request, and sends another in its place, the session is sent `FUSE_INTERRUPT` for the request
 //!   it is running, as by the kernel, which reaches `Filesystem::interrupt()` as with FUSE. The
 //!   call begins no more NFS operations: one begun finishes, with what it sends to undo a change,
-//!   and a file it opened is closed again, as the client never learns of the open. No more than 16
-//!   requests run at once: a filesystem holding that many up stalls the mount until it answers one.
-//!   The client can still renew its lease meanwhile, which is answered apart, so that it does not
-//!   take the server for gone.
+//!   and a file it opened is closed again, as the client never learns of the open. One waiting for
+//!   a node that another request has locked, or for its turn to move an entry to another directory,
+//!   stops waiting, and fails. All this once a thread takes up the request sent in its place: no
+//!   more than 16 requests run at once, those waiting among them, so should the filesystem hold up
+//!   that many, or one that the others wait for, the mount stalls until it answers. The client can
+//!   still renew its lease meanwhile, which is answered apart, so that it does not take the server
+//!   for gone.
 //!
 //! macOS's client cannot send owner or group 0 while it maps ids through its identity service
 //! (`vfs.generic.nfs.client.idmap_ctrl` 1, the default): chown to root fails with ENOSPC
