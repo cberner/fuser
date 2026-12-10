@@ -18,7 +18,9 @@ Breaking changes:
 New features:
 * Add the `experimental-macos-nfs` feature, which mounts via the macOS NFS client instead of
   macFUSE (macOS 27 or later)
-* Add `Filesystem::interrupt()` for `FUSE_INTERRUPT`
+* Add `Filesystem::interrupt()` for `FUSE_INTERRUPT`. As in libfuse, an interrupt reaches the
+  filesystem only once its request has been passed to its handler, and one answered `EAGAIN` is
+  passed on again later
 * Add `Filesystem::flock()` for BSD `flock(2)` locks
 * Add `ReplyCreate::created_with_ttls()` and `ReplyDirectoryPlus::add_with_ttls()`
 * Add `ReplyData::data_vectored()`

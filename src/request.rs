@@ -5,8 +5,10 @@
 //!
 //! TODO: This module is meant to go away soon in favor of `ll::Request`.
 
+use std::cell::RefCell;
 use std::convert::TryFrom;
 use std::path::Path;
+use std::sync::Arc;
 
 use log::debug;
 use log::error;
@@ -17,12 +19,17 @@ use crate::PollNotifier;
 use crate::Request;
 use crate::channel::ChannelSender;
 use crate::forget_one::ForgetOne;
+use crate::interrupt;
+use crate::interrupt::Begun;
+use crate::interrupt::Interrupted;
+use crate::interrupt::LoopRequests;
 use crate::ll;
 use crate::ll::Errno;
 use crate::ll::ResponseData;
 use crate::ll::ResponseErrno;
 use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi::fuse_in_header;
+use crate::ll::request::RequestError;
 use crate::reply::Reply;
 use crate::reply::ReplyDirectory;
 use crate::reply::ReplyDirectoryPlus;
@@ -47,6 +54,9 @@ pub(crate) struct RequestWithSender<'a> {
     /// letting an idmapping that lands on uid 0 pass a check for root. They reach the
     /// filesystem as an `Owner` argument instead, and the caller reads as unknown here
     masked_header: Option<fuse_in_header>,
+    /// The requests that its event loop is handling, once this one is among them, for its
+    /// reply to take it out
+    tracked: RefCell<Option<Arc<LoopRequests>>>,
 }
 
 impl<'a> RequestWithSender<'a> {
@@ -80,6 +90,7 @@ impl<'a> RequestWithSender<'a> {
             ch,
             request,
             masked_header,
+            tracked: RefCell::new(None),
         })
     }
 
@@ -87,31 +98,86 @@ impl<'a> RequestWithSender<'a> {
     /// This calls the appropriate filesystem operation method for the
     /// request and sends back the returned reply to the kernel
     pub(crate) fn dispatch<FS: Filesystem>(&self, se: &SessionEventLoop<FS>) {
+        // As soon as it can be: the kernel may send an interrupt of it once it was read
+        let _dispatching = se.in_flight.dispatching(se.index, self.request.unique().0);
         debug!("{} thread={}", self.request, se.thread_name);
+        let operation = self.request.operation();
+        if let Ok(ll::Operation::Interrupt(x)) = &operation {
+            self.interrupt(se, x.unique());
+            return;
+        }
+        // Forgets take no answer, and so are never interrupted
+        let answered = !matches!(
+            operation,
+            Ok(ll::Operation::Forget(_) | ll::Operation::BatchForget(_))
+        );
         let Some(_dispatching) = se.filesystem.begin_dispatch() else {
             // destroy() has been called. As libfuse does, refuse whatever the kernel still
-            // sends before the connection ends; forgets take no reply
+            // sends before the connection ends
             debug!("{} after destroy(), not dispatched", self.request);
-            if !matches!(
-                self.request.operation(),
-                Ok(ll::Operation::Forget(_) | ll::Operation::BatchForget(_))
-            ) {
+            if answered {
                 self.reply::<ReplyRaw>().send_ll(&ResponseErrno(Errno::EIO));
             }
             return;
         };
-        match self.dispatch_req(se) {
+        let unique = self.request.unique().0;
+        let tracked = answered
+            && match se.in_flight.begin(se.index, unique) {
+                Begun::Untracked => false,
+                Begun::Tracked => true,
+                Begun::StartThread => {
+                    interrupt::start_thread(&se.in_flight, &se.filesystem);
+                    true
+                }
+            };
+        if tracked {
+            *self.tracked.borrow_mut() = Some(se.in_flight.requests(se.index).clone());
+        }
+        match self.dispatch_req(se, operation) {
             Ok(Some(resp)) => self.reply::<ReplyRaw>().send_ll(&resp),
-            Ok(None) => {}
+            Ok(None) => {
+                debug_assert!(
+                    !tracked || self.tracked.borrow().is_none(),
+                    "{} was passed to its handler without a reply that untracks it",
+                    self.request
+                );
+                // An interrupt that came before the handler had recorded the request is passed
+                // on again, now that it has had the chance
+                let returned = tracked.then(|| se.in_flight.returned(se.index, unique));
+                if let Some(interrupt) = returned.flatten() {
+                    let target = ll::RequestId(unique);
+                    interrupt::pass_on(&se.in_flight, &se.filesystem, se.index, &interrupt, target);
+                }
+            }
             Err(errno) => self.reply::<ReplyRaw>().send_ll(&ResponseErrno(errno)),
+        }
+    }
+
+    /// `FUSE_INTERRUPT` of the request `target`. It takes no answer unless it is `ENOSYS`, as the
+    /// kernel would send an interrupt answered `EAGAIN` again at once
+    fn interrupt<FS: Filesystem>(&self, se: &SessionEventLoop<FS>, target: ll::RequestId) {
+        // As the filesystem sees it
+        let interrupt = self.masked_header.as_ref().unwrap_or(self.request.header());
+        match se.in_flight.interrupted(interrupt, target.0, &self.ch) {
+            Interrupted::PassOn(index) => {
+                interrupt::pass_on(&se.in_flight, &se.filesystem, index, interrupt, target);
+            }
+            Interrupted::Held => debug!("{} held until its request is handled", self.request),
+            Interrupted::Unsupported(sender) => {
+                // Not once destroy() has been called
+                if se.filesystem.begin_interrupt().is_some() {
+                    interrupt::answer_enosys(&se.in_flight, sender, interrupt.unique);
+                }
+            }
         }
     }
 
     fn dispatch_req<FS: Filesystem>(
         &self,
         se: &SessionEventLoop<FS>,
+        operation: Result<ll::Operation<'a>, RequestError>,
     ) -> Result<Option<ResponseData>, Errno> {
-        let op = self.request.operation().map_err(|_| Errno::ENOSYS)?;
+        let op = operation.map_err(|_| Errno::ENOSYS)?;
         // Implement allow_root & access check for auto_unmount
         if (se.allowed == SessionACL::RootAndOwner
             && self.request.uid() != se.session_owner
@@ -164,21 +230,8 @@ impl<'a> RequestWithSender<'a> {
                 return Err(Errno::EIO);
             }
 
-            ll::Operation::Interrupt(x) => {
-                // Success takes no reply. The kernel accepts a reply to an interrupt only on the
-                // device that read the interrupted request, and only while that request is
-                // unanswered, so ENOENT here is expected: with clone_fd another worker may have
-                // read the request, or it may already have been answered
-                if let Err(errno) = filesystem.interrupt(self.request_header(), x.unique()) {
-                    let reply = self.reply::<ReplyRaw>();
-                    match reply.try_send_ll(&ResponseErrno(errno)) {
-                        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
-                            debug!("Interrupt reply not accepted by the kernel: {err}");
-                        }
-                        Err(err) => error!("Failed to send FUSE reply: {err}"),
-                        Ok(()) => {}
-                    }
-                }
+            ll::Operation::Interrupt(_) => {
+                // Handled by dispatch()
                 return Ok(None);
             }
 
@@ -377,11 +430,7 @@ impl<'a> RequestWithSender<'a> {
                     self.request.nodeid(),
                     x.file_handle(),
                     x.offset(),
-                    ReplyDirectory::new(
-                        self.request.unique(),
-                        ReplySender::Channel(self.ch.clone()),
-                        x.size() as usize,
-                    ),
+                    ReplyDirectory::new(self.request.unique(), self.sender(), x.size() as usize),
                 );
             }
             ll::Operation::ReleaseDir(x) => {
@@ -581,7 +630,7 @@ impl<'a> RequestWithSender<'a> {
                     x.offset(),
                     ReplyDirectoryPlus::new(
                         self.request.unique(),
-                        ReplySender::Channel(self.ch.clone()),
+                        self.sender(),
                         x.size() as usize,
                     ),
                 );
@@ -661,8 +710,6 @@ impl<'a> RequestWithSender<'a> {
         Ok(None)
     }
 
-    /// Create a reply object for this request that can be passed to the filesystem
-    /// implementation and makes sure that a request is replied exactly once
     /// The owner for an inode this request creates.
     ///
     /// On an idmapped mount these are the caller's ids mapped through the mount's idmapping,
@@ -697,8 +744,19 @@ impl<'a> RequestWithSender<'a> {
         }
     }
 
+    /// Create a reply object for this request that can be passed to the filesystem
+    /// implementation and makes sure that a request is replied exactly once
     pub(crate) fn reply<T: Reply>(&self) -> T {
-        Reply::new(self.request.unique(), ReplySender::Channel(self.ch.clone()))
+        Reply::new(self.request.unique(), self.sender())
+    }
+
+    /// Where a reply to this request is sent. The first one taken takes the request out of
+    /// those its event loop tracks, once it is sent: every reply is to be made with one
+    fn sender(&self) -> ReplySender {
+        match self.tracked.take() {
+            Some(requests) => ReplySender::Tracked(requests),
+            None => ReplySender::Channel(self.ch.clone()),
+        }
     }
 
     /// Returns a Request reference for this request
@@ -715,58 +773,395 @@ mod test {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
 
     use nix::unistd::Uid;
+    use parking_lot::Condvar;
+    use parking_lot::Mutex;
+    use zerocopy::IntoBytes;
 
     use super::RequestWithSender;
+    use crate::Errno;
+    use crate::FileHandle;
     use crate::Filesystem;
+    use crate::INodeNo;
     use crate::InitFlags;
+    use crate::ReplyAttr;
+    use crate::Request;
+    use crate::RequestId;
     use crate::channel::Channel;
     use crate::dev_fuse::DevFuse;
+    use crate::interrupt::AGAIN_FIRST;
+    use crate::interrupt::InFlight;
+    use crate::ll::fuse_abi::fuse_getattr_in;
+    use crate::ll::fuse_abi::fuse_in_header;
+    use crate::ll::fuse_abi::fuse_interrupt_in;
     use crate::ll::fuse_abi::fuse_opcode;
+    use crate::ll::fuse_abi::fuse_read_in;
     use crate::session::FilesystemHolder;
     use crate::session::SessionACL;
     use crate::session::SessionEventLoop;
 
-    struct NoopFs;
-    impl Filesystem for NoopFs {}
+    /// The session's owner, whose getattrs these are
+    const OWNER: u32 = 1000;
 
-    #[repr(C, align(8))]
-    struct Aligned([u8; 48]);
+    /// How the test filesystem answers interrupts
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        Enosys,
+        /// `EAGAIN` this many times, then aborts the request
+        Eagain(usize),
+    }
+
+    /// Keeps the replies of the getattrs it is sent, so that they stay unanswered until
+    /// interrupted; or, for those of the requests in `block`, holds up the thread that calls it
+    /// until then
+    struct HoldingFs {
+        answer: Answer,
+        block: Vec<RequestId>,
+        held: Mutex<Vec<(RequestId, ReplyAttr)>>,
+        /// The requests that `block` holds up
+        running: Mutex<Vec<RequestId>>,
+        /// The requests that were interrupted, as `block` waits for
+        aborted: Mutex<Vec<RequestId>>,
+        abort: Condvar,
+        /// The interrupts passed on, when, and on which thread
+        interrupts: Mutex<Vec<(RequestId, Instant, Option<String>)>>,
+    }
+
+    impl HoldingFs {
+        fn new(answer: Answer) -> Self {
+            Self {
+                answer,
+                block: Vec::new(),
+                held: Mutex::default(),
+                running: Mutex::default(),
+                aborted: Mutex::default(),
+                abort: Condvar::new(),
+                interrupts: Mutex::default(),
+            }
+        }
+
+        fn interrupts(&self) -> Vec<RequestId> {
+            self.interrupts
+                .lock()
+                .iter()
+                .map(|(unique, _, _)| *unique)
+                .collect()
+        }
+    }
+
+    impl Filesystem for HoldingFs {
+        fn getattr(&self, req: &Request, _ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+            if !self.block.contains(&req.unique()) {
+                self.held.lock().push((req.unique(), reply));
+                return;
+            }
+            self.running.lock().push(req.unique());
+            let mut aborted = self.aborted.lock();
+            while !aborted.contains(&req.unique()) {
+                self.abort.wait(&mut aborted);
+            }
+            reply.error(Errno::EINTR);
+        }
+
+        fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+            let calls = {
+                let mut interrupts = self.interrupts.lock();
+                let thread = std::thread::current().name().map(str::to_owned);
+                interrupts.push((unique, Instant::now(), thread));
+                interrupts.len()
+            };
+            match self.answer {
+                Answer::Enosys => return Err(Errno::ENOSYS),
+                Answer::Eagain(times) if calls <= times => return Err(Errno::EAGAIN),
+                Answer::Eagain(_) => {}
+            }
+            self.aborted.lock().push(unique);
+            self.abort.notify_all();
+            let mut held = self.held.lock();
+            if let Some(index) = held.iter().position(|(held, _)| *held == unique) {
+                held.remove(index).1.error(Errno::EINTR);
+            }
+            Ok(())
+        }
+    }
+
+    /// The event loops of a session owned by `OWNER`, each with the kernel's end of its device
+    fn event_loops(
+        filesystem: &Arc<FilesystemHolder<HoldingFs>>,
+        n: usize,
+    ) -> Vec<(SessionEventLoop<HoldingFs>, UnixStream)> {
+        let devices: Vec<_> = (0..n)
+            .map(|_| {
+                let (kernel, device) = UnixStream::pair().unwrap();
+                kernel
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .unwrap();
+                let device = DevFuse::new(File::from(OwnedFd::from(device)));
+                (Channel::new(Arc::new(device)), kernel)
+            })
+            .collect();
+        let in_flight = Arc::new(InFlight::new(devices.iter().map(|(ch, _)| ch.sender())));
+        let event_loop = |(index, (ch, kernel))| {
+            let se = SessionEventLoop {
+                thread_name: "test".to_string(),
+                ch,
+                filesystem: filesystem.clone(),
+                allowed: SessionACL::Owner,
+                session_owner: Uid::from_raw(OWNER),
+                negotiated: InitFlags::empty(),
+                kernel_capabilities: InitFlags::empty(),
+                kernel_abi: None,
+                in_flight: in_flight.clone(),
+                index,
+            };
+            (se, kernel)
+        };
+        devices.into_iter().enumerate().map(event_loop).collect()
+    }
+
+    /// The event loop of a session owned by `OWNER`, and the kernel's end of its device
+    fn event_loop(
+        filesystem: &Arc<FilesystemHolder<HoldingFs>>,
+    ) -> (SessionEventLoop<HoldingFs>, UnixStream) {
+        event_loops(filesystem, 1).pop().unwrap()
+    }
+
+    /// Has `se` read and dispatch a request, made of `header` and `arg`
+    fn dispatch(se: &SessionEventLoop<HoldingFs>, mut header: fuse_in_header, arg: &[u8]) {
+        header.len = (size_of::<fuse_in_header>() + arg.len()) as u32;
+        // Aligned for the header, as the session's own buffer is
+        let mut buffer = vec![0u64; (header.len as usize).div_ceil(8)];
+        let bytes = &mut buffer.as_mut_bytes()[..header.len as usize];
+        bytes[..size_of::<fuse_in_header>()].copy_from_slice(header.as_bytes());
+        bytes[size_of::<fuse_in_header>()..].copy_from_slice(arg);
+        RequestWithSender::new(se.ch.sender(), bytes, se.negotiated)
+            .unwrap()
+            .dispatch(se);
+    }
+
+    fn header(opcode: fuse_opcode, unique: u64, uid: u32) -> fuse_in_header {
+        fuse_in_header {
+            len: 0,
+            opcode: opcode as u32,
+            unique,
+            nodeid: 1,
+            uid,
+            gid: uid,
+            pid: 0,
+            padding: 0,
+        }
+    }
+
+    /// The kernel numbers requests evenly, and an interrupt after the request it interrupts,
+    /// with the low bit set
+    fn getattr(se: &SessionEventLoop<HoldingFs>, unique: u64) {
+        let arg = fuse_getattr_in {
+            getattr_flags: 0,
+            dummy: 0,
+            fh: 0,
+        };
+        dispatch(
+            se,
+            header(fuse_opcode::FUSE_GETATTR, unique, OWNER),
+            arg.as_bytes(),
+        );
+    }
+
+    /// Sent with no caller ids
+    fn interrupt(se: &SessionEventLoop<HoldingFs>, target: u64) {
+        let arg = fuse_interrupt_in { unique: target };
+        dispatch(
+            se,
+            header(fuse_opcode::FUSE_INTERRUPT, target | 1, 0),
+            arg.as_bytes(),
+        );
+    }
+
+    /// The next reply the kernel gets, as its error and unique, or None if none comes
+    fn answer(kernel: &UnixStream) -> Option<(i32, u64)> {
+        let mut reply = [0u8; 16];
+        match { kernel }.read_exact(&mut reply) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return None,
+            Err(err) => panic!("{err}"),
+        }
+        let len = u32::from_ne_bytes(reply[0..4].try_into().unwrap());
+        assert_eq!(len, 16, "an error reply");
+        Some((
+            i32::from_ne_bytes(reply[4..8].try_into().unwrap()),
+            u64::from_ne_bytes(reply[8..16].try_into().unwrap()),
+        ))
+    }
 
     /// The kernel sends FUSE_INTERRUPT with no caller ids, so the session ACL must let it
-    /// through: only an ENOSYS reply stops the kernel from sending more
+    /// through: only an ENOSYS reply stops the kernel from sending more. Once it is taken,
+    /// requests are no longer tracked, and the filesystem is not asked again
     #[test]
     fn interrupt_is_answered_enosys_on_a_session_not_owned_by_root() {
-        let (kernel, device) = UnixStream::pair().unwrap();
-        let se = SessionEventLoop {
-            thread_name: "test".to_string(),
-            ch: Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device))))),
-            filesystem: Arc::new(FilesystemHolder::new(NoopFs)),
-            allowed: SessionACL::Owner,
-            session_owner: Uid::from_raw(1000),
-            negotiated: InitFlags::empty(),
-            kernel_capabilities: InitFlags::empty(),
-            kernel_abi: None,
+        let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Enosys)));
+        let (se, kernel) = event_loop(&filesystem);
+
+        getattr(&se, 6);
+        interrupt(&se, 6);
+        assert_eq!(answer(&kernel), Some((-libc::ENOSYS, 7)));
+        assert_eq!(filesystem.fs.as_ref().unwrap().interrupts(), [RequestId(6)]);
+
+        getattr(&se, 8);
+        interrupt(&se, 8);
+        assert_eq!(answer(&kernel), Some((-libc::ENOSYS, 9)));
+        assert_eq!(filesystem.fs.as_ref().unwrap().interrupts(), [RequestId(6)]);
+    }
+
+    /// With `clone_fd` the kernel takes an answer to an interrupt only through the device that
+    /// read the request it interrupts, whichever read the interrupt
+    #[test]
+    fn enosys_is_answered_through_the_device_that_read_the_request() {
+        let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Enosys)));
+        let mut loops = event_loops(&filesystem, 2);
+        let (two, kernel_two) = loops.pop().unwrap();
+        let (one, kernel_one) = loops.pop().unwrap();
+
+        getattr(&one, 6);
+        interrupt(&two, 6);
+        assert_eq!(answer(&kernel_one), Some((-libc::ENOSYS, 7)));
+        assert_eq!(answer(&kernel_two), None);
+    }
+
+    /// An interrupt read before its request reached its handler is held until it has, and
+    /// passed on once the handler returns
+    #[test]
+    fn an_interrupt_that_comes_first_is_passed_on_once_the_handler_returns() {
+        let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Eagain(0))));
+        let (se, kernel) = event_loop(&filesystem);
+        let fs = filesystem.fs.as_ref().unwrap();
+
+        interrupt(&se, 6);
+        assert!(fs.interrupts().is_empty());
+        assert_eq!(answer(&kernel), None);
+        getattr(&se, 6);
+        assert_eq!(answer(&kernel), Some((-libc::EINTR, 6)));
+        // By the thread that read the request, as soon as the handler returned; and not
+        // passed on again, the request being answered
+        std::thread::sleep(AGAIN_FIRST * 3);
+        let interrupts = fs.interrupts.lock().clone();
+        assert_eq!(interrupts.len(), 1, "{interrupts:?}");
+        assert_eq!(interrupts[0].2.as_deref(), std::thread::current().name());
+        assert_eq!(answer(&kernel), None);
+    }
+
+    /// The interrupt of a request answered meanwhile goes nowhere, whatever answered it
+    #[test]
+    fn an_interrupt_of_an_answered_request_is_not_passed_on() {
+        let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Eagain(0))));
+        let (se, kernel) = event_loop(&filesystem);
+        let fs = filesystem.fs.as_ref().unwrap();
+
+        getattr(&se, 6);
+        let (_, reply) = fs.held.lock().pop().unwrap();
+        reply.error(Errno::ENOENT);
+        assert_eq!(answer(&kernel), Some((-libc::ENOENT, 6)));
+        interrupt(&se, 6);
+        // Listings, whose replies are made apart, as answered by the default handlers
+        let arg = fuse_read_in {
+            fh: 0,
+            offset: 0,
+            size: 4096,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
         };
+        for (opcode, unique) in [
+            (fuse_opcode::FUSE_READDIR, 8),
+            (fuse_opcode::FUSE_READDIRPLUS, 10),
+        ] {
+            dispatch(&se, header(opcode, unique, OWNER), arg.as_bytes());
+            assert_eq!(answer(&kernel), Some((-libc::ENOSYS, unique)));
+            interrupt(&se, unique);
+        }
+        assert!(fs.interrupts().is_empty(), "{:?}", fs.interrupts());
+        assert_eq!(answer(&kernel), None);
+    }
 
-        // The kernel numbers an interrupt after the request it interrupts, with the low bit set
-        let interrupted: u64 = 6;
-        let unique = interrupted | 1;
-        let mut data = Aligned([0; 48]);
-        data.0[0..4].copy_from_slice(&48u32.to_ne_bytes());
-        data.0[4..8].copy_from_slice(&(fuse_opcode::FUSE_INTERRUPT as u32).to_ne_bytes());
-        data.0[8..16].copy_from_slice(&unique.to_ne_bytes());
-        data.0[40..48].copy_from_slice(&interrupted.to_ne_bytes());
-        RequestWithSender::new(se.ch.sender(), &data.0, se.negotiated)
-            .unwrap()
-            .dispatch(&se);
+    /// The kernel would send an interrupt answered EAGAIN again at once, ahead of every other
+    /// request. So the session answers it nothing, and passes it on again itself, waiting
+    /// longer each time
+    #[test]
+    fn an_interrupt_answered_eagain_is_passed_on_again_later() {
+        let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Eagain(3))));
+        let (se, kernel) = event_loop(&filesystem);
+        let fs = filesystem.fs.as_ref().unwrap();
 
-        let mut reply = [0u8; 16];
-        (&kernel).read_exact(&mut reply).unwrap();
-        let len = u32::from_ne_bytes(reply[0..4].try_into().unwrap());
-        let error = i32::from_ne_bytes(reply[4..8].try_into().unwrap());
-        let reply_unique = u64::from_ne_bytes(reply[8..16].try_into().unwrap());
-        assert_eq!((len, error, reply_unique), (16, -libc::ENOSYS, unique));
+        getattr(&se, 6);
+        interrupt(&se, 6);
+        // The fourth time, the request is answered
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(answer(&kernel), Some((-libc::EINTR, 6)));
+        let interrupts = fs.interrupts.lock().clone();
+        assert_eq!(interrupts.len(), 4, "{interrupts:?}");
+        for (i, pair) in interrupts.windows(2).enumerate() {
+            let waited = pair[1].1 - pair[0].1;
+            assert!(waited >= AGAIN_FIRST * (1 << i), "{i}: {waited:?}");
+            assert_eq!(pair[1].2.as_deref(), Some("fuser-interrupt"));
+        }
+        kernel
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert_eq!(answer(&kernel), None);
+    }
+
+    /// destroy() waits for the requests being handled, and one of those may wait for its
+    /// interrupt: interrupts still reach them meanwhile. None does after destroy(), even of a
+    /// request that is still unanswered
+    #[test]
+    fn interrupts_reach_requests_while_destroy_waits_for_them() {
+        let mut fs = HoldingFs::new(Answer::Eagain(0));
+        fs.block = vec![RequestId(6)];
+        let filesystem = Arc::new(FilesystemHolder::new(fs));
+        let (se, kernel) = event_loop(&filesystem);
+        let se = Arc::new(se);
+        // Its handler returns, so that destroy() does not wait for it
+        getattr(&se, 4);
+
+        let handling = std::thread::spawn({
+            let se = se.clone();
+            move || getattr(&se, 6)
+        });
+        let fs = filesystem.fs.as_ref().unwrap();
+        while !fs.running.lock().contains(&RequestId(6)) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let destroying = std::thread::spawn({
+            let filesystem = filesystem.clone();
+            move || filesystem.destroy()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!destroying.is_finished(), "destroy() waits for the getattr");
+
+        let (done, interrupted) = mpsc::channel();
+        std::thread::spawn({
+            let se = se.clone();
+            move || {
+                interrupt(&se, 6);
+                done.send(()).unwrap();
+            }
+        });
+        interrupted
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the interrupt is passed on while destroy() waits");
+        handling.join().unwrap();
+        destroying.join().unwrap();
+        assert_eq!(answer(&kernel), Some((-libc::EINTR, 6)));
+
+        let interrupts = fs.interrupts().len();
+        interrupt(&se, 4);
+        assert_eq!(fs.interrupts().len(), interrupts);
+        assert_eq!(answer(&kernel), None);
     }
 }

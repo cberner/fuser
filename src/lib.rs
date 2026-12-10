@@ -91,6 +91,7 @@ mod dev_fuse;
 #[cfg(feature = "experimental")]
 pub mod experimental;
 mod forget_one;
+mod interrupt;
 mod ll;
 mod mnt;
 mod notify;
@@ -693,8 +694,10 @@ pub trait Filesystem: Send + Sync + 'static {
     ///
     /// No other method runs while it does or after it: it waits for requests being handled on
     /// other threads to return, and any the kernel still sends afterwards are answered with
-    /// `EIO` without reaching the filesystem. Replies a method sends later from threads of its
-    /// own are not waited for. It must not access the mountpoint, which is being unmounted.
+    /// `EIO` without reaching the filesystem. Interrupts still reach the requests it waits for,
+    /// so that one waiting to be interrupted can return. Replies a method sends later from
+    /// threads of its own are not waited for. It must not access the mountpoint, which is
+    /// being unmounted.
     /// Cleanup that needs exclusive access to the filesystem can go in its `Drop`, which runs
     /// once the session has let go of it.
     fn destroy(&self) {}
@@ -703,11 +706,24 @@ pub trait Filesystem: Send + Sync + 'static {
     ///
     /// The kernel sends this when the process waiting on request `unique` was signalled.
     /// The implementation should abort that request and reply to it, normally with `EINTR`;
-    /// the request still needs exactly one reply. `Ok(())` sends no reply to the interrupt.
-    /// `Err(EAGAIN)` has the kernel send the interrupt again, as for a request that another
-    /// thread has read but not yet passed to the filesystem. `Err(ENOSYS)` has the kernel stop
-    /// sending interrupts. With [`Config::clone_fd`](crate::Config::clone_fd), the kernel
-    /// ignores an error from a thread other than the one that read the interrupted request.
+    /// the request still needs exactly one reply.
+    ///
+    /// This is called only for a request that has been passed to its handler and not yet
+    /// answered, as in libfuse: an interrupt that comes sooner is held until then. The handler
+    /// may still be running, though, and may not have recorded the request yet. This can be
+    /// called more than once for the same request: again once the handler returns, if the
+    /// interrupt came before then and the request is still unanswered, and again later when
+    /// asked. Return:
+    /// - `Ok(())` once the request is being aborted, or if it cannot be or was answered.
+    /// - `Err(EAGAIN)` if the request may be one that its handler has not recorded yet: this is
+    ///   called again a little later, waiting longer each time up to a second, for as long as
+    ///   the request is unanswered.
+    /// - `Err(ENOSYS)`, as the default does, if requests cannot be interrupted: this is not
+    ///   called again, and the kernel sends no more interrupts.
+    ///
+    /// Other errors are ignored. This may be called on a thread of fuser's own rather than a
+    /// session thread, and while [`destroy`](Self::destroy) waits for the requests being
+    /// handled, but never after it.
     ///
     /// Note: A handler blocked on the only session thread cannot see the interrupt; run slow
     /// handlers on another thread or set [`Config::n_threads`](crate::Config::n_threads)
@@ -1655,11 +1671,14 @@ mod tests {
 
         let (_kernel, device) = UnixStream::pair().unwrap();
         let fs = Arc::new(session::FilesystemHolder::new(fs));
+        let ch = channel::Channel::new(Arc::new(dev_fuse::DevFuse::new(std::fs::File::from(
+            OwnedFd::from(device),
+        ))));
         let se = session::SessionEventLoop {
             thread_name: "test".to_string(),
-            ch: channel::Channel::new(Arc::new(dev_fuse::DevFuse::new(std::fs::File::from(
-                OwnedFd::from(device),
-            )))),
+            in_flight: Arc::new(interrupt::InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
             filesystem: fs.clone(),
             allowed: SessionACL::All,
             session_owner: nix::unistd::Uid::from_raw(0),

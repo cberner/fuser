@@ -38,6 +38,7 @@ use crate::Request;
 use crate::channel::Channel;
 use crate::channel::ChannelSender;
 use crate::dev_fuse::DevFuse;
+use crate::interrupt::InFlight;
 use crate::ll;
 use crate::ll::Operation;
 use crate::ll::ResponseErrno;
@@ -68,6 +69,16 @@ thread_local! {
     /// The spawned session this thread runs, or 0. Set on the session's background
     /// thread and inherited by its worker threads, which run the filesystem callbacks
     static CURRENT_SESSION: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The spawned session this thread runs, or 0
+pub(crate) fn current_session() -> u64 {
+    CURRENT_SESSION.get()
+}
+
+/// Has this thread, which runs filesystem callbacks, count as one of the session `id`'s own
+pub(crate) fn set_current_session(id: u64) {
+    CURRENT_SESSION.set(id);
 }
 
 /// The minimum write size the kernel will honor: process_init_reply() in the
@@ -120,7 +131,8 @@ impl SessionACL {
 
 /// Holds the filesystem and calls its `destroy` exactly once: on `FUSE_DESTROY`, or else
 /// when the session ends or is dropped. No other method runs during or after it: every
-/// dispatch holds `destroyed` for reading, and `destroy` holds it for writing.
+/// dispatch, and every interrupt passed on, holds `destroyed` for reading, and `destroy` holds
+/// it for writing.
 #[derive(Debug)]
 pub(crate) struct FilesystemHolder<FS: Filesystem> {
     pub(crate) fs: Option<FS>,
@@ -139,6 +151,14 @@ impl<FS: Filesystem> FilesystemHolder<FS> {
     /// None once `destroy` has been called, when requests are no longer dispatched.
     pub(crate) fn begin_dispatch(&self) -> Option<RwLockReadGuard<'_, bool>> {
         let destroyed = self.destroyed.read();
+        (!*destroyed).then_some(destroyed)
+    }
+
+    /// Held while an interrupt is passed to the filesystem. Unlike `begin_dispatch`, not held
+    /// off by a `destroy` that waits for the requests being dispatched, so that one waiting
+    /// for its interrupt can return. None once `destroy` has been called
+    pub(crate) fn begin_interrupt(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let destroyed = self.destroyed.read_recursive();
         (!*destroyed).then_some(destroyed)
     }
 
@@ -417,6 +437,7 @@ impl<FS: Filesystem> Session<FS> {
 
         let mut threads = Vec::with_capacity(n_threads);
         let session_id = CURRENT_SESSION.get();
+        let in_flight = Arc::new(InFlight::new(channels.iter().map(Channel::sender)));
 
         for (i, ch) in channels.into_iter().enumerate() {
             let thread_name = format!("fuser-{i}");
@@ -429,6 +450,8 @@ impl<FS: Filesystem> Session<FS> {
                 negotiated,
                 kernel_capabilities,
                 kernel_abi: proto_version,
+                in_flight: in_flight.clone(),
+                index: i,
             };
             threads.push(thread::Builder::new().name(thread_name).spawn(move || {
                 CURRENT_SESSION.set(session_id);
@@ -451,6 +474,8 @@ impl<FS: Filesystem> Session<FS> {
             }
         }
 
+        // No interrupt is passed on to the filesystem any longer, nor holds on to it
+        in_flight.end();
         // Unless FUSE_DESTROY already did. The filesystem itself is dropped with the last
         // reference to it, normally here
         filesystem.destroy();
@@ -673,6 +698,10 @@ pub(crate) struct SessionEventLoop<FS: Filesystem> {
     pub(crate) negotiated: InitFlags,
     pub(crate) kernel_capabilities: InitFlags,
     pub(crate) kernel_abi: Option<Version>,
+    /// The requests being handled, shared by the session's event loops
+    pub(crate) in_flight: Arc<InFlight>,
+    /// Which of them this is, as `in_flight` knows them
+    pub(crate) index: usize,
 }
 
 impl<FS: Filesystem> SessionEventLoop<FS> {
@@ -1743,10 +1772,10 @@ mod test {
     }
 
     /// A request blocked in the filesystem is interrupted by a signal, which the kernel
-    /// reports as FUSE_INTERRUPT. It is sent with uid 0 and so has to pass the access check
-    /// of a session that only allows its owner. The first interrupt is answered with
-    /// `EAGAIN`, which makes the kernel send it again; the second one is acted on by
-    /// replying `EINTR` to the blocked request, the interrupt itself getting no reply.
+    /// reports as FUSE_INTERRUPT. It is sent with uid 0, and reaches the filesystem though
+    /// the session only allows its owner. The first time it is answered with `EAGAIN`, and
+    /// passed on again a little later; the second time it is acted on by replying `EINTR` to
+    /// the blocked request, the interrupt itself getting no reply.
     #[test]
     fn interrupt_reaches_the_filesystem() {
         use std::collections::HashMap;
@@ -1838,7 +1867,12 @@ mod test {
             tid_slot.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
             std::fs::metadata(&path)
         });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while pending.lock().is_empty() {
+            assert!(
+                !caller.is_finished() && std::time::Instant::now() < deadline,
+                "the caller's getattr is held"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // SAFETY: plain syscall, signalling a thread of this process
@@ -1852,21 +1886,188 @@ mod test {
         };
         assert_eq!(rc, 0);
 
+        while !caller.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Should the interrupt not be passed on again, so that the test fails rather than hangs
+        for (_, reply) in pending.lock().drain() {
+            reply.error(Errno::EIO);
+        }
         let result = caller.join().unwrap();
         let calls = calls.load(Ordering::SeqCst);
         drop(bg);
         ManuallyDrop::into_inner(tmp);
 
+        assert!(calls >= 2, "EAGAIN must have the interrupt passed on again");
         assert_eq!(
             result
                 .expect_err("the request was interrupted")
                 .raw_os_error(),
             Some(libc::EINTR)
         );
+    }
+
+    /// The kernel would send an interrupt answered `EAGAIN` again at once, ahead of every
+    /// other request, so that the session thread reading it could do nothing else. fuser
+    /// passes it on again itself instead, a little later each time: while the filesystem
+    /// answers `EAGAIN`, as for a request that it has not recorded yet, the session's other
+    /// thread goes on serving other requests, and the filesystem is not asked over and over
+    #[test]
+    fn an_interrupt_answered_eagain_holds_up_no_other_request() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use crate::RequestId;
+
+        /// How long interrupts are answered `EAGAIN` for
+        const RECORDING: Duration = Duration::from_millis(300);
+
+        #[derive(Default)]
+        struct Shared {
+            /// Thread id of the process whose request is held
+            caller: AtomicU32,
+            /// That request is held, and its session thread with it
+            holding: AtomicBool,
+            interrupted: Mutex<bool>,
+            wake: parking_lot::Condvar,
+            /// When interrupt() was first called, and how often it has been
+            first: Mutex<Option<Instant>>,
+            calls: AtomicUsize,
+        }
+        struct SlowToRecordFs(Arc<Shared>);
+        impl Filesystem for SlowToRecordFs {
+            fn getattr(
+                &self,
+                req: &Request,
+                _ino: crate::INodeNo,
+                _fh: Option<crate::FileHandle>,
+                reply: crate::ReplyAttr,
+            ) {
+                if req.pid() != self.0.caller.load(Ordering::SeqCst) {
+                    reply.error(Errno::EIO);
+                    return;
+                }
+                self.0.holding.store(true, Ordering::SeqCst);
+                let mut interrupted = self.0.interrupted.lock();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !*interrupted
+                    && !self
+                        .0
+                        .wake
+                        .wait_until(&mut interrupted, deadline)
+                        .timed_out()
+                {}
+                reply.error(if *interrupted {
+                    Errno::EINTR
+                } else {
+                    Errno::ETIMEDOUT
+                });
+            }
+
+            fn interrupt(&self, _req: &Request, _unique: RequestId) -> Result<(), Errno> {
+                self.0.calls.fetch_add(1, Ordering::SeqCst);
+                let first = *self.0.first.lock().get_or_insert_with(Instant::now);
+                if first.elapsed() < RECORDING {
+                    return Err(Errno::EAGAIN);
+                }
+                *self.0.interrupted.lock() = true;
+                self.0.wake.notify_all();
+                Ok(())
+            }
+        }
+
+        extern "C" fn on_signal(_: libc::c_int) {}
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let config = Config {
+            n_threads: Some(2),
+            ..Config::default()
+        };
+        let fs = Arc::new(Shared::default());
+        let bg = Session::new(SlowToRecordFs(fs.clone()), &mountpoint, &config)
+            .unwrap()
+            .spawn()
+            .unwrap();
+
+        // A handled signal without SA_RESTART interrupts the wait for the reply
+        // SAFETY: the handler does nothing, so it is async-signal-safe
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let (tid_sender, tid) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn({
+            let path = mountpoint.clone();
+            let fs = fs.clone();
+            move || {
+                // SAFETY: only changes this thread's signal mask
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGUSR2);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                }
+                // Known before it asks, so that its request is the one held
+                let tid = nix::unistd::gettid().as_raw() as u32;
+                fs.caller.store(tid, Ordering::SeqCst);
+                tid_sender.send(tid).unwrap();
+                std::fs::metadata(&path)
+            }
+        });
+        let caller_tid = tid.recv().unwrap();
+        while !fs.holding.load(Ordering::SeqCst) && !caller.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(
-            calls >= 2,
-            "EAGAIN must make the kernel resend the interrupt"
+            fs.holding.load(Ordering::SeqCst),
+            "the caller's getattr is held"
         );
+        // SAFETY: plain syscall, signalling a thread of this process
+        let rc =
+            unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), caller_tid, libc::SIGUSR2) };
+        assert_eq!(rc, 0);
+        // Its getattr gives up after a while
+        while fs.calls.load(Ordering::SeqCst) == 0 && !caller.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            fs.calls.load(Ordering::SeqCst) > 0,
+            "the interrupt reached the filesystem"
+        );
+
+        // Another request, while the interrupt is answered EAGAIN
+        let asked = Instant::now();
+        let other = std::fs::metadata(&mountpoint);
+        let took = asked.elapsed();
+        let still_eagain = fs.first.lock().unwrap().elapsed() < RECORDING;
+
+        let result = caller.join().unwrap();
+        let calls = fs.calls.load(Ordering::SeqCst);
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        assert_eq!(other.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert!(
+            still_eagain && took < RECORDING / 2,
+            "another request took {took:?} while an interrupt was answered EAGAIN"
+        );
+        assert_eq!(
+            result
+                .expect_err("the request was interrupted")
+                .raw_os_error(),
+            Some(libc::EINTR)
+        );
+        assert!(calls < 20, "interrupt() was called {calls} times");
     }
 
     /// Dropping a BackgroundSession must unmount the filesystem and wait for the
@@ -2293,9 +2494,12 @@ mod test {
 
         let (kernel, device) = UnixStream::pair().unwrap();
         kernel.set_nonblocking(true).unwrap();
+        let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
         let se = SessionEventLoop {
             thread_name: "test".to_string(),
-            ch: Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device))))),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
             filesystem: Arc::new(FilesystemHolder::new(ReplyCheckingFs {
                 kernel: kernel.try_clone().unwrap(),
                 calls: AtomicU64::new(0),
@@ -2347,9 +2551,12 @@ mod test {
         kernel
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
+        let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
         let se = SessionEventLoop {
             thread_name: "test".to_string(),
-            ch: Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device))))),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
             filesystem: Arc::new(FilesystemHolder::new(PanickingFs)),
             allowed: SessionACL::All,
             session_owner: geteuid(),
@@ -2429,9 +2636,12 @@ mod test {
             .unwrap();
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release, release_statfs) = std::sync::mpsc::channel();
+        let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
         let se = Arc::new(SessionEventLoop {
             thread_name: "test".to_string(),
-            ch: Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device))))),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
             filesystem: Arc::new(FilesystemHolder::new(OrderFs {
                 events: events.clone(),
                 release_statfs: std::sync::Mutex::new(release_statfs),

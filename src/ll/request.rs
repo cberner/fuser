@@ -45,10 +45,10 @@ pub(crate) enum RequestError {
 /// distinguish between multiple concurrent requests. The unique id of a request may be
 /// reused in later requests after it has completed.
 ///
-/// This can be retrieve for any request using `Request::unique`.  The kernel
-/// will send an `Interrupt` request to cancel requests in progress.  It's
-/// important to handle this for any requests that may block indefinitely, like
-/// `SetLkW`.
+/// This can be retrieved for any request using `Request::unique`. When the process
+/// waiting on a request is signalled, the kernel interrupts it through
+/// [`Filesystem::interrupt`](crate::Filesystem::interrupt), which a filesystem should
+/// implement if its requests may block indefinitely, as a `setlk` that sleeps does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serializable", derive(Serialize, Deserialize))]
 pub struct RequestId(pub u64);
@@ -1436,6 +1436,9 @@ mod op {
     /// should reply to the [`Interrupt`] request with an [`Errno::EAGAIN`] error.
     /// In case (1) the [`Interrupt`] request will be requeued.  In case (2) the
     /// [`Interrupt`] reply will be ignored.
+    ///
+    /// The session never answers `EAGAIN`: it holds the interrupt itself, as
+    /// `crate::interrupt` describes.
     #[derive(Debug)]
     pub(crate) struct Interrupt<'a> {
         #[expect(dead_code)]
