@@ -55,15 +55,23 @@ pub enum MountOption {
     ///
     /// On macOS there is no helper. macFUSE's FSKit backend cannot unmount once the process
     /// has gone, so this has no effect there: the mount stays, answering "Device not
-    /// configured", until unmounted with `umount`. The experimental NFS backend has macOS
-    /// drop the mount, once the process has gone, about a minute after it is next used, which that
-    /// use waits for, rather than five minutes after. So too that of a live process that answers
-    /// nothing for a minute, as one stopped in a debugger, or one whose filesystem holds up every
-    /// request that the client may have outstanding, which macOS drops as `umount -f` would: calls
-    /// to it fail, what applications wrote there but the client had not yet sent to the filesystem
-    /// is lost, though write(2) succeeded, and the session ends with the mount. With
-    /// `MountOption::CUSTOM("deadtimeout=0")`, macOS never drops the mount: that of a process
-    /// that has gone stays until `umount -f`.
+    /// configured", until unmounted with `umount`. The experimental NFS backend forks a process of
+    /// its own, without exec, which unmounts the mount by force as the process exits. It keeps the
+    /// pages of memory that the process had as it mounted, as the process changes them, and files
+    /// that the process then had mapped into memory stay in use until the mount goes. A filesystem
+    /// mounted over it is left alone, and the mount goes once that has, though one mounted over it
+    /// just as the watcher unmounts the mount is unmounted in its place. An exit that waits on the
+    /// mount itself, as with a thread of the process inside an open, close or lock there, or a file
+    /// open there above the watcher's pipe, which is kept at a high descriptor, ends only when
+    /// macOS drops the mount, about five minutes after it is next used, as without this option, or
+    /// with `umount -f`. Should the watcher be killed first, the mount stays until then too, and a
+    /// child that the process forks without exec keeps it until the child ends. macOS drops the
+    /// mount of a live process that answers nothing for five minutes too, as one stopped in a
+    /// debugger, or one whose filesystem holds up every request that the client may have
+    /// outstanding, as `umount -f` would: calls to it fail, what applications wrote there but the
+    /// client had not yet sent to the filesystem is lost, though write(2) succeeded, and the
+    /// session ends with the mount. With `MountOption::CUSTOM("deadtimeout=0")`, macOS never drops
+    /// the mount, and an exit that waits on it hangs until `umount -f`.
     AutoUnmount,
     /// Enable permission checking in the kernel
     DefaultPermissions,
