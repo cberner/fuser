@@ -135,6 +135,8 @@ struct CallProgress {
     given_up: bool,
     /// The FUSE request it waits for the reply to, if any
     waiting_for: Option<u64>,
+    /// The request last interrupted, which is not interrupted again
+    interrupted: Option<u64>,
 }
 
 /// Runs `answer` with the FUSE requests it makes counted as those of `call`
@@ -402,8 +404,8 @@ impl Fuse {
     }
 
     /// Sends one request and waits for its reply, returning what follows `fuse_out_header`.
-    /// Within a call its client has given up on, none is sent: the call fails with EINTR, as
-    /// a system call that a signal interrupted does
+    /// Within a call its client has given up on, it is sent all the same, and is interrupted
+    /// only should the call be told so again while it waits: see `give_up`
     fn call(&self, opcode: fuse_opcode, nodeid: u64, args: &[&[u8]]) -> FuseResult<Vec<u8>> {
         let submit = || {
             self.0
@@ -433,14 +435,21 @@ impl Fuse {
 
     /// Notes that the client gave up on `call`, which then begins no more operations, and has
     /// the request it waits for interrupted, as the kernel does when the process waiting for
-    /// one is interrupted. Should it wait for a lock instead, it stops: see `wait_while`
+    /// one is interrupted. Should it wait for a lock instead, it stops: see `wait_while`. Told
+    /// again, as it may be by the request sent in its place, it has a request that the call
+    /// sent since it was first told interrupted, and none twice
     pub(crate) fn give_up(&self, call: &PendingCall) {
         let mut progress = call.0.lock();
-        progress.given_up = true;
-        if let Some(unique) = progress.waiting_for {
+        let told = std::mem::replace(&mut progress.given_up, true);
+        let unique = progress.waiting_for;
+        if let Some(unique) = unique.filter(|&unique| progress.interrupted != Some(unique)) {
+            progress.interrupted = Some(unique);
             self.0.transport.interrupt(unique);
         }
         drop(progress);
+        if told {
+            return;
+        }
         // Under the lock that waiters check the call under, so that none misses this
         let _locks = self.0.locks.lock();
         self.0.unlocked.notify_all();
@@ -605,9 +614,10 @@ impl Fuse {
 
     /// Waits while `busy` holds of `locks`. A call its client gives up on stops waiting, and
     /// fails with EINTR, so as to keep no thread that answers the client from others. It is
-    /// told once a thread takes up the next request on its slot (see `give_up`): with every
-    /// thread waiting, none does. Whether it was given up on is checked each time the wait
-    /// ends, before what is waited for: that may have been let go just as it was
+    /// told as soon as the next request on its slot is read, even with every thread waiting,
+    /// unless that has the same sequence id: then once a thread takes it up (see
+    /// `Nfs4::place_request`). Whether it was given up on is checked each time the wait ends,
+    /// before what is waited for: that may have been let go just as it was
     fn wait_while(
         &self,
         locks: &mut MutexGuard<'_, Locks>,

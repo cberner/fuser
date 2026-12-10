@@ -57,6 +57,7 @@ use super::fuse::within_call;
 use super::random;
 use super::rpc::AuthSys;
 use super::rpc::CallError;
+use super::rpc::CallKey;
 use super::rpc::MAX_RECORD;
 use super::rpc::Program;
 use super::rpc::SLOW_CALL;
@@ -69,6 +70,7 @@ use session::PRIORITY_OPERATIONS;
 use session::SESSIONLESS;
 use session::SlotGuard;
 use session::TakenSlot;
+use session::UNPLACED;
 use session::request_digest;
 use state::State;
 
@@ -148,6 +150,8 @@ struct Context {
     retry_uncached: bool,
     /// What tells the request from every other, for SEQUENCE to know a retransmission by
     request_digest: u64,
+    /// Where the request came among those read for its slot: see `Nfs4::place_request`
+    place: u64,
     /// What a reply is, in bytes, besides its operations' results
     reply_overhead: usize,
     /// The call, which SEQUENCE has its slot remember, for a later request on the slot to give
@@ -245,6 +249,7 @@ impl Program for Nfs4 {
         procedure: u32,
         args: &[u8],
         caller: Option<AuthSys>,
+        place: u64,
     ) -> std::result::Result<Vec<u8>, CallError> {
         let known_id = |id: u32, nobody: u32| if id == u32::MAX { nobody } else { id };
         let caller = caller.map_or(NOBODY, |credentials| Caller {
@@ -256,11 +261,20 @@ impl Program for Nfs4 {
             within_call(call.clone(), || match procedure {
                 0 => Ok(Vec::new()),
                 1 => self
-                    .compound(args, caller, call)
+                    .compound(args, caller, call, place)
                     .map_err(|_| CallError::GarbageArgs),
                 _ => Err(CallError::NoProcedure),
             })
         })
+    }
+
+    /// A COMPOUND is placed among the requests read for the slot it names: see
+    /// `Nfs4::place_request`
+    fn arrived(&self, procedure: u32, args: &[u8]) -> (u64, Option<CallKey>) {
+        match procedure {
+            1 => self.place_request(args),
+            _ => (UNPLACED, None),
+        }
     }
 
     /// NULL, and a COMPOUND of one operation that the server's own state answers, without the
@@ -307,6 +321,7 @@ impl Nfs4 {
         request: &[u8],
         caller: Caller,
         call: Arc<PendingCall>,
+        place: u64,
     ) -> xdr::Result<Vec<u8>> {
         self.apply_invalidations();
         let args = &mut Reader::new(request);
@@ -316,8 +331,8 @@ impl Nfs4 {
         let started = Instant::now();
         let mut context = Context {
             request_digest: request_digest(caller, request),
-            // The status, tag and count before the results, with room for the RPC's header
-            reply_overhead: 12 + tag.len().next_multiple_of(4) + 64,
+            place,
+            reply_overhead: reply_overhead(tag),
             call,
             ..Context::default()
         };
@@ -400,7 +415,9 @@ impl Nfs4 {
         reply.put_opaque(tag);
         reply.put_u32(ops.len() as u32);
         reply.extend_from_slice(&results);
-        if slot.finish(&reply) {
+        // The client gave the call up if another request took its slot meanwhile, or was read
+        // for it: see `Nfs4::place_request`
+        if slot.finish(&reply) || context.call.is_given_up() {
             self.end_new_opens(&context.new_opens);
         }
         Ok(reply)
@@ -615,6 +632,12 @@ fn status_of_errno(op: u32, errno: i32) -> Status {
         _ if errno == libc::EBUSY && matches!(op, OP_WRITE | OP_COMMIT) => NFS4ERR_IO,
         status => status,
     }
+}
+
+/// What the reply to a COMPOUND tagged `tag` is, in bytes, besides its operations' results: the
+/// status, tag and count before them, with room for the RPC's header
+fn reply_overhead(tag: &[u8]) -> usize {
+    12 + tag.len().next_multiple_of(4) + 64
 }
 
 /// The most that an operation answers with when it succeeds, after its status, if it is one
