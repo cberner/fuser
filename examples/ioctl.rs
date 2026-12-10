@@ -38,8 +38,9 @@ struct Args {
 
 const TTL: Duration = Duration::from_secs(1); // 1 second
 
-const FIOC_GET_SIZE: u64 = nix::request_code_read!('E', 0, size_of::<usize>());
-const FIOC_SET_SIZE: u64 = nix::request_code_write!('E', 1, size_of::<usize>());
+// As the filesystem is passed them: nix's type for them is not u32 on every platform
+const FIOC_GET_SIZE: u32 = nix::request_code_read!('E', 0, size_of::<usize>()) as u32;
+const FIOC_SET_SIZE: u32 = nix::request_code_write!('E', 1, size_of::<usize>()) as u32;
 
 struct FiocFS {
     content: Mutex<Vec<u8>>,
@@ -176,7 +177,7 @@ impl Filesystem for FiocFS {
             return;
         }
 
-        match cmd.into() {
+        match cmd {
             FIOC_GET_SIZE => {
                 let content = self.content.lock();
                 let size_bytes = content.len().to_ne_bytes();
