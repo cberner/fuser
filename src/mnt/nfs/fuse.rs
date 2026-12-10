@@ -9,8 +9,10 @@
 //! A node is locked, as the kernel locks its inode, while a request writes, syncs or lists it,
 //! changes its attributes or entries, or renames, links or removes it: such requests on one
 //! node reach the filesystem one at a time, unless it orders them itself (see `Fuse::lock_node`
-//! and `Fuse::entry_node`). The entries of a sticky directory are kept from other users, and a
-//! directory is not moved below itself.
+//! and `Fuse::entry_node`). The entries of a sticky directory are kept from other users, a
+//! directory is not moved below itself, and nothing more is asked of the entries of one once it
+//! is removed, as the kernel marks it dead (see `Fuse::note_removed`). Nor is a node linked once
+//! the filesystem answers that it is a directory, or has no links (see `Fuse::link`).
 //! Set-user-ID and set-group-ID bits are taken away as INIT settled. An answer the kernel
 //! would not take is an error. Where these go by a file's attributes, they go by those last
 //! answered here, as the kernel goes by its cache.
@@ -212,8 +214,32 @@ struct KnownNode {
     /// which FUSE filesystems need not answer
     dir: Option<u64>,
     /// The `unique` of the request whose answer this is, or the last one sent once the request
-    /// that made or moved an entry of it was answered: see `Answer`
+    /// that made, moved or removed an entry of it was answered: see `Answer`. Of a directory
+    /// noted removed, the last one sent once that was, whatever attributes were answered since
     sent: u64,
+    /// Of a directory: removed, by RMDIR or by a RENAME over it, so that nothing more is asked of
+    /// its entries: see `Fuse::note_removed`
+    removed: bool,
+    /// Of a directory being removed, by an RMDIR or a RENAME over it sent with its lock held, or
+    /// removed so: how, so that an answer to a request sent since it began that shows its id
+    /// given to a new node is taken for that node's, whether noted before the removal is or
+    /// after: see `Fuse::note_node`
+    removal: Option<Removal>,
+    /// How often a directory with this id went: counted as its removal was noted, or as an
+    /// answer showed the id given to another node, should that come first (see
+    /// `Fuse::note_node`). Kept on for the nodes given the id since, so that a listing tells
+    /// whether its directory went since it began: see `Listing::read`
+    removals: u64,
+}
+
+/// How a directory is being removed, or was: see `KnownNode::removal`
+#[derive(Debug, Clone, Copy)]
+struct Removal {
+    /// The directory that it was found in to be removed, locked until the removal is noted
+    dir: u64,
+    /// The `unique` of the request sent last once `dir` was locked: as nothing moves the
+    /// directory out of `dir` meanwhile, a request sent since finds it there alone
+    locked: u64,
 }
 
 /// An answer of the filesystem's that says what a node is: see `Fuse::note_node`
@@ -605,9 +631,15 @@ impl Fuse {
     }
 
     /// Locks `dirs` for a request that changes their entries, along with `entries`, the nodes
-    /// of the entries that it renames, links or removes (see `entry_node`): see `lock_nodes`
+    /// of the entries that it renames, links or removes (see `entry_node`): see `lock_nodes`.
+    /// The directories must not have been removed (see `check_dir`), which is checked again
+    /// once they are locked, as a request that removes a directory locks it
     fn lock_dirs(&self, dirs: &[u64], entries: &[u64]) -> FuseResult<NodeLock<'_>> {
-        self.lock_nodes(&[dirs, entries].concat())
+        let lock = self.lock_nodes(&[dirs, entries].concat())?;
+        for dir in dirs {
+            self.check_dir(*dir)?;
+        }
+        Ok(lock)
     }
 
     /// Locks `nodes`, some perhaps the same, once no other request has any of them locked, as
@@ -740,7 +772,14 @@ impl Fuse {
     /// to them, so one to a request sent before that of the answer noted, which may be of the
     /// node that had the id before, is not taken, as the kernel takes no attributes older than
     /// those it has. An entry made or moved counts as answered to the request sent last when it
-    /// is noted: see `Answer::Made`
+    /// is noted, as does a directory's removal: see `Answer::Made` and `note_removed`. A
+    /// directory goes for its listings once an answer shows its id given to another node: one of
+    /// another type, or, once the directory began to be removed, an entry made, or one in another
+    /// directory than the one it was removed from, to a request sent since that was locked for the
+    /// removal, whether noted before the removal is or after (see `Removal`). Such an answer counts
+    /// as answered to the request sent last too, as one sent before may have been answered from the
+    /// directory, or, once the removal is noted, as answered to its own request or as the removal,
+    /// whichever was sent later. So a READDIR of the new node, begun since, reads it
     fn note_node(&self, nodeid: u64, attr: &fuse_attr, answer: Answer) {
         if nodeid == ROOT {
             return;
@@ -753,8 +792,25 @@ impl Fuse {
         let file_type = attr.mode & S_IFMT;
         let mut nodes = self.0.nodes.lock();
         let known = nodes.get(&nodeid).copied();
+        // Once the directory with the id began to be removed, an answer to a request sent since
+        // the directory it was found in to be removed was locked shows the id given to another
+        // node if it is of another type, an entry made, or one in another directory than that:
+        // nothing moves the directory out of it meanwhile, whatever was known of where it was,
+        // and a request sent before the removal may be answered after it. Of a directory that is
+        // not being removed, an entry made or found elsewhere may be its own, as before its MKDIR
+        // is noted, or once the filesystem moved it
+        let gone = known.is_some_and(|known| {
+            known.removal.is_some_and(|removal| {
+                let elsewhere = match answer {
+                    Answer::Attributes { .. } => false,
+                    Answer::Found { dir, .. } => dir != removal.dir,
+                    Answer::Made { .. } => true,
+                };
+                sent > removal.locked && (known.file_type != file_type || elsewhere)
+            })
+        });
         let made = matches!(answer, Answer::Made { .. });
-        if !made && known.is_some_and(|known| sent <= known.sent) {
+        if !made && !gone && known.is_some_and(|known| sent <= known.sent) {
             return;
         }
         // A regular file is recorded only over a record of another type, to tell the answers to
@@ -763,17 +819,88 @@ impl Fuse {
         if file_type == S_IFREG && known.is_none() {
             return;
         }
-        // Attributes do not say where a node is: where it was holds, unless it is another
-        let dir = match known {
-            Some(known) if known.file_type == file_type => dir.or(known.dir),
-            _ => dir,
-        };
-        let node = KnownNode {
-            file_type,
-            dir,
-            sent,
+        // Attributes do not say where a node is, nor whether it was removed: what was known
+        // holds, unless it is another node. Of a directory noted removed, so does when that was,
+        // as they may be of the removed one: an entry of it is of a new one given its id, as it
+        // answers a request sent since, whatever was noted first. The id's count of removals is
+        // kept, and counts the directory's going once: as it is noted removed, or as it is
+        // replaced, whichever comes first
+        let replaced = known.is_some_and(|known| {
+            known.file_type == S_IFDIR && !known.removed && (known.file_type != file_type || gone)
+        });
+        let node = match known {
+            Some(known) if known.file_type == file_type && dir.is_none() => KnownNode {
+                sent: if known.removed { known.sent } else { sent },
+                ..known
+            },
+            _ => KnownNode {
+                file_type,
+                dir,
+                sent: match known {
+                    // None sent since the removal was noted can have been answered from the
+                    // directory, and those sent before are older than the removal
+                    Some(known) if gone && known.removed => sent.max(known.sent),
+                    _ if gone => self.0.transport.last_unique(),
+                    _ => sent,
+                },
+                removed: false,
+                removal: known
+                    .filter(|known| !known.removed && !replaced)
+                    .and_then(|known| known.removal),
+                removals: known.map_or(0, |known| known.removals) + u64::from(replaced),
+            },
         };
         nodes.insert(nodeid, node);
+        if replaced {
+            // With `nodes` still locked, as in `note_removed`
+            self.release_listings(nodeid);
+        }
+        drop(nodes);
+    }
+
+    /// Marks the directory `node` as being removed, by an RMDIR or a RENAME over it about to be
+    /// sent with its lock held, until `note_removed`, or `not_removed` should the request fail:
+    /// see `KnownNode::removal`
+    fn removing(&self, node: u64, removal: Removal) {
+        let mut nodes = self.0.nodes.lock();
+        let known = nodes.get_mut(&node);
+        if let Some(known) = known.filter(|known| known.file_type == S_IFDIR && !known.removed) {
+            known.removal = Some(removal);
+        }
+    }
+
+    /// The request that was to remove the directory `node` failed: see `removing`
+    fn not_removed(&self, node: u64) {
+        let mut nodes = self.0.nodes.lock();
+        if let Some(known) = nodes.get_mut(&node).filter(|known| !known.removed) {
+            known.removal = None;
+        }
+    }
+
+    /// Notes that the filesystem removed the directory `node`, by an RMDIR or a RENAME over it,
+    /// sent while it was marked as being removed: see `removing`. The kernel marks a directory
+    /// dead as it removes it, and asks nothing more of its entries: `check_dir` refuses it
+    /// likewise. The removal counts as answered to the request sent last, so that only an entry
+    /// answered to a request sent since takes its id for a new directory, or one that shows the
+    /// id given to another node, to a request sent since the directory it was removed from was
+    /// locked for that (see `note_node`). The id's removals are counted, and the handles of its
+    /// listings released, as no client reads the directory on, at once under the lock that READDIRs
+    /// check the directory under: a READDIR that began before reads nothing more, even one too late
+    /// for the release to find, and one that begins after takes none of them (see `Listing::read`).
+    /// Unless an answer showed the id given to another node meanwhile: that counted the removal,
+    /// and released the handles, then, and the id's record and listings are the other node's since
+    fn note_removed(&self, node: u64) {
+        let mut nodes = self.0.nodes.lock();
+        let removing = |known: &&mut KnownNode| !known.removed && known.removal.is_some();
+        let Some(known) = nodes.get_mut(&node).filter(removing) else {
+            return;
+        };
+        known.removed = true;
+        known.removals += 1;
+        known.sent = self.0.transport.last_unique();
+        // With `nodes` still locked
+        self.release_listings(node);
+        drop(nodes);
     }
 
     /// Sends a request that makes an entry in `dir`, which is locked meanwhile, of a node of the
@@ -790,6 +917,10 @@ impl Fuse {
         self.call_for_entry(opcode, dir, Some(file_type), args)
     }
 
+    /// Looks `name` up in `dir`, which must be a directory that was not removed: see
+    /// `check_dir`. It is not locked, as the kernel locks a directory for lookups only as one
+    /// that they share. So a lookup that comes as the directory is being removed may still
+    /// reach the filesystem, which then finds nothing in it
     pub(crate) fn lookup(&self, dir: u64, name: &[u8]) -> FuseResult<fuse_entry_out> {
         self.check_dir(dir)?;
         self.call_for_entry(fuse_opcode::FUSE_LOOKUP, dir, None, &[name, b"\0"])
@@ -814,25 +945,47 @@ impl Fuse {
         known.map_or(S_IFREG, |known| known.file_type)
     }
 
-    /// Fails with ENOTDIR unless the node is a directory: the filesystem is asked of the
-    /// entries of directories only, as the kernel asks
+    /// Fails with ENOTDIR unless the node is a directory, and with ESTALE if it was removed (see
+    /// `note_removed`): the filesystem is asked of the entries of directories only, and not of
+    /// removed ones, as the kernel asks. The kernel's error would be ENOENT, which a client
+    /// takes for a name that is not there: a removed directory's handle is stale, rather
     fn check_dir(&self, nodeid: u64) -> FuseResult<()> {
-        if self.is_dir(nodeid) {
-            Ok(())
-        } else {
-            Err(libc::ENOTDIR)
+        if nodeid == ROOT {
+            return Ok(());
         }
+        let known = self.0.nodes.lock().get(&nodeid).copied();
+        match known.filter(|known| known.file_type == S_IFDIR) {
+            Some(known) if known.removed => Err(libc::ESTALE),
+            Some(_) => Ok(()),
+            None => Err(libc::ENOTDIR),
+        }
+    }
+
+    /// How often a directory with the id `dir` went: see `KnownNode::removals`
+    fn removals(&self, dir: u64) -> u64 {
+        let known = self.0.nodes.lock().get(&dir).copied();
+        known.map_or(0, |known| known.removals)
     }
 
     /// The directory that a directory's entry is in, as noted from what the filesystem answered
     /// (see `note_node`): its "..", which the filesystem is not asked for, as the kernel does not
-    /// ask. The root is its own
+    /// ask. The root is its own. A removed directory keeps the one it was removed from, as the
+    /// kernel's does
     pub(crate) fn parent(&self, dir: u64) -> FuseResult<u64> {
         if dir == ROOT {
             return Ok(ROOT);
         }
         let known = self.0.nodes.lock().get(&dir).copied();
         match known {
+            // The one it was removed from, which what was known of where it was may not be: as
+            // where the answer to the removal's own LOOKUP was not taken, a GETATTR sent after it
+            // noted first
+            Some(KnownNode {
+                file_type: S_IFDIR,
+                removed: true,
+                removal: Some(removal),
+                ..
+            }) => Ok(removal.dir),
             Some(KnownNode {
                 file_type: S_IFDIR,
                 dir: Some(parent),
@@ -927,8 +1080,11 @@ impl Fuse {
 
     /// Makes `name` in `dir` another name of `nodeid`, which a directory cannot have, and which
     /// is to stay of its type. The node is locked along with the directory (see `entry_node`),
-    /// and its type read again then: while the locks were waited for, the node may have been
-    /// removed, and its id given to a directory
+    /// and its attributes asked for then, whose type it is taken for: while the locks were
+    /// waited for, the node may have been removed, and its id given to another, even one that
+    /// nothing here noted, as one the filesystem made itself. A directory fails with EPERM, and
+    /// a node without links, as no name leads to it any more, with ENOENT, as the kernel refuses
+    /// to link such an inode, which a filesystem may free
     pub(crate) fn link(&self, nodeid: u64, dir: u64, name: &[u8]) -> FuseResult<fuse_entry_out> {
         if self.is_dir(nodeid) {
             return Err(libc::EPERM);
@@ -936,9 +1092,13 @@ impl Fuse {
         self.check_dir(dir)?;
         let file = self.entry_node(nodeid, false)?;
         let _lock = self.lock_dirs(&[dir], file.as_slice())?;
-        let file_type = self.file_type(nodeid);
+        let attr = self.getattr(nodeid)?;
+        let file_type = attr.mode & S_IFMT;
         if file_type == S_IFDIR {
             return Err(libc::EPERM);
+        }
+        if attr.nlink == 0 {
+            return Err(libc::ENOENT);
         }
         let arg = fuse_link_in { oldnodeid: nodeid };
         let args = [arg.as_bytes(), name, b"\0"];
@@ -947,13 +1107,15 @@ impl Fuse {
 
     /// Removes the entry `name` of `dir`, if the caller may: see `check_sticky`. It is looked
     /// up for that, and to tell a directory, which FUSE removes with RMDIR, from a file. Its
-    /// node is locked along with the directory: see `entry_node`
+    /// node is locked along with the directory (see `entry_node`), and a directory noted removed
+    /// once it is: see `note_removed`
     pub(crate) fn remove(&self, dir: u64, name: &[u8]) -> FuseResult<()> {
         self.check_dir(dir)?;
         // The entry's node as last looked up, to lock along with the directory
         let mut entries = Vec::new();
         loop {
             let mut lock = self.lock_dirs(&[dir], &entries)?;
+            let locked = self.0.transport.last_unique();
             let entry = self.lookup(dir, name)?;
             self.check_sticky(dir, &entry.attr)?;
             let is_dir = entry.attr.mode & S_IFMT == S_IFDIR;
@@ -966,12 +1128,33 @@ impl Fuse {
             } else {
                 fuse_opcode::FUSE_UNLINK
             };
-            self.call(opcode, dir, &[name, b"\0"])?;
-            if is_dir {
-                self.release_listings(entry.nodeid);
-            }
+            let removed = is_dir.then_some((entry.nodeid, Removal { dir, locked }));
+            self.call_removing(removed, opcode, dir, &[name, b"\0"])?;
             return Ok(());
         }
+    }
+
+    /// Sends a request that may remove the directory `removed`, an RMDIR or a RENAME over it,
+    /// with the directory locked, and the one it is in, as the `Removal` says: marked as being
+    /// removed meanwhile, and noted removed once it is (see `removing` and `note_removed`)
+    fn call_removing(
+        &self,
+        removed: Option<(u64, Removal)>,
+        opcode: fuse_opcode,
+        nodeid: u64,
+        args: &[&[u8]],
+    ) -> FuseResult<Vec<u8>> {
+        if let Some((removed, removal)) = removed {
+            self.removing(removed, removal);
+        }
+        let reply = self.call(opcode, nodeid, args);
+        if let Some((removed, _)) = removed {
+            match reply {
+                Ok(_) => self.note_removed(removed),
+                Err(_) => self.not_removed(removed),
+            }
+        }
+        reply
     }
 
     /// Renames `from` in `from_dir` to `to` in `to_dir`, once checked as the kernel checks
@@ -980,7 +1163,8 @@ impl Fuse {
     /// anything else anything but one. Two names of the same node are left as they are. A
     /// directory with the sticky bit lets its entries go only to those it should. A directory
     /// moved to another one has its parent recorded anew, for "..". The node renamed, and one
-    /// replaced, are locked along with the directories: see `entry_node`
+    /// replaced, are locked along with the directories (see `entry_node`), and a directory
+    /// replaced noted removed: see `note_removed`
     pub(crate) fn rename(
         &self,
         from_dir: u64,
@@ -996,6 +1180,7 @@ impl Fuse {
         let mut entries = Vec::new();
         loop {
             let mut lock = self.lock_dirs(&[from_dir, to_dir], &entries)?;
+            let locked = self.0.transport.last_unique();
             let source = self.lookup(from_dir, from)?;
             let is_dir = |attr: &fuse_attr| attr.mode & S_IFMT == S_IFDIR;
             let moved_dir = (moves && is_dir(&source.attr)).then_some(source.nodeid);
@@ -1030,7 +1215,15 @@ impl Fuse {
                 continue;
             }
             let arg = fuse_rename_in { newdir: to_dir };
-            self.call(
+            let removal = Removal {
+                dir: to_dir,
+                locked,
+            };
+            let removed = replaced
+                .filter(|replaced| is_dir(&replaced.attr))
+                .map(|replaced| (replaced.nodeid, removal));
+            self.call_removing(
+                removed,
                 fuse_opcode::FUSE_RENAME,
                 from_dir,
                 &[arg.as_bytes(), from, b"\0", to, b"\0"],
@@ -1038,9 +1231,6 @@ impl Fuse {
             if let Some(moved_dir) = moved_dir {
                 let moved = Answer::Made { dir: to_dir };
                 self.note_node(moved_dir, &source.attr, moved);
-            }
-            if let Some(replaced) = replaced.filter(|replaced| is_dir(&replaced.attr)) {
-                self.release_listings(replaced.nodeid);
             }
             return Ok(());
         }
@@ -1620,13 +1810,20 @@ pub(crate) struct Listing<'a> {
     /// None where the filesystem has no opendir
     opened: Option<OpenFile>,
     keep: bool,
+    /// The removals of its directory's id counted as it began: see `read`
+    removals: u64,
 }
 
 impl Listing<'_> {
     /// Lists the directory from `cookie` on, while `accept` accepts each entry's name. Returns
     /// the entries, "." and ".." among them where the filesystem lists them, and whether they
     /// reach the end. The directory is locked meanwhile, as for getdents(2): see `lock_node`.
-    /// Once shut down, fails with ENOTCONN, asking nothing: see `ListingCache::close`
+    /// One removed since the listing began fails with ESTALE once locked, as the kernel reads
+    /// nothing of a dead directory, so that no handle of it is kept, even should the filesystem
+    /// have given its id to a new directory since, or with ENOTDIR, should it have given the id
+    /// to a node of another type: see `Fuse::check_dir`, `Fuse::note_node` and
+    /// `Fuse::note_removed`. Once shut down, fails with ENOTCONN, asking nothing: see
+    /// `ListingCache::close`
     pub(crate) fn read(
         &self,
         cookie: u64,
@@ -1634,6 +1831,10 @@ impl Listing<'_> {
     ) -> FuseResult<(Vec<DirEntry>, bool)> {
         let (fuse, dir) = (self.fuse, self.dir);
         let _lock = fuse.lock_node(dir)?;
+        fuse.check_dir(dir)?;
+        if fuse.removals(dir) != self.removals {
+            return Err(libc::ESTALE);
+        }
         let reading = self.opened.map(|_| fuse.0.listings.reading(self.id));
         let _reading = reading.transpose()?;
         fuse.read_dir_with(dir, self.opened, cookie, accept)
@@ -1664,15 +1865,15 @@ impl Fuse {
     /// application has got to once it drops what it cached of it. A client keeps one verifier
     /// for each directory, that of the READDIR reply it took last: a handle is kept until a
     /// listing of its directory begun since is kept in its place (see `ListingCache::done`),
-    /// the directory is removed, the handle goes unused for `LISTING_IDLE`, or 64 others read
-    /// through more recently are kept. One that a READDIR opens as its directory is removed,
-    /// or after, may be kept all the same, until it goes unused, a newer listing replaces it, or
-    /// others push it out. A listing whose handle is no longer kept, is in use by another
-    /// READDIR (see `ListingCache::take`), or was opened by another user, is read through a new
-    /// open, from the same offset, which must then hold from one open to the next, as for any
-    /// NFS export. A verifier of 0, with which a listing starts, names none
+    /// the directory is removed, or its id given to another node (see `KnownNode::removals`),
+    /// the handle goes unused for `LISTING_IDLE`, or 64 others read through more recently are
+    /// kept. A listing whose handle is no longer kept, is in use by another READDIR (see
+    /// `ListingCache::take`), or was opened by another user, is read through a new open, from
+    /// the same offset, which must then hold from one open to the next, as for any NFS export. A
+    /// verifier of 0, with which a listing starts, names none
     pub(crate) fn listing(&self, dir: u64, verifier: u64) -> FuseResult<Listing<'_>> {
         self.check_dir(dir)?;
+        let removals = self.removals(dir);
         let caller = self.caller();
         let owner = (caller.uid, caller.gid);
         let call = CALL.with_borrow(Clone::clone);
@@ -1703,6 +1904,7 @@ impl Fuse {
             id,
             opened,
             keep: false,
+            removals,
         })
     }
 
@@ -1722,8 +1924,9 @@ impl Fuse {
         self.0.listings.evict_idle(idle, self.release_listed());
     }
 
-    /// Releases the handles of the listings of `dir`, which was removed, as no client reads it
-    /// on: those kept, and those that READDIRs read through once they are done
+    /// Releases the handles of the listings of `dir`, which was removed, or whose id went to
+    /// another node, as no client reads it on: those kept, and those that READDIRs read through
+    /// once they are done
     fn release_listings(&self, dir: u64) {
         self.0.listings.release_dir(dir, self.release_listed());
     }

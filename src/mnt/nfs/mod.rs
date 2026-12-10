@@ -30,9 +30,7 @@
 //! to once it drops what it cached of it. It is released once a newer listing of the directory
 //! is kept in its place, as the client keeps one verifier for each directory, once the
 //! directory is removed, once the client has not read through it for a minute, or once 64
-//! others that the client read through more recently are kept. One that a READDIR opens as its
-//! directory is removed, or after, may be kept all the same, until it goes unused for a minute,
-//! a newer listing replaces it, or others push it out.
+//! others that the client read through more recently are kept.
 //!
 //! The socket is in a directory made for it, which only the user running the filesystem can
 //! enter. So only that user's processes, root's and the kernel, whose NFS client the server
@@ -49,12 +47,15 @@
 //! Each call's AUTH_SYS credentials are passed on as the FUSE request's uid and gid, so the
 //! filesystem checks permissions against the user who made the call, and `ACCESS` asks it
 //! with `FUSE_ACCESS`. What the kernel checks before it asks a FUSE filesystem, [`fuse`]
-//! checks in its place: a sticky directory's entries, and that no directory is moved below
-//! itself. It also locks a node as the kernel locks its inode, so that a file's writes, syncs,
-//! changes of attributes, renames, links and removals, which the client may send without
-//! waiting for each other, reach the filesystem one at a time, as do a directory's `readdir`s
-//! and changes of entries or attributes. What was checked of an entry thus still holds when
-//! the filesystem is asked to change it. A filesystem that orders these itself asks at INIT for
+//! checks in its place: a sticky directory's entries, that no directory is moved below itself,
+//! that nothing more is asked of the entries of a directory once it is removed through the
+//! server, by `rmdir` or by a `rename` over it, whose handle is then stale, and that a node is
+//! not linked once the filesystem answers that it is a directory, or has no links. It also locks
+//! a node as the kernel locks its inode, so that a file's writes, syncs, changes of attributes,
+//! renames, links and removals, which the client may send without waiting for each other, reach
+//! the filesystem one at a time, as do a directory's `readdir`s and changes of entries or
+//! attributes. What was checked of an entry thus still holds when the filesystem is asked to
+//! change it. A filesystem that orders these itself asks at INIT for
 //! `InitFlags::FUSE_NODE_RWLOCK`, as with macFUSE: all but changes of entries then reach it as
 //! they come, those ordered on their directories, and on a directory they rename or remove.
 //! What NFS, or this server, does not carry is lost:
@@ -80,8 +81,10 @@
 //! - Node ids are never forgotten: NFS has no counterpart to `FUSE_FORGET`. A filesystem may
 //!   still give a removed node's id to a new node, as one that frees ids as it removes nodes
 //!   does: the id is then taken for a node of the type that the filesystem answered to the
-//!   request sent last, as the kernel takes it. A file handle is only a node id, though, without
-//!   its generation: a client that still holds the removed node's handle reaches the new node.
+//!   request sent last, as the kernel takes it, and a removed directory's for a new directory
+//!   once an entry of it is answered to a request sent since. A file handle is only a node id,
+//!   though, without its generation: a client that still holds the removed node's handle
+//!   reaches the new node.
 //!
 //! The client is an NFS client, which caches and waits by its own rules:
 //! - Attributes are cached for a second (`actimeo=1`), whatever the filesystem's replies say

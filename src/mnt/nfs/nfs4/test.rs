@@ -31,6 +31,7 @@ use super::lock::LockType;
 use super::session::MAX_CLIENTS;
 use super::session::MAX_SESSIONS;
 use crate::Errno;
+use crate::FileType;
 use crate::INodeNo;
 use crate::InitFlags;
 use crate::SessionACL;
@@ -2113,6 +2114,95 @@ fn a_handle_whose_file_has_gone_is_stale() {
     assert_eq!(harness.status(&remove_ops(&root, b"missing")), NOENT);
     let open = open_args(clientid, b"owner", 1, None, Some(b"missing"));
     assert_eq!(harness.open(&root, open).0, NOENT);
+    harness.finish();
+}
+
+/// A directory removed through the server is asked nothing more of its entries: its handle is
+/// stale. So a client that still holds it, as for a shell left in the directory, makes no entry
+/// that no name leads to, nor moves a file there. Likewise a directory that a rename replaced
+#[test]
+fn a_removed_directorys_handle_is_stale() {
+    let mut harness = start(false);
+    harness.start_session();
+    let root = handle_of(ROOT);
+    harness.make_file("file", 0o644);
+    let dir = harness.make_dir(&root, "dir", 0o755);
+    harness.ok(&remove_ops(&root, b"dir"));
+    let mkdir = || create_args(NF4DIR, &[], b"x", None);
+    let in_dir = |dir: &[u8], op, args| [(OP_PUTFH, opaque_args(dir)), (op, args)];
+    assert_eq!(
+        harness.status(&in_dir(&dir, OP_LOOKUP, opaque_args(b"x"))),
+        STALE
+    );
+    assert_eq!(harness.status(&in_dir(&dir, OP_CREATE, mkdir())), STALE);
+    let moved = rename_ops(&root, b"file", &dir, b"file");
+    assert_eq!(harness.status(&moved), STALE);
+    // Its attributes are still asked for, and its parent known, as through the kernel
+    harness.ok(&in_dir(&dir, OP_GETATTR, bitmap_of(&[FATTR4_TYPE])));
+    assert_eq!(harness.parent(&dir), root);
+    let replaced = harness.make_dir(&root, "replaced", 0o755);
+    harness.make_dir(&root, "renamed", 0o755);
+    harness.ok(&rename_ops(&root, b"renamed", &root, b"replaced"));
+    assert_eq!(
+        harness.status(&in_dir(&replaced, OP_CREATE, mkdir())),
+        STALE
+    );
+    harness.finish();
+}
+
+/// A file that no name leads to any more, once REMOVE or a RENAME over it took its last, is not
+/// linked again, as the kernel refuses to link an inode without links, which a filesystem may
+/// free. A file that has another name still is
+#[test]
+fn a_file_without_names_is_not_linked() {
+    let mut harness = start(false);
+    harness.start_session();
+    let root = handle_of(ROOT);
+    let link = |file: &[u8], name: &[u8]| {
+        let mut ops = saved_and_current(file, &root);
+        ops.push((OP_LINK, opaque_args(name)));
+        ops
+    };
+    let removed = harness.make_file("removed", 0o644);
+    harness.ok(&remove_ops(&root, b"removed"));
+    let replaced = harness.make_file("replaced", 0o644);
+    harness.make_file("other", 0o644);
+    harness.ok(&rename_ops(&root, b"other", &root, b"replaced"));
+    let counters = harness.counters.clone();
+    let before = counters.name_changes.load(Ordering::SeqCst);
+    for file in [&removed, &replaced] {
+        assert_eq!(harness.status(&link(file, b"back")), NOENT);
+    }
+    let name_changes = counters.name_changes.load(Ordering::SeqCst);
+    assert_eq!(name_changes, before, "the filesystem was asked to link");
+    let file = harness.make_file("file", 0o644);
+    harness.ok(&link(&file, b"second"));
+    harness.ok(&remove_ops(&root, b"file"));
+    harness.ok(&link(&file, b"third"));
+    assert_eq!(harness.lookup(&root, "third"), file);
+    // Linked as what the filesystem answers it is, as where it gave the id to another node
+    *counters.retyped.lock() = Some((node_of(&file), FileType::NamedPipe));
+    harness.ok(&link(&file, b"fourth"));
+    harness.finish();
+}
+
+/// Nor is a directory linked that the filesystem gave a removed file's id to, as the file's
+/// handle now reaches it, even one that the filesystem made itself, unseen by the server: the
+/// filesystem is not asked to link it
+#[test]
+fn a_removed_files_handle_links_no_directory_given_its_id() {
+    let mut harness = start(false);
+    harness.start_session();
+    let counters = harness.counters.clone();
+    counters.reuse_ids.store(true, Ordering::SeqCst);
+    let root = handle_of(ROOT);
+    let file = harness.make_file("file", 0o644);
+    harness.ok(&remove_ops(&root, b"file"));
+    assert_eq!(handle_of(harness.mounted.make_unseen(ROOT, b"made")), file);
+    let mut link = saved_and_current(&file, &root);
+    link.push((OP_LINK, opaque_args(b"link")));
+    assert_eq!(harness.status(&link), PERM);
+    assert_eq!(counters.dir_links.load(Ordering::SeqCst), 0);
     harness.finish();
 }
 
