@@ -4019,14 +4019,14 @@ fn opens_and_locks() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let root = handle_of(ROOT);
-    // An open that creates, written and read through its stateid, then closed. Only POSIX
-    // locks are promised: no confirmation, as in NFSv4.0
+    // An open that creates, written and read through its stateid, then closed. POSIX locks
+    // are promised, and that the file stays open if removed: no confirmation, as in NFSv4.0
     let open = open_args(clientid, b"owner", 3, Some((0, 0o640)), Some(b"file"));
     let (status, body) = harness.compound(&[(OP_PUTFH, opaque_args(&root)), (OP_OPEN, open)]);
     assert_eq!(status, 0);
     let stateid = body[..16].to_vec();
-    // rflags, after the change_info4
-    assert_eq!(body[36..40], 4u32.to_be_bytes());
+    // rflags, after the change_info4: OPEN4_RESULT_LOCKTYPE_POSIX and _PRESERVE_UNLINKED
+    assert_eq!(body[36..40], 12u32.to_be_bytes());
     let file = harness.lookup(&root, "file");
     let data: Vec<u8> = (0..10_000u32).map(|index| index as u8).collect();
     let write = io_args(&stateid, 0, |out| {
@@ -4130,6 +4130,70 @@ fn opens_and_locks() {
     ]);
     let open = open_args(clientid, b"owner", 1, None, Some(b"missing"));
     assert_eq!(harness.open(&root, open).0, NOENT);
+    harness.finish();
+}
+
+/// What OPEN4_RESULT_PRESERVE_UNLINKED promises, for which a client removes a file it has open
+/// rather than rename it to a ".nfs" name: the file is still written and read through its open
+/// until CLOSE releases it
+#[test]
+fn a_file_removed_while_open_stays_open() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let open = open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"file"));
+    let (status, stateid) = harness.open(&root, open);
+    assert_eq!(status, 0);
+    let file = harness.lookup(&root, "file");
+    harness.ok(&remove_ops(&root, b"file"));
+    let write = io_args(&stateid, 0, |out| {
+        out.put_u32(0);
+        out.put_opaque(b"hello");
+    });
+    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    let read = io_args(&stateid, 0, |out| out.put_u32(100));
+    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+    assert_eq!(Reader::new(&body[4..]).opaque(), Ok(&b"hello"[..]));
+    // Opened again by its handle (CLAIM_FH): which gets the open it has, and no other handle
+    let mut reopen = saved_and_current(&root, &file);
+    reopen.push((OP_OPEN, open_args(clientid, b"owner", 1, None, None)));
+    assert_eq!(harness.ok(&reopen)[4..16], stateid[4..]);
+    assert_eq!(harness.counters.open.load(Ordering::SeqCst), 1);
+    harness.ok(&[
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_CLOSE, close_args(&stateid)),
+    ]);
+    harness.finish();
+}
+
+/// Reads and writes through an open of a file that the filesystem has since answered is a
+/// directory fail as without an open, and reach nothing. Not with NFS4ERR_BAD_STATEID, which
+/// would have the client recover its state
+#[test]
+fn an_open_reads_and_writes_nothing_once_its_node_is_a_directory() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let open = open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"file"));
+    let (status, stateid) = harness.open(&root, open);
+    assert_eq!(status, 0);
+    let file = harness.lookup(&root, "file");
+    let on = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let lock = lock_args(&stateid, clientid, b"locker", 0, 1);
+    let lock_stateid = harness.ok(&on(OP_LOCK, lock))[..16].to_vec();
+    *harness.counters.retyped.lock() = Some((node_of(&file), FileType::Directory));
+    assert_eq!(harness.attrs(&file, &[FATTR4_TYPE]), NF4DIR.to_be_bytes());
+    let write = io_args(&stateid, 0, |out| {
+        out.put_u32(0);
+        out.put_opaque(b"data");
+    });
+    // Through the lock taken through the open, as the client sends what a lock holder reads
+    let read = io_args(&lock_stateid, 0, |out| out.put_u32(100));
+    assert_eq!(harness.status(&on(OP_WRITE, write)), ISDIR);
+    assert_eq!(harness.status(&on(OP_READ, read)), ISDIR);
+    assert_eq!(harness.counters.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.counters.reads.load(Ordering::SeqCst), 0);
+    harness.ok(&on(OP_CLOSE, close_args(&stateid)));
     harness.finish();
 }
 

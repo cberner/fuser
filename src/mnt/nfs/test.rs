@@ -226,7 +226,8 @@ pub(crate) struct Counters {
     /// And the directory handles
     pub(crate) open_dirs_when_destroyed: AtomicU64,
     /// Whether the id of a node removed goes to the next node made, the last removed first, as
-    /// by a filesystem that frees ids as it removes nodes rather than once they are forgotten
+    /// by a filesystem that frees ids as it removes nodes rather than once they are forgotten.
+    /// Tests remove a file so only once its handles are released, as the module docs ask
     pub(crate) reuse_ids: AtomicBool,
     /// A node, and the type it has once its attributes are next asked for or changed, as when
     /// another program replaces a passthrough's file with one of another type, which the
