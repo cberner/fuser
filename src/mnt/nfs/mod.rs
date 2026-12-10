@@ -80,7 +80,13 @@
 //! attributes. What was checked of an entry thus still holds when the filesystem is asked to
 //! change it. A filesystem that orders these itself asks at INIT for
 //! `InitFlags::FUSE_NODE_RWLOCK`, as with macFUSE: all but changes of entries then reach it as
-//! they come, those ordered on their directories, and on a directory they rename or remove.
+//! they come, those ordered on their directories, and on a directory they rename or remove. A
+//! filesystem whose names match whatever their case, as a passthrough's over a default APFS volume
+//! do, asks at INIT for `InitFlags::FUSE_CASE_INSENSITIVE`, as with macFUSE: the client is told
+//! that it is case-insensitive, and a rename between two names of one node, as one that changes
+//! only the case of a name, reaches it as from macOS's kernel, which leaves the filesystem to tell
+//! that from a rename between hard links. Any other filesystem is presented as case-sensitive, and
+//! such a rename does nothing, as POSIX has it.
 //! What NFS, or this server, does not carry is lost:
 //! - Supplementary groups: a FUSE request names one group.
 //! - `MountOption::DefaultPermissions`: nothing checks file modes but the filesystem, so it
