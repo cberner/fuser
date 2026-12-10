@@ -72,6 +72,7 @@ use session::SlotGuard;
 use session::TakenSlot;
 use session::UNPLACED;
 use session::request_digest;
+use open::Open;
 use state::State;
 
 /// What clients are told the lease lasts, in seconds. A client renews it twice in that time,
@@ -160,6 +161,11 @@ struct Context {
     /// The opens OPEN made, which are ended should the client give the call up: it never
     /// learns of them, so would never close them
     new_opens: Vec<u64>,
+    /// The opens CLOSE ended, whose handles are released once the COMPOUND is done, as under
+    /// knfsd the current filehandle holds its file: macOS's client asks for a file's
+    /// attributes after CLOSE, which a filesystem that frees a removed file as it is released
+    /// would answer with ENOENT
+    closed: Vec<Open>,
 }
 
 impl Context {
@@ -404,6 +410,7 @@ impl Nfs4 {
                 results.put_u32(0);
             }
         }
+        drop(std::mem::take(&mut context.closed));
         let (status, elapsed) = (status.0, started.elapsed());
         if elapsed > SLOW_CALL {
             warn!("NFSv4 COMPOUND {ops:?} took {elapsed:?}: status {status}");
