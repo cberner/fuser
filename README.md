@@ -108,11 +108,10 @@ Unix-domain socket that only the user running it can reach, and mounts it with m
 `mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
 As with FUSE, a file's writes, syncs, attribute changes, renames, links and removals reach the
 filesystem one at a time, unless it asks for `InitFlags::FUSE_NODE_RWLOCK`, and a directory is
-listed through one `opendir`, whose handle is released once the directory is removed, or, should a
-listing open it then or after, once unused for a minute. A listing is read on through a new one,
-though, once the client has not read it for a minute, or once 64 other listings read more
-recently are kept: `readdir` offsets should hold from one open to the next, and may be asked for
-again.
+listed through one `opendir`, whose handle is released once the directory is removed. A listing is
+read on through a new one, though, once the client has not read it for a minute, or once 64 other
+listings read more recently are kept: `readdir` offsets should hold from one open to the next, and
+may be asked for again.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
 carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
 notifications only invalidate what the client cached, within a second. As with FUSE, a request

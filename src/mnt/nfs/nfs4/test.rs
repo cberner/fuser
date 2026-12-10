@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use super::super::fuse::Fuse;
 use super::super::fuse::ROOT;
+use super::super::fuse::S_IFDIR;
+use super::super::fuse::S_IFIFO;
 use super::super::fuse::S_IFREG;
 use super::super::rpc;
 use super::super::socket_dir::SocketDir;
@@ -2351,6 +2353,238 @@ fn a_handle_whose_file_has_gone_is_stale() {
     let open = open_args(clientid, b"owner", 1, None, Some(b"missing"));
     assert_eq!(harness.open(&root, open).0, NOENT);
     harness.finish();
+}
+
+/// A directory removed through the server is asked nothing more of its entries, as the kernel
+/// marks it dead: its handle is stale. So a client that still holds it, as for a shell left in
+/// the directory, makes no entry that no name leads to, nor moves a file there
+#[test]
+fn a_removed_directorys_handle_is_stale() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let file = harness.make_file("file", 0o644);
+    let dir = harness.make_dir(&root, "dir", 0o755);
+    harness.ok(&remove_ops(&root, b"dir"));
+    let in_dir = |op, args| [(OP_PUTFH, opaque_args(&dir)), (op, args)];
+    let mkdir = || create_args(NF4DIR, &[], b"x", None);
+    let readdir = readdir_args(0, 4096, &[FATTR4_TYPE]);
+    assert_eq!(harness.status(&in_dir(OP_LOOKUP, opaque_args(b"x"))), STALE);
+    assert_eq!(harness.status(&in_dir(OP_CREATE, mkdir())), STALE);
+    assert_eq!(harness.status(&in_dir(OP_READDIR, readdir)), STALE);
+    assert_eq!(harness.status(&remove_ops(&dir, b"x")), STALE);
+    assert_eq!(harness.status(&rename_ops(&dir, b"x", &root, b"y")), STALE);
+    assert_eq!(
+        harness.status(&rename_ops(&root, b"file", &dir, b"file")),
+        STALE
+    );
+    let mut link = saved_and_current(&file, &dir);
+    link.push((OP_LINK, opaque_args(b"x")));
+    assert_eq!(harness.status(&link), STALE);
+    for create in [None, Some((0, 0o644))] {
+        let open = open_args(clientid, b"owner", 1, create, Some(b"x"));
+        assert_eq!(harness.status(&in_dir(OP_OPEN, open)), STALE);
+    }
+    assert_eq!(harness.lookup(&root, "file"), file);
+    // Its attributes are still asked for, and its parent known, as through the kernel
+    harness.ok(&in_dir(OP_GETATTR, bitmap_of(&[FATTR4_TYPE])));
+    assert_eq!(harness.parent(&dir), root);
+    // Likewise a directory that a rename replaced
+    let replaced = harness.make_dir(&root, "replaced", 0o755);
+    harness.make_dir(&root, "renamed", 0o755);
+    harness.ok(&rename_ops(&root, b"renamed", &root, b"replaced"));
+    let create = [(OP_PUTFH, opaque_args(&replaced)), (OP_CREATE, mkdir())];
+    assert_eq!(harness.status(&create), STALE);
+    harness.finish();
+}
+
+/// A file that no name leads to any more, once REMOVE or a RENAME over it took its last, is not
+/// linked again, as the kernel refuses to link an inode without links, which a filesystem may
+/// free. A file that has another name still is
+#[test]
+fn a_file_without_names_is_not_linked() {
+    let mut harness = start(false);
+    harness.start_session();
+    let root = handle_of(ROOT);
+    let link = |file: &[u8], name: &[u8]| {
+        let mut ops = saved_and_current(file, &root);
+        ops.push((OP_LINK, opaque_args(name)));
+        ops
+    };
+    let removed = harness.make_file("removed", 0o644);
+    harness.ok(&remove_ops(&root, b"removed"));
+    let replaced = harness.make_file("replaced", 0o644);
+    harness.make_file("other", 0o644);
+    harness.ok(&rename_ops(&root, b"other", &root, b"replaced"));
+    let counters = harness.counters.clone();
+    let before = counters.name_changes.load(Ordering::SeqCst);
+    for file in [&removed, &replaced] {
+        assert_eq!(harness.status(&link(file, b"back")), NOENT);
+    }
+    let name_changes = counters.name_changes.load(Ordering::SeqCst);
+    assert_eq!(name_changes, before, "the filesystem was asked to link");
+    let file = harness.make_file("file", 0o644);
+    harness.ok(&link(&file, b"second"));
+    harness.ok(&remove_ops(&root, b"file"));
+    harness.ok(&link(&file, b"third"));
+    assert_eq!(harness.lookup(&root, "third"), file);
+    harness.finish();
+}
+
+/// Nor is a directory linked that the filesystem gave a removed file's id to, as the file's
+/// handle now reaches it, even one that the filesystem made itself, unseen by the server: the
+/// filesystem is not asked to link it. A node of another type given the id is linked as such
+#[test]
+fn a_removed_files_handle_links_no_directory_given_its_id() {
+    for (mode, status) in [(S_IFDIR | 0o755, PERM), (S_IFIFO | 0o644, 0)] {
+        let mut harness = start(false);
+        harness.start_session();
+        let counters = harness.counters.clone();
+        counters.reuse_ids.store(true, Ordering::SeqCst);
+        let root = handle_of(ROOT);
+        let file = harness.make_file("file", 0o644);
+        harness.ok(&remove_ops(&root, b"file"));
+        let made = harness.mounted.make_unseen(ROOT, b"made", mode);
+        assert_eq!(handle_of(made), file, "{mode:o}");
+        let before = counters.name_changes.load(Ordering::SeqCst);
+        let mut link = saved_and_current(&file, &root);
+        link.push((OP_LINK, opaque_args(b"link")));
+        assert_eq!(harness.status(&link), status, "{mode:o}");
+        let links = counters.name_changes.load(Ordering::SeqCst) - before;
+        assert_eq!(links, u64::from(status == 0), "{mode:o}");
+        assert_eq!(counters.dir_links.load(Ordering::SeqCst), 0, "{mode:o}");
+        if status == 0 {
+            assert_eq!(harness.lookup(&root, "link"), file, "{mode:o}");
+        } else {
+            let lookup = [
+                (OP_PUTFH, opaque_args(&root)),
+                (OP_LOOKUP, opaque_args(b"link")),
+            ];
+            assert_eq!(harness.status(&lookup), NOENT, "{mode:o}");
+        }
+        harness.finish();
+    }
+}
+
+/// A directory made, and listed, as a REMOVE of another directory waits for the filesystem's
+/// answer, which already removed that one and gave the new one its id: a READDIR of the new
+/// directory, begun once it was made, reads it, though it waits for the REMOVE's lock of the id
+/// and the removal is noted before it reads, as does one begun after
+#[test]
+fn a_new_directory_given_a_removed_ones_id_as_the_removal_is_answered_is_listed() {
+    let mut harness = start(false);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let root = handle_of(ROOT);
+    let counters = harness.counters.clone();
+    counters.reuse_ids.store(true, Ordering::SeqCst);
+    let other = harness.make_dir(&root, "other", 0o755);
+    let dir = harness.make_dir(&root, "dir", 0o755);
+    counters.hold_rmdirs.store(true, Ordering::SeqCst);
+    let mut remove = vec![harness.next_sequence(false)];
+    remove.extend(remove_ops(&root, b"dir"));
+    let removing = harness.send_from_thread(&remove);
+    counters.wait_for_held_rmdirs(1);
+    counters.hold_rmdirs.store(false, Ordering::SeqCst);
+    // On another slot, as the REMOVE holds the first
+    let create = vec![
+        sequence_on(&session, 1, 1),
+        (OP_PUTFH, opaque_args(&other)),
+        (OP_CREATE, create_args(NF4DIR, &[], b"made", Some(0o755))),
+        (OP_GETFH, Vec::new()),
+    ];
+    let (status, body) = compound_result(&create, &harness.compound_raw(1, &create));
+    assert_eq!(status, 0);
+    let made = Reader::new(&body).opaque().unwrap().to_vec();
+    assert_eq!(made, dir);
+    let readdir = |sequence| {
+        vec![
+            sequence_on(&session, 1, sequence),
+            (OP_PUTFH, opaque_args(&made)),
+            (OP_READDIR, readdir_args(0, 4096, &[FATTR4_TYPE])),
+        ]
+    };
+    let first = readdir(2);
+    let listing = harness.send_from_thread(&first);
+    wait_until("the READDIR waits for the REMOVE", || {
+        harness.fuse.lock_waiters() == 1
+    });
+    counters.answer_held_rmdirs();
+    assert_eq!(compound_result(&remove, &removing.join().unwrap()).0, 0);
+    assert_eq!(compound_result(&first, &listing.join().unwrap()).0, 0);
+    let again = readdir(3);
+    let relisted = harness.compound_raw(1, &again);
+    assert_eq!(compound_result(&again, &relisted).0, 0);
+    harness.finish();
+}
+
+/// A directory that another program made in a passthrough's backing filesystem, given the id of
+/// a directory that a REMOVE removes, and looked up as the REMOVE waits for the filesystem's
+/// answer: the handle that the LOOKUP answers is the new directory's, whether the LOOKUP's
+/// answer is noted before the removal is or after, and READDIR and CREATE in it go ahead
+#[test]
+fn a_directory_looked_up_elsewhere_as_one_with_its_id_is_removed_is_the_new_one() {
+    for noted_first in [true, false] {
+        let mut harness = start(false);
+        harness.start_session();
+        let session = harness.session.unwrap();
+        let root = handle_of(ROOT);
+        let counters = harness.counters.clone();
+        counters.reuse_ids.store(true, Ordering::SeqCst);
+        let other = harness.make_dir(&root, "other", 0o755);
+        let dir = harness.make_dir(&root, "dir", 0o755);
+        counters.hold_rmdirs.store(true, Ordering::SeqCst);
+        let mut remove = vec![harness.next_sequence(false)];
+        remove.extend(remove_ops(&root, b"dir"));
+        let removing = harness.send_from_thread(&remove);
+        counters.wait_for_held_rmdirs(1);
+        counters.hold_rmdirs.store(false, Ordering::SeqCst);
+        let made = harness
+            .mounted
+            .make_unseen(node_of(&other), b"made", S_IFDIR | 0o755);
+        assert_eq!(handle_of(made), dir);
+        // On another slot, as the REMOVE holds the first
+        *counters.held_name.lock() = Some("made".into());
+        let lookup = vec![
+            sequence_on(&session, 1, 1),
+            (OP_PUTFH, opaque_args(&other)),
+            (OP_LOOKUP, opaque_args(b"made")),
+            (OP_GETFH, Vec::new()),
+        ];
+        let looking = harness.send_from_thread(&lookup);
+        counters.wait_for_held_lookup();
+        let (looked, removed) = if noted_first {
+            counters.answer_held_lookup();
+            let looked = looking.join().unwrap();
+            counters.answer_held_rmdirs();
+            (looked, removing.join().unwrap())
+        } else {
+            counters.answer_held_rmdirs();
+            let removed = removing.join().unwrap();
+            counters.answer_held_lookup();
+            (looking.join().unwrap(), removed)
+        };
+        assert_eq!(compound_result(&remove, &removed).0, 0, "{noted_first}");
+        let (status, body) = compound_result(&lookup, &looked);
+        assert_eq!(status, 0, "{noted_first}");
+        let found = Reader::new(&body).opaque().unwrap().to_vec();
+        assert_eq!(found, dir, "{noted_first}");
+        let readdir = vec![
+            sequence_on(&session, 1, 2),
+            (OP_PUTFH, opaque_args(&found)),
+            (OP_READDIR, readdir_args(0, 4096, &[FATTR4_TYPE])),
+        ];
+        let listed = harness.compound_raw(1, &readdir);
+        assert_eq!(compound_result(&readdir, &listed).0, 0, "{noted_first}");
+        let create = vec![
+            sequence_on(&session, 1, 3),
+            (OP_PUTFH, opaque_args(&found)),
+            (OP_CREATE, create_args(NF4DIR, &[], b"sub", Some(0o755))),
+        ];
+        let created = harness.compound_raw(1, &create);
+        assert_eq!(compound_result(&create, &created).0, 0, "{noted_first}");
+        harness.finish();
+    }
 }
 
 #[test]
