@@ -719,7 +719,9 @@ pub trait Filesystem: Send + Sync + 'static {
     ///   called again a little later, waiting longer each time up to a second, for as long as
     ///   the request is unanswered.
     /// - `Err(ENOSYS)`, as the default does, if requests cannot be interrupted: this is not
-    ///   called again, and the kernel sends no more interrupts.
+    ///   called again, and the kernel sends no more interrupts. Until this has answered
+    ///   otherwise, calls do not overlap, so that none comes after `ENOSYS`: an interrupt that
+    ///   comes during a call waits for it on a thread of fuser's own.
     ///
     /// Other errors are ignored. This may be called on a thread of fuser's own rather than a
     /// session thread, and while [`destroy`](Self::destroy) waits for the requests being
