@@ -85,6 +85,14 @@ pub(crate) struct InFlight {
     idle: Condvar,
     /// The filesystem answered an interrupt `ENOSYS`, and is not asked again
     unsupported: AtomicBool,
+    /// The filesystem answered an interrupt otherwise, and is asked without waiting for others
+    supported: AtomicBool,
+    /// Held while the filesystem is asked, until it has answered an interrupt otherwise than
+    /// `ENOSYS`: see `wait_to_ask`
+    asking: Mutex<()>,
+    /// How many threads wait for it
+    #[cfg(test)]
+    waiting_to_ask: AtomicUsize,
     /// The kernel took an `ENOSYS` answer, and sends no more interrupts: nothing is tracked
     off: AtomicBool,
 }
@@ -117,6 +125,9 @@ struct Interrupt {
     again_at: Option<Instant>,
     /// How long the wait after the next `EAGAIN` is
     again_after: Duration,
+    /// When it is next passed on as an event loop left it to be, if it is to be: see
+    /// `InFlight::later`
+    left_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -196,6 +207,10 @@ impl InFlight {
             wake: Condvar::new(),
             idle: Condvar::new(),
             unsupported: AtomicBool::new(false),
+            supported: AtomicBool::new(false),
+            asking: Mutex::new(()),
+            #[cfg(test)]
+            waiting_to_ask: AtomicUsize::new(0),
             off: AtomicBool::new(false),
         }
     }
@@ -300,8 +315,10 @@ impl InFlight {
     }
 
     /// The filesystem took the interrupt of `target`, or answered it with an error other than
-    /// `EAGAIN` and `ENOSYS`: it is not passed on again
+    /// `EAGAIN` and `ENOSYS`: it is not passed on again as one answered `EAGAIN` is. One that an
+    /// event loop left to be passed on meanwhile still is: see `later`
     pub(crate) fn taken(&self, index: usize, target: u64) {
+        self.supported.store(true, Ordering::Relaxed);
         let mut map = self.loops[index].requests.lock();
         if let Some(Some(interrupt)) = map.get_mut(&target) {
             interrupt.again_at = None;
@@ -311,6 +328,7 @@ impl InFlight {
     /// The filesystem answered the interrupt of `target` `EAGAIN`: it is passed on again later,
     /// if the request is still unanswered then
     pub(crate) fn eagain(&self, index: usize, target: u64) -> Again {
+        self.supported.store(true, Ordering::Relaxed);
         let mut map = self.loops[index].requests.lock();
         self.again(index, &mut map, target)
     }
@@ -322,6 +340,70 @@ impl InFlight {
         let requests = &self.loops[index];
         let tracked = requests.requests.lock().contains_key(&target);
         tracked.then(|| requests.sender.clone())
+    }
+
+    /// Before the filesystem is asked to interrupt a request: until it has answered an interrupt
+    /// otherwise than `ENOSYS`, it is asked one at a time, while what this returns is held, so
+    /// that once it answered that, a thread that was about to ask it as it did asks it nothing.
+    /// Several threads may pass on the same interrupt at once: the one that read it, the one
+    /// whose request's handler returned meanwhile (see `returned`), and the thread that passes
+    /// interrupts on again. Only that thread waits for its turn: see `try_to_ask`
+    fn wait_to_ask(&self) -> Option<MutexGuard<'_, ()>> {
+        if self.supported.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(test)]
+        self.waiting_to_ask.fetch_add(1, Ordering::Relaxed);
+        let asking = self.asking.lock();
+        #[cfg(test)]
+        self.waiting_to_ask.fetch_sub(1, Ordering::Relaxed);
+        Some(asking)
+    }
+
+    /// As `wait_to_ask`, but for an event loop, which does not wait while another thread asks
+    /// the filesystem: see `pass_on`
+    fn try_to_ask(&self) -> Turn<'_> {
+        if self.supported.load(Ordering::Relaxed) {
+            return Turn::Now(None);
+        }
+        match self.asking.try_lock() {
+            Some(asking) => Turn::Now(Some(asking)),
+            None => Turn::Later,
+        }
+    }
+
+    /// The interrupt of `target`, of the event loop `index`, is to be passed on by the thread
+    /// that passes interrupts on again, as another thread is asking the filesystem: at once,
+    /// once its turn comes, whatever the call before answers, as that may have been made before
+    /// the request's handler recorded the request. Says whether that thread has to be started
+    fn later(&self, index: usize, target: u64) -> Again {
+        let mut map = self.loops[index].requests.lock();
+        let mut retry = self.retry.lock();
+        if retry.ended {
+            return Again::Scheduled;
+        }
+        let Some(Some(interrupt)) = map.get_mut(&target) else {
+            return Again::Scheduled;
+        };
+        // One left already is passed on after this too, as the thread checks what is due only
+        // once its turn has come
+        if interrupt.left_at.is_none() {
+            let at = Instant::now();
+            interrupt.left_at = Some(at);
+            retry.due.push(Reverse((at, index, target)));
+        }
+        // As in `again`
+        if retry.retrying {
+            self.wake.notify_one();
+            return Again::Scheduled;
+        }
+        retry.retrying = true;
+        Again::StartThread
+    }
+
+    /// Whether the filesystem is asked to interrupt requests: not once it answered `ENOSYS`
+    fn asks(&self) -> bool {
+        !self.unsupported.load(Ordering::Relaxed) && !self.off.load(Ordering::Relaxed)
     }
 
     /// The kernel took an `ENOSYS` answer, and sends no more interrupts: nothing is tracked
@@ -379,10 +461,11 @@ impl InFlight {
         Again::StartThread
     }
 
-    /// Waits for the next interrupt that is due to be passed on again, which the caller then
-    /// does. None once there has been none for a while, or the session has ended, when the
+    /// Waits for the next interrupt that is due to be passed on again, and says when it was due,
+    /// for the caller to pass it on, unless `LoopRequests::due` says otherwise once its turn has
+    /// come. None once there has been none for a while, or the session has ended, when the
     /// thread that waits ends
-    fn next_due(&self) -> Option<(usize, RequestId, fuse_in_header)> {
+    fn next_due(&self) -> Option<(usize, RequestId, Instant)> {
         let mut retry = self.retry.lock();
         retry.passing_on = false;
         self.idle.notify_all();
@@ -409,13 +492,7 @@ impl InFlight {
             }
             // Before the lock is let go of, so that end() waits for it
             retry.passing_on = true;
-            // Unless it was answered, or its interrupt taken, meanwhile
-            let due = MutexGuard::unlocked(&mut retry, || self.loops[index].due(target, at));
-            if let Some(interrupt) = due {
-                return Some((index, RequestId(target), interrupt));
-            }
-            retry.passing_on = false;
-            self.idle.notify_all();
+            return Some((index, RequestId(target), at));
         }
     }
 
@@ -504,14 +581,19 @@ impl LoopRequests {
         }
     }
 
-    /// The interrupt of `target`, if it is still the one to pass on again `at` then
+    /// The interrupt of `target`, if it is still the one to pass on again `at` then: not once
+    /// the request was answered, nor, unless an event loop left it to be (see `InFlight::later`),
+    /// once the filesystem took its interrupt
     fn due(&self, target: u64, at: Instant) -> Option<fuse_in_header> {
         let mut map = self.requests.lock();
         let interrupt = map.get_mut(&target)?.as_mut()?;
-        if interrupt.again_at != Some(at) {
+        if interrupt.again_at == Some(at) {
+            interrupt.again_at = None;
+        } else if interrupt.left_at == Some(at) {
+            interrupt.left_at = None;
+        } else {
             return None;
         }
-        interrupt.again_at = None;
         Some(interrupt.header.clone())
     }
 }
@@ -528,6 +610,7 @@ impl Interrupt {
             header,
             again_at: None,
             again_after: AGAIN_FIRST,
+            left_at: None,
         })
     }
 }
@@ -549,9 +632,23 @@ pub(crate) enum Again {
     StartThread,
 }
 
+/// Whether an event loop asks the filesystem to interrupt a request now: see
+/// `InFlight::try_to_ask`
+enum Turn<'a> {
+    /// It does, holding this meanwhile, if anything
+    Now(Option<MutexGuard<'a, ()>>),
+    /// Another thread is asking the filesystem: the thread that passes interrupts on again does
+    /// once it has its turn
+    Later,
+}
+
 /// Passes the interrupt `interrupt` of `target`, a request of the event loop `index`, to the
 /// filesystem, and does as it says: an interrupt answered `EAGAIN` is passed on again later, and
-/// `ENOSYS` is answered to the kernel
+/// `ENOSYS` is answered to the kernel. Not once the filesystem answered `ENOSYS`, though: see
+/// `InFlight::wait_to_ask`. Should another thread be asking the filesystem before it has
+/// answered otherwise, the interrupt is left to the thread that passes interrupts on again: an
+/// event loop reads on rather than wait, as the other call may wait for a request that it
+/// would read
 pub(crate) fn pass_on<FS: Filesystem>(
     in_flight: &Arc<InFlight>,
     filesystem: &Arc<FilesystemHolder<FS>>,
@@ -567,6 +664,54 @@ pub(crate) fn pass_on<FS: Filesystem>(
     let Some(fs) = &filesystem.fs else {
         return;
     };
+    let _asking = match in_flight.try_to_ask() {
+        Turn::Now(asking) => asking,
+        Turn::Later => {
+            if in_flight.later(index, target.0) == Again::StartThread {
+                start_thread(in_flight, filesystem);
+            }
+            return;
+        }
+    };
+    ask(in_flight, filesystem, fs, index, interrupt, target);
+}
+
+/// Passes on the interrupt of `target`, a request of the event loop `index`, that was due to be
+/// passed on again `at`, as `pass_on` does, but waiting for its turn, and only if it is still
+/// due then (see `LoopRequests::due`): not once the request was answered, as another may have
+/// been given its unique since
+fn pass_on_due<FS: Filesystem>(
+    in_flight: &Arc<InFlight>,
+    filesystem: &Arc<FilesystemHolder<FS>>,
+    index: usize,
+    target: RequestId,
+    at: Instant,
+) {
+    let Some(_interrupting) = filesystem.begin_interrupt() else {
+        return;
+    };
+    let Some(fs) = &filesystem.fs else {
+        return;
+    };
+    let _asking = in_flight.wait_to_ask();
+    let Some(interrupt) = in_flight.loops[index].due(target.0, at) else {
+        return;
+    };
+    ask(in_flight, filesystem, fs, index, &interrupt, target);
+}
+
+/// Asks the filesystem to interrupt `target`, unless it answered `ENOSYS`, and does as it says
+fn ask<FS: Filesystem>(
+    in_flight: &Arc<InFlight>,
+    filesystem: &Arc<FilesystemHolder<FS>>,
+    fs: &FS,
+    index: usize,
+    interrupt: &fuse_in_header,
+    target: RequestId,
+) {
+    if !in_flight.asks() {
+        return;
+    }
     match fs.interrupt(Request::ref_cast(interrupt), target) {
         Ok(()) => in_flight.taken(index, target.0),
         Err(Errno::EAGAIN) => {
@@ -622,7 +767,8 @@ pub(crate) fn start_thread<FS: Filesystem>(
             }
         });
     if let Err(err) = spawned {
-        // The interrupts are then not passed on again: their requests run on
+        // Those due, any that an event loop left to it included, are then passed on only by the
+        // thread that the next one due starts: their requests run on meanwhile
         error!("Failed to start a thread to pass interrupts on: {err}");
         in_flight.no_thread();
     }
@@ -642,14 +788,14 @@ fn pass_on_when_due<FS: Filesystem>(
         }
     }
     let _stopping = Stopping(in_flight);
-    while let Some((index, target, interrupt)) = in_flight.next_due() {
+    while let Some((index, target, at)) = in_flight.next_due() {
         let Some(filesystem) = filesystem.upgrade() else {
             in_flight.no_thread();
             return;
         };
         // One that the filesystem panics on leaves the others to pass on
         let passed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            pass_on(in_flight, &filesystem, index, &interrupt, target);
+            pass_on_due(in_flight, &filesystem, index, target, at);
         }));
         if passed.is_err() {
             error!("Filesystem::interrupt() panicked on {target:?}");
@@ -668,6 +814,7 @@ mod test {
     use std::time::Duration;
     use std::time::Instant;
 
+    use parking_lot::Condvar;
     use parking_lot::Mutex;
 
     use super::AGAIN_FIRST;
@@ -911,6 +1058,237 @@ mod test {
             in_flight.interrupted(&interrupt(8), 8, &read_interrupt),
             Interrupted::Unsupported(_)
         ));
+    }
+
+    /// Waits until `done`, failing with `what` should that take more than 10 seconds
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Answers each interrupt as `answer` says, by how many it was asked before, once let go
+    /// of where `held` says so
+    struct AnsweringFs {
+        answer: fn(u64) -> Result<(), Errno>,
+        held: fn(u64) -> bool,
+        calls: AtomicU64,
+        go: Mutex<bool>,
+        gone: Condvar,
+    }
+
+    impl AnsweringFs {
+        fn new(answer: fn(u64) -> Result<(), Errno>, held: fn(u64) -> bool) -> Self {
+            Self {
+                answer,
+                held,
+                calls: AtomicU64::new(0),
+                go: Mutex::new(false),
+                gone: Condvar::new(),
+            }
+        }
+
+        fn calls(&self) -> u64 {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn let_go(&self) {
+            *self.go.lock() = true;
+            self.gone.notify_all();
+        }
+    }
+
+    /// Lets the filesystem's calls go once dropped, as when a test fails, so that the threads
+    /// in them end before the scope they were spawned in joins them, which would otherwise wait
+    /// for good
+    struct LetGo<'a>(&'a AnsweringFs);
+
+    impl Drop for LetGo<'_> {
+        fn drop(&mut self) {
+            self.0.let_go();
+        }
+    }
+
+    impl Filesystem for AnsweringFs {
+        fn interrupt(&self, _req: &Request, _unique: RequestId) -> Result<(), Errno> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if (self.held)(call) {
+                let mut go = self.go.lock();
+                while !*go {
+                    self.gone.wait(&mut go);
+                }
+            }
+            (self.answer)(call)
+        }
+    }
+
+    /// Requests 6 and 8, of event loops 0 and 1, both interrupted, on an `AnsweringFs`
+    fn interrupting(
+        answer: fn(u64) -> Result<(), Errno>,
+        held: fn(u64) -> bool,
+    ) -> (Arc<FilesystemHolder<AnsweringFs>>, Arc<InFlight>) {
+        let filesystem = Arc::new(FilesystemHolder::new(AnsweringFs::new(answer, held)));
+        let sender = sender();
+        let in_flight = Arc::new(InFlight::new([sender.clone(), sender.clone()]));
+        for (index, target) in [(0, 6), (1, 8)] {
+            in_flight.begin(index, target);
+            in_flight.interrupted(&interrupt(target), target, &sender);
+        }
+        (filesystem, in_flight)
+    }
+
+    fn pass_on(
+        in_flight: &Arc<InFlight>,
+        filesystem: &Arc<FilesystemHolder<AnsweringFs>>,
+        index: usize,
+        target: u64,
+    ) {
+        super::pass_on(
+            in_flight,
+            filesystem,
+            index,
+            &interrupt(target),
+            RequestId(target),
+        );
+    }
+
+    /// Waits for the thread that passes interrupts on again to be done with them
+    fn passed_on(in_flight: &InFlight) {
+        wait_until("the thread is done with it", || {
+            let retry = in_flight.retry.lock();
+            !retry.passing_on && retry.due.is_empty()
+        });
+    }
+
+    /// Not even by the event loop whose request's handler returned as the interrupt was passed
+    /// on, nor once its turn comes, nor by another that took an interrupt to pass on before the
+    /// answer, though no kernel took the `ENOSYS` answer
+    #[test]
+    fn a_filesystem_that_answered_enosys_is_not_asked_again() {
+        let (filesystem, in_flight) = &interrupting(|_| Err(Errno::ENOSYS), |call| call == 0);
+        let fs = filesystem.fs.as_ref().unwrap();
+        let returned = in_flight.returned(0, 6).unwrap();
+        std::thread::scope(|scope| {
+            let _let_go = LetGo(fs);
+            let read = scope.spawn(|| pass_on(in_flight, filesystem, 0, 6));
+            wait_until("the filesystem is asked", || fs.calls() == 1);
+            let again = scope.spawn(|| {
+                super::pass_on(in_flight, filesystem, 0, &returned, RequestId(6));
+            });
+            wait_until("the event loop reads on", || again.is_finished());
+            wait_until("the thread waits for its turn", || {
+                in_flight.waiting_to_ask.load(Ordering::SeqCst) == 1
+            });
+            fs.let_go();
+            read.join().unwrap();
+        });
+        passed_on(in_flight);
+        assert_eq!(fs.calls(), 1);
+        assert!(in_flight.unsupported.load(Ordering::SeqCst));
+        assert!(!in_flight.off.load(Ordering::SeqCst));
+        pass_on(in_flight, filesystem, 1, 8);
+        assert_eq!(fs.calls(), 1);
+    }
+
+    /// An interrupt that an event loop left to the thread that passes interrupts on again is
+    /// passed on once the call before has returned, whatever that answered
+    #[test]
+    fn an_interrupt_left_for_later_is_passed_on_whatever_the_call_before_answers() {
+        let (filesystem, in_flight) = &interrupting(|_| Ok(()), |call| call == 0);
+        let fs = filesystem.fs.as_ref().unwrap();
+        std::thread::scope(|scope| {
+            let _let_go = LetGo(fs);
+            let held = scope.spawn(|| pass_on(in_flight, filesystem, 0, 6));
+            wait_until("the filesystem is asked", || fs.calls() == 1);
+            // On threads of their own, so that the test fails, rather than hangs, should an
+            // event loop wait
+            let other = scope.spawn(|| pass_on(in_flight, filesystem, 1, 8));
+            wait_until("the other event loop reads on", || other.is_finished());
+            wait_until("the thread waits for its turn", || {
+                in_flight.waiting_to_ask.load(Ordering::SeqCst) == 1
+            });
+            // As the handler of 6 returns meanwhile, 6 unanswered
+            let returned = in_flight.returned(0, 6).unwrap();
+            let again = scope.spawn(move || {
+                super::pass_on(in_flight, filesystem, 0, &returned, RequestId(6));
+            });
+            wait_until("the event loop reads on", || again.is_finished());
+            fs.let_go();
+            held.join().unwrap();
+        });
+        // 8, and 6 again, though the call before answered that the filesystem took it
+        wait_until("both are passed on", || fs.calls() == 3);
+    }
+
+    /// Only if it is still due once its turn has come: not that of a request answered while it
+    /// waited, though a new request has its unique
+    #[test]
+    fn an_interrupt_left_for_later_is_not_passed_on_once_its_request_is_answered() {
+        let (filesystem, in_flight) = &interrupting(|_| Ok(()), |call| call == 0);
+        let fs = filesystem.fs.as_ref().unwrap();
+        std::thread::scope(|scope| {
+            let _let_go = LetGo(fs);
+            let held = scope.spawn(|| pass_on(in_flight, filesystem, 0, 6));
+            wait_until("the filesystem is asked", || fs.calls() == 1);
+            let other = scope.spawn(|| pass_on(in_flight, filesystem, 1, 8));
+            wait_until("the other event loop reads on", || other.is_finished());
+            wait_until("the thread waits for its turn", || {
+                in_flight.waiting_to_ask.load(Ordering::SeqCst) == 1
+            });
+            in_flight.loops[1].answered(8);
+            in_flight.begin(1, 8);
+            fs.let_go();
+            held.join().unwrap();
+        });
+        passed_on(in_flight);
+        assert_eq!(fs.calls(), 1);
+    }
+
+    /// An event loop does not ask the filesystem during a call of the thread that passes
+    /// interrupts on again either, as for an interrupt that came before its request was tracked
+    #[test]
+    fn an_event_loop_does_not_ask_the_filesystem_during_a_call_of_the_thread() {
+        let fs = AnsweringFs::new(|_| Err(Errno::ENOSYS), |call| call == 0);
+        let filesystem = &Arc::new(FilesystemHolder::new(fs));
+        let fs = filesystem.fs.as_ref().unwrap();
+        let sender = sender();
+        let in_flight = &Arc::new(InFlight::new([sender.clone(), sender.clone()]));
+        // As an event loop dispatches it, so that its interrupt is kept until it begins
+        let dispatching = in_flight.dispatching(0, 6);
+        in_flight.interrupted(&interrupt(6), 6, &sender);
+        assert_eq!(in_flight.begin(0, 6), Begun::StartThread);
+        drop(dispatching);
+        super::start_thread(in_flight, filesystem);
+        in_flight.begin(1, 8);
+        in_flight.interrupted(&interrupt(8), 8, &sender);
+        std::thread::scope(|scope| {
+            let _let_go = LetGo(fs);
+            wait_until("the thread asks the filesystem", || fs.calls() == 1);
+            let other = scope.spawn(|| pass_on(in_flight, filesystem, 1, 8));
+            wait_until("the other event loop reads on", || other.is_finished());
+            assert_eq!(fs.calls(), 1);
+            fs.let_go();
+        });
+        passed_on(in_flight);
+        assert_eq!(fs.calls(), 1);
+    }
+
+    /// A filesystem that answered an interrupt otherwise than `ENOSYS` is asked to interrupt
+    /// one request while it is still being asked to interrupt another
+    #[test]
+    fn a_filesystem_that_takes_interrupts_is_asked_without_waiting() {
+        let (filesystem, in_flight) = &interrupting(|_| Ok(()), |call| call == 1);
+        let fs = filesystem.fs.as_ref().unwrap();
+        pass_on(in_flight, filesystem, 0, 6);
+        std::thread::scope(|scope| {
+            let _let_go = LetGo(fs);
+            scope.spawn(|| pass_on(in_flight, filesystem, 1, 8));
+            wait_until("the filesystem is asked", || fs.calls() == 2);
+            scope.spawn(|| pass_on(in_flight, filesystem, 0, 6));
+            wait_until("it is asked again meanwhile", || fs.calls() == 3);
+        });
     }
 
     /// An interrupt read while another event loop begins its request is kept for the request
