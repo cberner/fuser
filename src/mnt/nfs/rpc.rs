@@ -4,11 +4,14 @@
 //! Whoever can reach the socket can connect, and is answered: where the socket is decides who
 //! that is. Each connection's calls are answered on a few threads of its own, as answering one
 //! may block, and those the program gives priority on others again, so that they are not
-//! held up behind calls that block.
+//! held up behind calls that block. So they are not answered in the order they came: the
+//! program is told of each as it is read, for what goes by that order, and names those it
+//! replaces then: they are dropped, unanswered, should they still be queued.
 //!
 //! A procedure that panics fails its own call, which is answered with SYSTEM_ERR, and no
 //! other: the server goes on.
 
+use std::collections::VecDeque;
 use std::io;
 use std::io::BufReader;
 use std::io::Read;
@@ -23,7 +26,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
@@ -37,6 +39,7 @@ use nix::poll::PollFd;
 use nix::poll::PollFlags;
 use nix::poll::PollTimeout;
 use nix::poll::poll;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use super::xdr::Reader;
@@ -70,8 +73,9 @@ pub(crate) const MAX_RECORD: usize = 1024 * 1024 + 64 * 1024;
 /// Threads answering a connection's calls that may block
 pub(crate) const WORKERS: usize = 16;
 /// Calls that may block read from a connection, beyond those being answered, before reading
-/// waits for them to be answered. A client with more outstanding has the calls it sends next
-/// wait to be read, priority ones too
+/// waits for them to be answered, those that a call read since replaces aside: see
+/// `Program::arrived`. A client with more outstanding has the calls it sends next wait to be
+/// read, priority ones too
 pub(crate) const QUEUE_DEPTH: usize = 2 * WORKERS;
 /// Threads answering a connection's priority calls, and the calls queued for them
 const PRIORITY_WORKERS: usize = 2;
@@ -94,13 +98,23 @@ pub(crate) trait Program: Send + Sync + 'static {
     const VERSION: u32;
 
     /// Runs `procedure`, for the caller its AUTH_SYS credentials name, or None for a call
-    /// without them. Returns its results
+    /// without them, with what `arrived` said of it. Returns its results
     fn call(
         &self,
         procedure: u32,
         args: &[u8],
         caller: Option<AuthSys>,
+        arrival: u64,
     ) -> Result<Vec<u8>, CallError>;
+
+    /// Told of a call to `procedure` with `args` as its connection reads it, before any thread
+    /// takes it up: so in the order its client sent them, which the threads need not keep.
+    /// Returns what is passed to `call`, and the key of the calls that this one replaces, if
+    /// any: one read before it with that key, which still waits for a thread in the queue this
+    /// one joins, is dropped unanswered, as its client no longer waits for it
+    fn arrived(&self, _procedure: u32, _args: &[u8]) -> (u64, Option<CallKey>) {
+        (0, None)
+    }
 
     /// Whether a call to `procedure` with `args` has priority: it is answered without waiting
     /// on anything slow, so it has threads of its own, and calls that block do not hold it up
@@ -108,6 +122,10 @@ pub(crate) trait Program: Send + Sync + 'static {
         false
     }
 }
+
+/// What names calls of which a client waits for the last only, as it does for those of one
+/// slot of an NFS session: the session's id and the slot's
+pub(crate) type CallKey = ([u8; 16], u32);
 
 /// Who AUTH_SYS credentials (RFC 5531, appendix A) say made a call. Their supplementary
 /// groups are left out
@@ -117,8 +135,9 @@ pub(crate) struct AuthSys {
     pub(crate) gid: u32,
 }
 
-/// Answers one RPC call message with its reply. None for what is not a call
-pub(crate) fn answer<P: Program>(program: &P, call: &[u8]) -> Option<Vec<u8>> {
+/// Answers one RPC call message with its reply, given what `arrived` said of it. None for what
+/// is not a call
+pub(crate) fn answer<P: Program>(program: &P, call: &[u8], arrival: u64) -> Option<Vec<u8>> {
     let message = &mut Reader::new(call);
     let xid = message.u32().ok()?;
     if message.u32().ok()? != CALL {
@@ -162,7 +181,9 @@ pub(crate) fn answer<P: Program>(program: &P, call: &[u8]) -> Option<Vec<u8>> {
     // A procedure that panics fails its own call, which is answered so that its sender does
     // not wait for it. The thread goes on to answer others
     let args = message.rest();
-    match catch_unwind(AssertUnwindSafe(|| program.call(procedure, args, caller))) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        program.call(procedure, args, caller, arrival)
+    })) {
         Ok(Ok(results)) => {
             out.put_u32(SUCCESS);
             out.extend_from_slice(&results);
@@ -175,6 +196,14 @@ pub(crate) fn answer<P: Program>(program: &P, call: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Tells `program` of a call message as it is read: see `Program::arrived`. What is no call
+/// to it is nothing to it
+pub(crate) fn arrived<P: Program>(program: &P, call: &[u8]) -> (u64, Option<CallKey>) {
+    procedure_call::<P>(call).map_or((0, None), |(procedure, args)| {
+        program.arrived(procedure, args)
+    })
 }
 
 /// Whether a call message has priority: one that `program` gives priority, and one that is
@@ -266,14 +295,111 @@ struct Connection {
     writing: Mutex<()>,
 }
 
-/// A call, and when it was read
-type QueuedCall = (Instant, Vec<u8>);
+/// A call, when it was read, and what the program said of it then: see `Program::arrived`
+type QueuedCall = (Instant, u64, Option<CallKey>, Vec<u8>);
 
 /// Threads that answer a connection's calls
 struct Workers {
     /// Where the calls read are queued for them
-    calls: mpsc::SyncSender<QueuedCall>,
+    calls: Feeding,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// Calls queued for the threads that answer them, `depth` at most
+struct Lane {
+    queue: Mutex<Queue>,
+    /// Notified as a call is queued, and once no more will be
+    queued: Condvar,
+    /// Notified as a call is taken up, and once the threads have all gone
+    taken: Condvar,
+    depth: usize,
+}
+
+#[derive(Default)]
+struct Queue {
+    calls: VecDeque<QueuedCall>,
+    /// No more calls will be queued
+    closed: bool,
+    /// The threads have all gone, so that none will be taken up
+    deserted: bool,
+}
+
+impl Lane {
+    fn new(depth: usize) -> Self {
+        Self {
+            queue: Mutex::default(),
+            queued: Condvar::new(),
+            taken: Condvar::new(),
+            depth,
+        }
+    }
+
+    /// Queues a call once there is room for it: false should the threads have all gone. The
+    /// calls it replaces are dropped first (see `Program::arrived`), so that one of each key
+    /// at most is queued
+    fn push(&self, call: QueuedCall) -> bool {
+        let mut queue = self.queue.lock();
+        let (_, _, key, _) = &call;
+        if key.is_some() {
+            let queued = queue.calls.len();
+            queue.calls.retain(|(_, _, other, _)| other != key);
+            let dropped = queued - queue.calls.len();
+            if dropped > 0 {
+                debug!("RPC server: {dropped} calls replaced before they were taken up");
+            }
+        }
+        while queue.calls.len() >= self.depth && !queue.deserted {
+            self.taken.wait(&mut queue);
+        }
+        if queue.deserted {
+            return false;
+        }
+        queue.calls.push_back(call);
+        self.queued.notify_one();
+        true
+    }
+
+    /// Takes the next call up, once there is one: None once no more will be queued
+    fn pop(&self) -> Option<QueuedCall> {
+        let mut queue = self.queue.lock();
+        loop {
+            if let Some(call) = queue.calls.pop_front() {
+                self.taken.notify_one();
+                return Some(call);
+            }
+            if queue.closed {
+                return None;
+            }
+            self.queued.wait(&mut queue);
+        }
+    }
+
+    /// Queues no more calls: the threads end once they have answered those queued
+    fn close(&self) {
+        self.queue.lock().closed = true;
+        self.queued.notify_all();
+    }
+}
+
+/// What the threads that answer a lane's calls hold it by: once they have all gone, as those
+/// that panic do, no more calls are queued
+struct Answering(Arc<Lane>);
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.0.queue.lock().deserted = true;
+        self.0.taken.notify_all();
+    }
+}
+
+/// What the connection's reader queues a lane's calls by: once it has gone, however reading
+/// ended, as on a panic, the threads end once they have answered the calls queued
+struct Feeding(Arc<Lane>);
+
+impl Drop for Feeding {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 impl Connection {
@@ -302,12 +428,15 @@ impl Connection {
         loop {
             match read_record(&mut input) {
                 Ok(call) => {
+                    // Here, in the order the client sent them: the threads take calls up as
+                    // they come free, and priority ones overtake those queued
+                    let (arrival, key) = arrived(&**program, &call);
                     let lane = if is_priority(&**program, &call) {
-                        &priority_workers.calls
+                        &priority_workers.calls.0
                     } else {
-                        &workers.calls
+                        &workers.calls.0
                     };
-                    if lane.send((Instant::now(), call)).is_err() {
+                    if !lane.push((Instant::now(), arrival, key, call)) {
                         break;
                     }
                 }
@@ -336,39 +465,38 @@ impl Connection {
         count: usize,
         depth: usize,
     ) -> Option<Workers> {
-        let (calls, queue) = mpsc::sync_channel::<QueuedCall>(depth);
-        let queue = Arc::new(Mutex::new(queue));
+        let calls = Arc::new(Lane::new(depth));
+        let answering = Arc::new(Answering(calls.clone()));
         let threads: Vec<_> = (0..count)
             .filter_map(|_| {
-                let (program, connection, queue) = (program.clone(), self.clone(), queue.clone());
+                let (program, connection, answering) =
+                    (program.clone(), self.clone(), answering.clone());
                 std::thread::Builder::new()
                     .name("fuser-rpc".to_string())
-                    .spawn(move || connection.run_worker(&*program, &queue))
+                    .spawn(move || connection.run_worker(&*program, &answering.0))
                     .ok()
             })
             .collect();
         // The workers hold the queue: were they all to go, reading would stop
-        (!threads.is_empty()).then_some(Workers { calls, threads })
+        (!threads.is_empty()).then_some(Workers {
+            calls: Feeding(calls),
+            threads,
+        })
     }
 
     /// What each worker thread does: answers queued calls, until the reader has gone and the
     /// queue is empty
-    fn run_worker<P: Program>(&self, program: &P, queue: &Mutex<mpsc::Receiver<QueuedCall>>) {
-        loop {
-            // Not held while answering
-            let next = queue.lock().recv();
-            let Ok(call) = next else {
-                return;
-            };
+    fn run_worker<P: Program>(&self, program: &P, queue: &Lane) {
+        while let Some(call) = queue.pop() {
             self.answer_call(program, &call);
         }
     }
 
     /// Answers one call, if it is one, and writes the reply. A connection that cannot be
     /// written to is ended
-    fn answer_call<P: Program>(&self, program: &P, (read_at, call): &QueuedCall) {
+    fn answer_call<P: Program>(&self, program: &P, (read_at, arrival, _, call): &QueuedCall) {
         let queued = read_at.elapsed();
-        let Some(reply) = answer(program, call) else {
+        let Some(reply) = answer(program, call, *arrival) else {
             return;
         };
         let write_result = {
@@ -638,6 +766,7 @@ mod test {
             procedure: u32,
             args: &[u8],
             caller: Option<AuthSys>,
+            _arrival: u64,
         ) -> Result<Vec<u8>, CallError> {
             Ok(match procedure {
                 0 => Vec::new(),
@@ -659,6 +788,8 @@ mod test {
         }
 
         fn is_priority(&self, procedure: u32, _args: &[u8]) -> bool {
+            // One whose reading goes wrong, as a bug in a program might have it
+            assert_ne!(procedure, 5, "a call read wrong");
             procedure == 0
         }
     }
@@ -710,7 +841,7 @@ mod test {
     #[test]
     fn calls_are_answered_or_refused() {
         let echo = Echo::default();
-        let answer = |call: &[u8]| super::answer(&echo, call).unwrap();
+        let answer = |call: &[u8]| super::answer(&echo, call, 0).unwrap();
         // The caller AUTH_SYS names, or none
         let (stat, rest) = accepted(&answer(&call(1, 400_000, 7, 1, Some(501))), 1);
         assert_eq!(
@@ -742,7 +873,7 @@ mod test {
         );
         // A reply is not answered
         call[4..8].copy_from_slice(&REPLY.to_be_bytes());
-        assert!(super::answer(&echo, &call).is_none());
+        assert!(super::answer(&echo, &call, 0).is_none());
     }
 
     /// A server of the test program, running. Returns where its socket is, what stops it, and
@@ -783,6 +914,28 @@ mod test {
         assert_eq!(call_over(&mut stream, 1).unwrap()[4..], *b"args");
         stop_handle.stop();
         running.join().unwrap();
+    }
+
+    /// Should reading a connection end otherwise than at its end, as on a panic, the threads
+    /// that answer its calls end all the same: none is left waiting, and holding the program
+    #[test]
+    fn the_threads_of_a_connection_end_however_reading_it_ends() {
+        let (socket_dir, stop_handle, running, echo) = serve_echo();
+        let mut stream = UnixStream::connect(socket_dir.socket()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(call_over(&mut stream, 1).unwrap()[4..], *b"args");
+        write_record(&mut stream, &call(9, 400_000, 7, 5, None)).unwrap();
+        // The connection is ended
+        assert!(read_record(&mut stream).is_err());
+        stop_handle.stop();
+        running.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&echo) > 1 {
+            assert!(Instant::now() < deadline, "threads hold the program still");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

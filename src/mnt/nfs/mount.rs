@@ -20,6 +20,9 @@ use log::info;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
+use super::exit_watcher;
+use super::exit_watcher::ExitWatcher;
+use super::exit_watcher::KernelTable;
 use super::options;
 use super::service::Service;
 use crate::MountOption;
@@ -67,6 +70,10 @@ struct Shared {
     mountpoint: CString,
     /// What is mounted, as the mount table names it: the server and its export
     source: String,
+    /// Unmounts the filesystem once this process has gone, with `MountOption::AutoUnmount`.
+    /// Dismissed with the last reference to this, which the thread watching the mount keeps
+    /// while it is mounted
+    _exit_watcher: Option<ExitWatcher>,
 }
 
 impl Shared {
@@ -125,6 +132,19 @@ impl MountImpl {
         // The server, which mount_nfs takes a socket's path in angle brackets for, and its
         // export, by its path under the pseudo-root. The mount table names both so
         let source = format!("<{}>:{}", service.socket().display(), service.export_path());
+        // Before the mount is made, so that it never outlives this process unwatched. Found in
+        // the mount table by its source, which no other mount has
+        let exit_watcher = options
+            .contains(&MountOption::AutoUnmount)
+            .then(|| {
+                let table = KernelTable::new(&source, &mountpoint)?;
+                ExitWatcher::spawn(table, exit_watcher::INTERVAL)
+            })
+            .transpose()
+            .inspect_err(|_| {
+                service.stop();
+                service.join();
+            })?;
         let mut command = Command::new(MOUNT_NFS);
         command
             .arg("-o")
@@ -142,6 +162,7 @@ impl MountImpl {
             cancelled: AtomicBool::new(false),
             mountpoint,
             source,
+            _exit_watcher: exit_watcher,
         });
         let watcher = {
             let shared = shared.clone();

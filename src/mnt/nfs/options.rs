@@ -31,9 +31,11 @@ pub(super) fn validate(options: &[MountOption], acl: SessionACL) -> io::Result<(
 /// operation costs the client several calls to revalidate every directory on the way.
 /// `MountOption::CUSTOM("actimeo=0")` turns it off, for a filesystem that changes behind the
 /// client's back. Missing names are not cached. Hard and interruptible, as a FUSE mount is: a
-/// call waits for the filesystem however long it takes, unless a termination signal
-/// interrupts its caller. A soft mount would fail calls that take more than some seconds,
-/// though the filesystem goes on to do what they asked, and may drop data written behind.
+/// call waits for the filesystem however long it takes, unless macOS drops the mount, as it
+/// does once nothing has been answered for as long as its dead timeout, below, or a termination
+/// signal interrupts its caller, which the client does not let happen while it opens, closes or
+/// locks a file. A soft mount would fail calls that take more than some seconds, though the
+/// filesystem goes on to do what they asked, and may drop data written behind.
 pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
     let mut nfs_options: Vec<String> = [
         "vers=4.1",
@@ -64,15 +66,18 @@ pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
     if !options.contains(&MountOption::Suid) {
         add("nosuid");
     }
+    // Have macOS drop the mount of a process that has gone, as it finds once the mount is next
+    // used: calls to it would otherwise wait for good, and those that open, close or lock a file
+    // whatever the signal. With AutoUnmount too, whose watcher acts only once this process, as it
+    // exits, closes the watcher's pipe, which such a call of its own to the mount keeps it from
+    // doing. Given either way, so that neither mount_nfs's default for soft read-only mounts nor
+    // nfs.conf's applies, and before the options, so that theirs wins: mount_nfs takes the last
+    add(&format!("deadtimeout={DEAD_TIMEOUT}"));
     for option in options {
         match option {
             MountOption::NoExec => add("noexec"),
             MountOption::NoAtime => add("noatime"),
             MountOption::Sync => add("sync"),
-            // Best effort: macOS unmounts a mount, hard or soft, whose server has not answered
-            // for this long after it was found unresponsive, as happens once this process has
-            // gone
-            MountOption::AutoUnmount => add(&format!("deadtimeout={DEAD_TIMEOUT}")),
             // The server answers NFSv4.1 only
             MountOption::CUSTOM(value) if is_version(value) => {
                 if !matches!(
@@ -86,6 +91,8 @@ pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
             MountOption::CUSTOM(value) if is_read_only_word(value) => {}
             // Passed through verbatim, so that any mount_nfs option can be given
             MountOption::CUSTOM(value) => add(value),
+            // Seen to by the watcher that the mount forks, not by mount_nfs
+            MountOption::AutoUnmount => {}
             // Added above, the defaults, or named in the mount table instead
             MountOption::RO
             | MountOption::RW
@@ -109,11 +116,16 @@ pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
     nfs_options
 }
 
-/// How long macOS waits before it unmounts a mount whose server stopped answering, in seconds,
-/// where `MountOption::AutoUnmount` asks for that. Longer than the client goes without
-/// renewing its lease, which it does twice in each: a server that is there answers that,
-/// however long the filesystem takes over a request, and so is not taken for one that has gone
-const DEAD_TIMEOUT: u32 = 60;
+/// How long macOS waits, in seconds, to drop a mount whose server it found unresponsive, as it
+/// finds that of a process that has gone once the mount is next used, should nothing be
+/// answered meanwhile: longer than the client goes without renewing its lease, which it does
+/// twice in each while it has a session slot free. Longer too than it waits for a slot before it
+/// fails a call, a hundred times two seconds, so that no stall is dropped that the client waits
+/// out without failing a call. A filesystem that holds up every call that the client has a slot
+/// for, which leaves it none to renew its lease with, is dropped all the same once this has
+/// passed, as one stopped in a debugger is: the calls in flight fail, and writes not yet sent are
+/// lost, which a hard mount without a dead timeout keeps until the filesystem answers
+const DEAD_TIMEOUT: u32 = 300;
 const _: () = assert!(DEAD_TIMEOUT > LEASE_TIME / 2);
 
 /// Whether a `mount_nfs` option names the NFS version
@@ -214,6 +226,33 @@ mod test {
         assert!(!has(&plain, "rdonly") && !has(&plain, "nolocallocks"));
         // Hard, as FUSE mounts are: calls wait for the filesystem
         assert!(has(&plain, "hard") && !has(&plain, "soft"));
+        // But not for good on the mount of a process that has gone, which is dropped after five
+        // minutes, with AutoUnmount too, whose exit may wait on the mount, unless the options
+        // say otherwise, wherever given: mount_nfs takes the last
+        let deadtimeout = |options: &[MountOption]| -> Vec<String> {
+            mount_nfs(options)
+                .into_iter()
+                .filter(|option| option.starts_with("deadtimeout="))
+                .collect()
+        };
+        assert_eq!(deadtimeout(&[]), ["deadtimeout=300"]);
+        assert_eq!(
+            deadtimeout(&[MountOption::AutoUnmount]),
+            ["deadtimeout=300"]
+        );
+        assert_eq!(
+            deadtimeout(&[custom("deadtimeout=0"), MountOption::AutoUnmount]),
+            ["deadtimeout=300", "deadtimeout=0"]
+        );
+        assert_eq!(
+            deadtimeout(&[MountOption::AutoUnmount, custom("deadtimeout=600")]),
+            ["deadtimeout=300", "deadtimeout=600"]
+        );
+        // Given, so that mount_nfs gives a soft read-only mount no shorter one of its own
+        assert_eq!(
+            deadtimeout(&[MountOption::AutoUnmount, MountOption::RO, custom("soft")]),
+            ["deadtimeout=300"]
+        );
         // Neither devices nor set-user-ID files, unless asked for
         assert!(has(&plain, "nodev") && has(&plain, "nosuid"));
         let trusting = mount_nfs(&[MountOption::Dev, MountOption::Suid]);

@@ -57,6 +57,7 @@ use super::fuse::within_call;
 use super::random;
 use super::rpc::AuthSys;
 use super::rpc::CallError;
+use super::rpc::CallKey;
 use super::rpc::MAX_RECORD;
 use super::rpc::Program;
 use super::rpc::SLOW_CALL;
@@ -64,17 +65,19 @@ use super::transport::Caller;
 use super::xdr;
 use super::xdr::Reader;
 use super::xdr::Writer;
+use open::Open;
 use proto::*;
 use session::PRIORITY_OPERATIONS;
 use session::SESSIONLESS;
 use session::SlotGuard;
 use session::TakenSlot;
+use session::UNPLACED;
 use session::request_digest;
 use state::State;
 
 /// What clients are told the lease lasts, in seconds. A client renews it twice in that time,
-/// which shows it that the server is still there. One that lets it run out is still served, and
-/// is forgotten only to make room for another client
+/// while it has a session slot free, which shows it that the server is still there. One that
+/// lets it run out is still served, and is forgotten only to make room for another client
 pub(crate) const LEASE_TIME: u32 = 90;
 /// The largest offset FUSE carries: its offsets are signed
 const OFFSET_MAX: u64 = i64::MAX as u64;
@@ -148,6 +151,8 @@ struct Context {
     retry_uncached: bool,
     /// What tells the request from every other, for SEQUENCE to know a retransmission by
     request_digest: u64,
+    /// Where the request came among those read for its slot: see `Nfs4::place_request`
+    place: u64,
     /// What a reply is, in bytes, besides its operations' results
     reply_overhead: usize,
     /// The call, which SEQUENCE has its slot remember, for a later request on the slot to give
@@ -156,6 +161,11 @@ struct Context {
     /// The opens OPEN made, which are ended should the client give the call up: it never
     /// learns of them, so would never close them
     new_opens: Vec<u64>,
+    /// The opens CLOSE ended, whose handles are released once the COMPOUND is done, as under
+    /// knfsd the current filehandle holds its file: macOS's client asks for a file's
+    /// attributes after CLOSE, which a filesystem that frees a removed file as it is released
+    /// would answer with ENOENT
+    closed: Vec<Open>,
 }
 
 impl Context {
@@ -245,6 +255,7 @@ impl Program for Nfs4 {
         procedure: u32,
         args: &[u8],
         caller: Option<AuthSys>,
+        place: u64,
     ) -> std::result::Result<Vec<u8>, CallError> {
         let known_id = |id: u32, nobody: u32| if id == u32::MAX { nobody } else { id };
         let caller = caller.map_or(NOBODY, |credentials| Caller {
@@ -256,16 +267,26 @@ impl Program for Nfs4 {
             within_call(call.clone(), || match procedure {
                 0 => Ok(Vec::new()),
                 1 => self
-                    .compound(args, caller, call)
+                    .compound(args, caller, call, place)
                     .map_err(|_| CallError::GarbageArgs),
                 _ => Err(CallError::NoProcedure),
             })
         })
     }
 
+    /// A COMPOUND is placed among the requests read for the slot it names: see
+    /// `Nfs4::place_request`
+    fn arrived(&self, procedure: u32, args: &[u8]) -> (u64, Option<CallKey>) {
+        match procedure {
+            1 => self.place_request(args),
+            _ => (UNPLACED, None),
+        }
+    }
+
     /// NULL, and a COMPOUND of one operation that the server's own state answers, without the
     /// filesystem: such as SEQUENCE alone, with which a client renews its lease. A client
-    /// whose other calls all wait on the filesystem thus does not take the server for gone
+    /// whose other calls all wait on the filesystem thus does not take the server for gone,
+    /// unless they hold every slot, so that it cannot send the renewal
     fn is_priority(&self, procedure: u32, args: &[u8]) -> bool {
         let is_priority_compound = || -> xdr::Result<bool> {
             let args = &mut Reader::new(args);
@@ -307,6 +328,7 @@ impl Nfs4 {
         request: &[u8],
         caller: Caller,
         call: Arc<PendingCall>,
+        place: u64,
     ) -> xdr::Result<Vec<u8>> {
         self.apply_invalidations();
         let args = &mut Reader::new(request);
@@ -316,8 +338,8 @@ impl Nfs4 {
         let started = Instant::now();
         let mut context = Context {
             request_digest: request_digest(caller, request),
-            // The status, tag and count before the results, with room for the RPC's header
-            reply_overhead: 12 + tag.len().next_multiple_of(4) + 64,
+            place,
+            reply_overhead: reply_overhead(tag),
             call,
             ..Context::default()
         };
@@ -389,6 +411,7 @@ impl Nfs4 {
                 results.put_u32(0);
             }
         }
+        drop(std::mem::take(&mut context.closed));
         let (status, elapsed) = (status.0, started.elapsed());
         if elapsed > SLOW_CALL {
             warn!("NFSv4 COMPOUND {ops:?} took {elapsed:?}: status {status}");
@@ -400,7 +423,9 @@ impl Nfs4 {
         reply.put_opaque(tag);
         reply.put_u32(ops.len() as u32);
         reply.extend_from_slice(&results);
-        if slot.finish(&reply) {
+        // The client gave the call up if another request took its slot meanwhile, or was read
+        // for it: see `Nfs4::place_request`
+        if slot.finish(&reply) || context.call.is_given_up() {
             self.end_new_opens(&context.new_opens);
         }
         Ok(reply)
@@ -615,6 +640,12 @@ fn status_of_errno(op: u32, errno: i32) -> Status {
         _ if errno == libc::EBUSY && matches!(op, OP_WRITE | OP_COMMIT) => NFS4ERR_IO,
         status => status,
     }
+}
+
+/// What the reply to a COMPOUND tagged `tag` is, in bytes, besides its operations' results: the
+/// status, tag and count before them, with room for the RPC's header
+fn reply_overhead(tag: &[u8]) -> usize {
+    12 + tag.len().next_multiple_of(4) + 64
 }
 
 /// The most that an operation answers with when it succeeds, after its status, if it is one

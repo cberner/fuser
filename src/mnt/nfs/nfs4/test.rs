@@ -1,20 +1,28 @@
 //! The NFSv4.1 server, called with RPC messages as a client would send them, against a real
 //! session over the in-process transport, with an in-memory filesystem behind it.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
+use super::super::fuse::CASE_INSENSITIVE;
 use super::super::fuse::Fuse;
 use super::super::fuse::ROOT;
 use super::super::rpc;
+use super::super::socket_dir::SocketDir;
 use super::super::test::Counters;
 use super::super::test::NAME_MAX;
 use super::super::test::TestMount;
 use super::super::test::await_releases;
+use super::super::test::handle_by_access;
 use super::super::test::mount_with;
 use super::super::test::test_user;
+use super::super::test::wait_until;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
 use super::Error;
@@ -24,6 +32,8 @@ use super::lock::ByteRange;
 use super::lock::LockType;
 use super::session::MAX_CLIENTS;
 use super::session::MAX_SESSIONS;
+use crate::Errno;
+use crate::FileType;
 use crate::INodeNo;
 use crate::InitFlags;
 use crate::SessionACL;
@@ -113,6 +123,7 @@ const FATTR4_TYPE: u32 = 1;
 const FATTR4_CHANGE: u32 = 3;
 const FATTR4_SIZE: u32 = 4;
 const FATTR4_RDATTR_ERROR: u32 = 11;
+const FATTR4_CASE_INSENSITIVE: u32 = 16;
 const FATTR4_FILEHANDLE: u32 = 19;
 const FATTR4_FILEID: u32 = 20;
 const FATTR4_FILES_TOTAL: u32 = 23;
@@ -153,7 +164,12 @@ fn start(read_only: bool) -> Harness {
 
 /// A server for a session that answers the users `acl` admits
 fn start_with_acl(read_only: bool, acl: SessionACL) -> Harness {
-    let mounted = mount_with(InitFlags::empty(), acl);
+    start_with(InitFlags::empty(), read_only, acl)
+}
+
+/// A server for a session whose filesystem asks INIT for `capabilities`
+fn start_with(capabilities: InitFlags, read_only: bool, acl: SessionACL) -> Harness {
+    let mounted = mount_with(capabilities, acl);
     let nfs = Arc::new(Nfs4::new(mounted.fuse.clone(), read_only, "export"));
     Harness {
         fuse: mounted.fuse.clone(),
@@ -295,9 +311,14 @@ fn io_args(stateid: &[u8], offset: u64, rest: impl FnOnce(&mut Vec<u8>)) -> Vec<
 
 /// READDIR's arguments, from `cookie`, for replies of up to `maxcount` bytes
 fn readdir_args(cookie: u64, maxcount: u32, attrs: &[u32]) -> Vec<u8> {
+    listing_args(cookie, 0, maxcount, attrs)
+}
+
+/// READDIR's arguments, from `cookie` of the listing that `verifier` names
+fn listing_args(cookie: u64, verifier: u64, maxcount: u32, attrs: &[u32]) -> Vec<u8> {
     args(|out| {
         out.put_u64(cookie);
-        out.put_fixed(&[0; 8]);
+        out.put_u64(verifier);
         out.put_u32(maxcount);
         out.put_u32(maxcount);
         out.extend_from_slice(&bitmap_of(attrs));
@@ -353,8 +374,14 @@ fn commit_args() -> Vec<u8> {
 
 /// Sends a COMPOUND's call message, returning the whole of its reply
 fn send_compound(nfs: &Nfs4, call: &[u8]) -> Vec<u8> {
+    answer_read(nfs, call, rpc::arrived(nfs, call).0)
+}
+
+/// Answers a COMPOUND's call message, of which the server said `arrival` as it read it,
+/// returning the whole of its reply
+fn answer_read(nfs: &Nfs4, call: &[u8], arrival: u64) -> Vec<u8> {
     let xid = u32::from_be_bytes(call[..4].try_into().unwrap());
-    let reply = rpc::answer(nfs, call).unwrap();
+    let reply = rpc::answer(nfs, call, arrival).unwrap();
     let (stat, results) = accepted(&reply, xid);
     assert_eq!(stat, 0);
     results
@@ -398,6 +425,15 @@ impl Harness {
         let call = self.compound_call(1, ops, ids);
         let nfs = self.nfs.clone();
         std::thread::spawn(move || send_compound(&nfs, &call))
+    }
+
+    /// Has the server read a COMPOUND of `ops` in the session, as a connection reads one that
+    /// waits for a thread: its call message, and what the server said of it, which
+    /// `answer_read` answers it with
+    fn read_now(&mut self, ops: &[(u32, Vec<u8>)]) -> (Vec<u8>, u64) {
+        let call = self.compound_call(1, ops, Some((test_user().uid, test_user().gid)));
+        let arrival = rpc::arrived(&*self.nfs, &call).0;
+        (call, arrival)
     }
 
     /// Sends a COMPOUND, the whole of whose reply is returned
@@ -617,6 +653,28 @@ fn sequence_args(session: &[u8; 16], sequence: u32, cache: bool) -> Vec<u8> {
     out
 }
 
+/// SEQUENCE on `slot` of `session`, with `sequence`
+fn sequence_on(session: &[u8; 16], slot: u32, sequence: u32) -> (u32, Vec<u8>) {
+    let mut args = sequence_args(session, sequence, false);
+    args[20..24].copy_from_slice(&slot.to_be_bytes());
+    (OP_SEQUENCE, args)
+}
+
+/// A COMPOUND on `slot` of `session`, with `sequence`, that writes `data` at the start of
+/// `file`
+fn write_on(session: &[u8; 16], slot: u32, sequence: u32, file: &[u8], data: &[u8]) -> Ops {
+    let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+        // FILE_SYNC4
+        out.put_u32(2);
+        out.put_opaque(data);
+    });
+    vec![
+        sequence_on(session, slot, sequence),
+        (OP_PUTFH, opaque_args(file)),
+        (OP_WRITE, write),
+    ]
+}
+
 /// The status of a COMPOUND's reply to `ops`, and what its last operation answered after its
 /// status, checking that the others succeeded
 fn compound_result(ops: &[(u32, Vec<u8>)], results: &[u8]) -> (u32, Vec<u8>) {
@@ -648,6 +706,9 @@ fn compound_result(ops: &[(u32, Vec<u8>)], results: &[u8]) -> (u32, Vec<u8>) {
             OP_READ => {
                 reader.bool().unwrap();
                 reader.opaque().unwrap();
+            }
+            OP_CLOSE => {
+                reader.fixed(16).unwrap();
             }
             OP_CREATE => {
                 // change_info4 and attrset
@@ -1162,8 +1223,7 @@ fn compound_errors() {
     out.put_u32(99);
     harness.xid += 1;
     let call = call_message(harness.xid, NFS, 4, 1, &out);
-    let reply = rpc::answer(&*harness.nfs, &call).unwrap();
-    let (_, results) = accepted(&reply, harness.xid);
+    let results = send_compound(&harness.nfs, &call);
     let illegal = 10044u32.to_be_bytes();
     assert_eq!(&results[..4], illegal);
     assert_eq!(&results[results.len() - 8..], [illegal, illegal].concat());
@@ -1698,6 +1758,19 @@ fn renames_are_checked_as_the_kernel_checks() {
     harness.finish();
 }
 
+/// The client is told that the filesystem is case-insensitive if it asked to be at INIT
+#[test]
+fn a_case_insensitive_filesystem_is_presented_as_one() {
+    for capabilities in [InitFlags::empty(), CASE_INSENSITIVE] {
+        let mut harness = start_with(capabilities, false, SessionACL::Owner);
+        harness.start_session();
+        let value = harness.attrs(&handle_of(ROOT), &[FATTR4_CASE_INSENSITIVE]);
+        let insensitive = u32::from(capabilities == CASE_INSENSITIVE);
+        assert_eq!(value, insensitive.to_be_bytes());
+        harness.finish();
+    }
+}
+
 #[test]
 fn read_only_refuses_changes() {
     let mut harness = start(true);
@@ -1758,7 +1831,8 @@ fn idle_handles_are_released() {
 #[test]
 fn rpc_errors() {
     let harness = start(false);
-    let answer = |call: &[u8]| rpc::answer(&*harness.nfs, call).unwrap();
+    let nfs = &*harness.nfs;
+    let answer = |call: &[u8]| rpc::answer(nfs, call, rpc::arrived(nfs, call).0).unwrap();
     // NFS version 4 only, and not the MOUNT program
     for version in [3, 5] {
         let (stat, rest) = accepted(&answer(&call_message(1, NFS, version, 0, &[])), 1);
@@ -2067,6 +2141,95 @@ fn a_handle_whose_file_has_gone_is_stale() {
     harness.finish();
 }
 
+/// A directory removed through the server is asked nothing more of its entries: its handle is
+/// stale. So a client that still holds it, as for a shell left in the directory, makes no entry
+/// that no name leads to, nor moves a file there. Likewise a directory that a rename replaced
+#[test]
+fn a_removed_directorys_handle_is_stale() {
+    let mut harness = start(false);
+    harness.start_session();
+    let root = handle_of(ROOT);
+    harness.make_file("file", 0o644);
+    let dir = harness.make_dir(&root, "dir", 0o755);
+    harness.ok(&remove_ops(&root, b"dir"));
+    let mkdir = || create_args(NF4DIR, &[], b"x", None);
+    let in_dir = |dir: &[u8], op, args| [(OP_PUTFH, opaque_args(dir)), (op, args)];
+    assert_eq!(
+        harness.status(&in_dir(&dir, OP_LOOKUP, opaque_args(b"x"))),
+        STALE
+    );
+    assert_eq!(harness.status(&in_dir(&dir, OP_CREATE, mkdir())), STALE);
+    let moved = rename_ops(&root, b"file", &dir, b"file");
+    assert_eq!(harness.status(&moved), STALE);
+    // Its attributes are still asked for, and its parent known, as through the kernel
+    harness.ok(&in_dir(&dir, OP_GETATTR, bitmap_of(&[FATTR4_TYPE])));
+    assert_eq!(harness.parent(&dir), root);
+    let replaced = harness.make_dir(&root, "replaced", 0o755);
+    harness.make_dir(&root, "renamed", 0o755);
+    harness.ok(&rename_ops(&root, b"renamed", &root, b"replaced"));
+    assert_eq!(
+        harness.status(&in_dir(&replaced, OP_CREATE, mkdir())),
+        STALE
+    );
+    harness.finish();
+}
+
+/// A file that no name leads to any more, once REMOVE or a RENAME over it took its last, is not
+/// linked again, as the kernel refuses to link an inode without links, which a filesystem may
+/// free. A file that has another name still is
+#[test]
+fn a_file_without_names_is_not_linked() {
+    let mut harness = start(false);
+    harness.start_session();
+    let root = handle_of(ROOT);
+    let link = |file: &[u8], name: &[u8]| {
+        let mut ops = saved_and_current(file, &root);
+        ops.push((OP_LINK, opaque_args(name)));
+        ops
+    };
+    let removed = harness.make_file("removed", 0o644);
+    harness.ok(&remove_ops(&root, b"removed"));
+    let replaced = harness.make_file("replaced", 0o644);
+    harness.make_file("other", 0o644);
+    harness.ok(&rename_ops(&root, b"other", &root, b"replaced"));
+    let counters = harness.counters.clone();
+    let before = counters.name_changes.load(Ordering::SeqCst);
+    for file in [&removed, &replaced] {
+        assert_eq!(harness.status(&link(file, b"back")), NOENT);
+    }
+    let name_changes = counters.name_changes.load(Ordering::SeqCst);
+    assert_eq!(name_changes, before, "the filesystem was asked to link");
+    let file = harness.make_file("file", 0o644);
+    harness.ok(&link(&file, b"second"));
+    harness.ok(&remove_ops(&root, b"file"));
+    harness.ok(&link(&file, b"third"));
+    assert_eq!(harness.lookup(&root, "third"), file);
+    // Linked as what the filesystem answers it is, as where it gave the id to another node
+    *counters.retyped.lock() = Some((node_of(&file), FileType::NamedPipe));
+    harness.ok(&link(&file, b"fourth"));
+    harness.finish();
+}
+
+/// Nor is a directory linked that the filesystem gave a removed file's id to, as the file's
+/// handle now reaches it, even one that the filesystem made itself, unseen by the server: the
+/// filesystem is not asked to link it
+#[test]
+fn a_removed_files_handle_links_no_directory_given_its_id() {
+    let mut harness = start(false);
+    harness.start_session();
+    let counters = harness.counters.clone();
+    counters.reuse_ids.store(true, Ordering::SeqCst);
+    let root = handle_of(ROOT);
+    let file = harness.make_file("file", 0o644);
+    harness.ok(&remove_ops(&root, b"file"));
+    assert_eq!(handle_of(harness.mounted.make_unseen(ROOT, b"made")), file);
+    let mut link = saved_and_current(&file, &root);
+    link.push((OP_LINK, opaque_args(b"link")));
+    assert_eq!(harness.status(&link), PERM);
+    assert_eq!(counters.dir_links.load(Ordering::SeqCst), 0);
+    harness.finish();
+}
+
 #[test]
 fn an_errno_without_a_status_is_sent_as_it_is() {
     let mut harness = start(false);
@@ -2257,6 +2420,309 @@ fn a_listing_without_end_of_what_is_not_listed_fails() {
         (OP_READDIR, readdir_args(0, 4096, &[FATTR4_TYPE])),
     ];
     assert_eq!(harness.status(&list), IO);
+    // Its handle is not kept for a listing that its client was not told of
+    await_releases(&harness.fuse);
+    assert_eq!(harness.counters.open_dirs.load(Ordering::SeqCst), 0);
+    harness.finish();
+}
+
+/// What a READDIR answered: the verifier, each name listed with its cookie, and whether the
+/// listing ended
+struct Page {
+    verifier: u64,
+    entries: Vec<(String, u64)>,
+    eof: bool,
+}
+
+impl Page {
+    /// What a READDIR answered, from what follows its status
+    fn decode(body: &[u8]) -> Self {
+        let mut reader = Reader::new(body);
+        let verifier = reader.u64().unwrap();
+        let mut entries = Vec::new();
+        while reader.bool().unwrap() {
+            let cookie = reader.u64().unwrap();
+            let name = String::from_utf8(reader.opaque().unwrap().to_vec()).unwrap();
+            // The bitmap of the attributes, and their values
+            for _ in 0..reader.u32().unwrap() {
+                reader.u32().unwrap();
+            }
+            reader.opaque().unwrap();
+            entries.push((name, cookie));
+        }
+        let eof = reader.bool().unwrap();
+        Page {
+            verifier,
+            entries,
+            eof,
+        }
+    }
+
+    fn names(&self) -> Vec<&str> {
+        self.entries.iter().map(|(name, _)| name.as_str()).collect()
+    }
+}
+
+impl Harness {
+    /// A READDIR of `dir` from `cookie` of the listing that `verifier` names, in a reply of up
+    /// to `maxcount` bytes
+    fn read_page(&mut self, dir: u64, cookie: u64, verifier: u64, maxcount: u32) -> Page {
+        let body = self.ok(&[
+            (OP_PUTFH, opaque_args(&handle_of(dir))),
+            (
+                OP_READDIR,
+                listing_args(cookie, verifier, maxcount, &[FATTR4_TYPE]),
+            ),
+        ]);
+        Page::decode(&body)
+    }
+}
+
+/// As by a filesystem that lists a directory as it was when it was opened, at offsets into
+/// that, which hold within that open alone: one open serves the whole listing, however many
+/// replies it take, and past its end, as macOS's client reads a listing again from where its
+/// application has got to once that removed what it read, as Rust's `remove_dir_all` does
+#[test]
+fn a_listing_is_read_through_one_open_of_its_directory() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let (_, cookie_b) = first.entries[0];
+    let rest = harness.read_page(dir, cookie_b, first.verifier, 1 << 20);
+    let names = vec!["c", "d", "e", "f", "g"];
+    assert_eq!((rest.names(), rest.eof), (names, true));
+    for name in [b"c", b"d"] {
+        harness.ok(&remove_ops(&handle_of(dir), name));
+    }
+    let (_, cookie_d) = rest.entries[1];
+    let again = harness.read_page(dir, cookie_d, first.verifier, 1 << 20);
+    assert_eq!((again.names(), again.eof), (vec!["e", "f", "g"], true));
+    assert_eq!(harness.counters.dirs_opened.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+#[test]
+fn a_listing_is_kept_for_its_client_for_a_while() {
+    // Every user admitted, for a READDIR by another
+    let mut harness = start_with_acl(false, SessionACL::All);
+    harness.start_session();
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    for name in ["b", "c", "d"] {
+        harness.fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap();
+    }
+    let first = harness.read_page(ROOT, 0, 0, 200);
+    assert_ne!(first.verifier, 0);
+    let (_, cookie) = first.entries[0];
+    let next = harness.read_page(ROOT, cookie, first.verifier, 200);
+    assert_eq!((next.verifier, opened()), (first.verifier, 1));
+    // A listing from the start is a new one, kept in place of the other: the client keeps one
+    // verifier for each directory
+    let restarted = harness.read_page(ROOT, 0, first.verifier, 200);
+    assert_ne!(restarted.verifier, first.verifier);
+    // One whose verifier names no listing kept is read from a new open, at the cookie's offset
+    let unknown = harness.read_page(ROOT, cookie, first.verifier, 1 << 20);
+    assert_eq!((unknown.names(), opened()), (vec!["c", "d"], 3));
+    // Another user's is not read through this one's open
+    let list = [
+        (OP_PUTFH, opaque_args(&handle_of(ROOT))),
+        (
+            OP_READDIR,
+            listing_args(cookie, unknown.verifier, 1 << 20, &[FATTR4_TYPE]),
+        ),
+    ];
+    assert_eq!(harness.status_as(test_user().uid + 1, &list), 0);
+    assert_eq!(opened(), 4);
+    // Released once unused for a while, and only then
+    harness.fuse.release_idle_listings(Duration::from_secs(60));
+    await_releases(&harness.fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+/// A directory of b..g, listed as it was when opened, and the first page of a listing of it,
+/// whose entry is then removed, as `remove_dir_all` removes what it reads
+fn listed_in_part(harness: &mut Harness) -> (u64, Page) {
+    harness.start_session();
+    let counters = harness.counters.clone();
+    counters.snapshot_listings.store(true, Ordering::SeqCst);
+    let dir = harness.fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    for name in ["b", "c", "d", "e", "f", "g"] {
+        harness.fuse.mkdir(dir, name.as_bytes(), 0o755).unwrap();
+    }
+    let first = harness.read_page(dir, 0, 0, 200);
+    assert_eq!(first.names(), ["b"]);
+    harness.ok(&remove_ops(&handle_of(dir), b"b"));
+    (dir, first)
+}
+
+/// A READDIR of `dir` from `cookie` of the listing that `verifier` names, the session's next,
+/// sent from a thread once the filesystem is to hold its lookup of "c", which it then holds
+fn held_readdir(
+    harness: &mut Harness,
+    dir: u64,
+    cookie: u64,
+    verifier: u64,
+) -> JoinHandle<Vec<u8>> {
+    *harness.counters.held_name.lock() = Some("c".into());
+    let readdir = listing_args(cookie, verifier, 200, &[FATTR4_TYPE]);
+    let ops = [
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        (OP_READDIR, readdir),
+    ];
+    let reading = harness.send_from_thread(&ops);
+    harness.counters.wait_for_held_lookup();
+    reading
+}
+
+/// A listing begun for a READDIR that its client gave up on is not kept, as the client never
+/// learns its verifier: not in place of an older listing of its directory, which the client
+/// reads on
+#[test]
+fn a_listing_begun_for_a_readdir_given_up_on_is_not_kept() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let opened = || counters.dirs_opened.load(Ordering::SeqCst);
+    // Another process lists the directory from the start, and is interrupted
+    let reading = held_readdir(&mut harness, dir, 0, 0);
+    let (_, cookie_b) = first.entries[0];
+    let second = harness.read_page(dir, cookie_b, first.verifier, 200);
+    assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+    assert_eq!(second.verifier, first.verifier);
+    assert_eq!((second.names(), opened()), (vec!["c"], 2));
+    harness.ok(&remove_ops(&handle_of(dir), b"c"));
+    counters.answer_held_lookup();
+    reading.join().unwrap();
+    await_releases(&harness.fuse);
+    let (_, cookie_c) = second.entries[0];
+    let third = harness.read_page(dir, cookie_c, first.verifier, 200);
+    assert_eq!((third.names(), opened()), (vec!["d"], 2));
+    harness.finish();
+}
+
+/// A READDIR of `dir` from `cookie` of the listing that `verifier` names, asking for `attrs`:
+/// the session's next COMPOUND
+fn readdir_ops(harness: &mut Harness, dir: u64, cookie: u64, verifier: u64, attrs: &[u32]) -> Ops {
+    vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        (OP_READDIR, listing_args(cookie, verifier, 200, attrs)),
+    ]
+}
+
+/// A process that reads on after EINTR, as Go's `os` package does, sends its READDIR again,
+/// as the slot's next request, which gives up the one the filesystem is reading the directory
+/// for. The retry waits for that one to hand the listing's handle back, and reads on through
+/// it, though the filesystem failed the interrupted read with EINTR
+#[test]
+fn a_readdir_sent_again_reads_on_through_the_handle_of_the_one_given_up() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    counters.takes_interrupts.store(true, Ordering::SeqCst);
+    counters.hold_readdirs.store(true, Ordering::SeqCst);
+    let (_, cookie_b) = first.entries[0];
+    let attrs = [FATTR4_TYPE, FATTR4_RDATTR_ERROR];
+    let ops = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
+    let reading = harness.send_from_thread(&ops);
+    counters.wait_for_held_readdirs(1);
+    let retry = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
+    // Read as the connection reads it, which gives the other up
+    let (call, arrival) = harness.read_now(&retry);
+    assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
+    let nfs = harness.nfs.clone();
+    let retrying = std::thread::spawn(move || answer_read(&nfs, &call, arrival));
+    wait_until("the retry waits for the handle", || {
+        harness.fuse.listing_waiters() == 1
+    });
+    counters.hold_readdirs.store(false, Ordering::SeqCst);
+    for reply in std::mem::take(&mut *counters.held_readdirs.lock()) {
+        reply.error(Errno::EINTR);
+    }
+    reading.join().unwrap();
+    let (status, body) = compound_result(&retry, &retrying.join().unwrap());
+    assert_eq!(status, 0);
+    let page = Page::decode(&body);
+    assert_eq!((page.names(), page.verifier), (vec!["c"], first.verifier));
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+/// A READDIR waiting for the handle of one given up on stops waiting once given up on itself,
+/// as by the next request on its slot. The one it waited for keeps its listing all the same
+#[test]
+fn a_readdir_given_up_on_as_it_waits_for_a_listings_handle_stops_waiting() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let (_, cookie_b) = first.entries[0];
+    let reading = held_readdir(&mut harness, dir, cookie_b, first.verifier);
+    let retry = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &[FATTR4_TYPE]);
+    let retrying = harness.send_from_thread(&retry);
+    // As it waits for the handle
+    wait_until("the retry waits for the handle", || {
+        harness.fuse.listing_waiters() == 1
+    });
+    assert!(!retrying.is_finished());
+    harness.ok(&[(OP_PUTROOTFH, vec![])]);
+    let started = Instant::now();
+    while !retrying.is_finished() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
+    let stopped = retrying.is_finished();
+    counters.answer_held_lookup();
+    reading.join().unwrap();
+    assert!(stopped, "it waited on once given up on");
+    assert_eq!(compound_result(&retry, &retrying.join().unwrap()).0, IO);
+    let again = harness.read_page(dir, cookie_b, first.verifier, 200);
+    assert_eq!(again.names(), ["c"]);
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
+/// A READDIR given up on looks no more entries up, as nothing more of it reaches its client: so
+/// one sent again, which waits for the listing's handle, waits only for the request that the
+/// first had in flight, as getdents(2) waits for one interrupted on the same open
+#[test]
+fn a_readdir_given_up_on_looks_no_more_entries_up() {
+    let mut harness = start(false);
+    let (dir, first) = listed_in_part(&mut harness);
+    let counters = harness.counters.clone();
+    let (_, cookie_b) = first.entries[0];
+    // With room for all the rest, which tests' budget leaves the time to look up
+    let readdir = |harness: &mut Harness| -> Ops {
+        let readdir = listing_args(cookie_b, first.verifier, 4000, &[FATTR4_TYPE]);
+        vec![
+            harness.next_sequence(false),
+            (OP_PUTFH, opaque_args(&handle_of(dir))),
+            (OP_READDIR, readdir),
+        ]
+    };
+    *counters.held_name.lock() = Some("c".into());
+    let ops = readdir(&mut harness);
+    let reading = harness.send_from_thread(&ops);
+    counters.wait_for_held_lookup();
+    // Its process is interrupted, and reads on at once: the same READDIR, which gives it up
+    let retry = readdir(&mut harness);
+    let (call, arrival) = harness.read_now(&retry);
+    let nfs = harness.nfs.clone();
+    let retrying = std::thread::spawn(move || answer_read(&nfs, &call, arrival));
+    *counters.held_name.lock() = Some("d".into());
+    counters.answer_held_lookup();
+    wait_until("the READDIR given up on ends, without looking d up", || {
+        reading.is_finished()
+    });
+    reading.join().unwrap();
+    // As the retry looks it up
+    counters.wait_for_held_lookup();
+    counters.answer_held_lookup();
+    let (status, body) = compound_result(&retry, &retrying.join().unwrap());
+    assert_eq!(status, 0);
+    let page = Page::decode(&body);
+    let names = vec!["c", "d", "e", "f", "g"];
+    assert_eq!((page.names(), page.verifier), (names, first.verifier));
+    assert_eq!(counters.dirs_opened.load(Ordering::SeqCst), 1);
     harness.finish();
 }
 
@@ -2656,9 +3122,264 @@ fn a_sequence_that_fails_leaves_its_slot_as_it_was() {
         compound_result(&ops, &harness.compound_raw(1, &ops)).0,
         REP_TOO_BIG_TO_CACHE
     );
+    // and the one after is not: the request refused does not count among those read for it
+    let session = harness.session.unwrap();
+    let skipping = [(
+        OP_SEQUENCE,
+        sequence_args(&session, harness.sequence + 1, false),
+    )];
+    assert_eq!(
+        compound_result(&skipping, &harness.compound_raw(1, &skipping)).0,
+        SEQ_MISORDERED
+    );
     harness.sequence -= 1;
     harness.ok(&[(OP_PUTROOTFH, Vec::new())]);
     harness.finish();
+}
+
+/// The macOS client gives up on a request that waits for a thread, as on an interrupt, and
+/// sends the slot's next, such as its lease renewal, or one under the same sequence id, for one
+/// it let time out: whichever a thread takes up first, the next takes the slot, the one given up
+/// on is not run, and the slot goes on as the client counts
+#[test]
+fn a_request_given_up_on_before_it_ran_is_not_run() {
+    // A request read for the slot before one of the same sequence id that is answered first,
+    // and so may be a retransmission, runs
+    for (step, next_first) in [(2, false), (2, true), (1, true)] {
+        let mut harness = start(false);
+        harness.start_session();
+        let session = harness.session.unwrap();
+        let file = harness.make_file("file", 0o644);
+        let last = harness.sequence;
+        let given_up_ops = write_on(&session, 0, last + 1, &file, b"given up");
+        let next_ops = [sequence_on(&session, 0, last + step)];
+        let (given_up, next) = (harness.read_now(&given_up_ops), harness.read_now(&next_ops));
+        let status = |ops: &[(u32, Vec<u8>)], (call, arrival): &(Vec<u8>, u64)| {
+            compound_result(ops, &answer_read(&harness.nfs, call, *arrival)).0
+        };
+        let statuses = if next_first {
+            let next = status(&next_ops, &next);
+            (next, status(&given_up_ops, &given_up))
+        } else {
+            let given_up = status(&given_up_ops, &given_up);
+            (status(&next_ops, &next), given_up)
+        };
+        assert_eq!(statuses, (0, SEQ_MISORDERED), "{step} {next_first}");
+        harness.sequence = last + step;
+        assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
+        harness.finish();
+    }
+}
+
+/// Serves the harness's filesystem from an RPC server on a socket, as a mount does, whose
+/// program the harness then calls too: each connection's calls are answered on threads of its
+/// own, priority ones apart. Returns where the socket is, what stops the server, and its thread
+fn serve(harness: &mut Harness) -> (SocketDir, rpc::StopHandle, JoinHandle<()>) {
+    let socket_dir = SocketDir::create().unwrap();
+    let nfs = Nfs4::new(harness.fuse.clone(), false, "export");
+    let server = rpc::Server::bind(nfs, socket_dir.socket()).unwrap();
+    harness.nfs = server.program();
+    let stop = server.stop_handle();
+    (socket_dir, stop, std::thread::spawn(move || server.run()))
+}
+
+/// Sends a COMPOUND of `ops` over `stream`: its xid
+fn send_over(harness: &mut Harness, stream: &mut UnixStream, ops: &[(u32, Vec<u8>)]) -> u32 {
+    let call = harness.compound_call(1, ops, Some((test_user().uid, test_user().gid)));
+    rpc::write_record(stream, &call).unwrap();
+    harness.xid
+}
+
+/// The status of a COMPOUND's reply read from `stream`, by its xid
+fn reply_over(stream: &mut UnixStream) -> std::io::Result<(u32, u32)> {
+    let reply = rpc::read_record(stream)?;
+    let xid = u32::from_be_bytes(reply[..4].try_into().unwrap());
+    let (stat, results) = accepted(&reply, xid);
+    assert_eq!(stat, 0);
+    Ok((xid, u32::from_be_bytes(results[..4].try_into().unwrap())))
+}
+
+/// As `an_open_given_up_on_is_closed`, where the OPEN is answered once the request sent in its
+/// place has been read, but before a thread takes that up: the slot is still the OPEN's, and
+/// its open is ended all the same
+#[test]
+fn an_open_given_up_on_is_closed_though_answered_while_its_slot_is_its_own() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let file = harness.make_file("file", 0o644);
+    harness.attrs(&file, &[FATTR4_TYPE]);
+    let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
+    *harness.counters.held_name.lock() = Some("file".into());
+    let open = vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&root)),
+        (
+            OP_OPEN,
+            open_args(clientid, b"owner", 1, None, Some(b"file")),
+        ),
+    ];
+    let opening = harness.send_from_thread(&open);
+    harness.counters.wait_for_held_lookup();
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    let (call, arrival) = harness.read_now(&next);
+    harness.counters.answer_held_lookup();
+    assert_eq!(compound_result(&open, &opening.join().unwrap()).0, 0);
+    await_releases(&harness.fuse);
+    assert_eq!(open_handles(&harness), 0);
+    let reply = answer_read(&harness.nfs, &call, arrival);
+    assert_eq!(compound_result(&next, &reply).0, 0);
+    harness.finish();
+}
+
+/// A FILE_SYNC write is told that its client gave it up as its slot's next request is read,
+/// and again as that takes the slot, while the filesystem holds its FUSE_WRITE, which the
+/// filesystem answers all the same, as it may. The FSYNC sent then, which the filesystem holds
+/// until interrupted, is interrupted from the start, its call having been given up on: so the
+/// write ends. No request is interrupted twice
+#[test]
+fn a_request_sent_once_its_call_was_told_is_interrupted_from_the_start() {
+    let mut harness = start(false);
+    harness.start_session();
+    let file = harness.make_file("file", 0o644);
+    let interrupts = |harness: &Harness| harness.mounted.transport().interrupts_sent();
+    let counters = harness.counters.clone();
+    counters.takes_interrupts.store(true, Ordering::SeqCst);
+    counters.interruptible_fsyncs.store(true, Ordering::SeqCst);
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
+        // FILE_SYNC4
+        out.put_u32(2);
+        out.put_opaque(b"data");
+    });
+    let ops = vec![
+        harness.next_sequence(false),
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_WRITE, write),
+    ];
+    let writing = harness.send_from_thread(&ops);
+    counters.wait_for_held_writes(1);
+    let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
+    let (call, arrival) = harness.read_now(&next);
+    let when_read = interrupts(&harness);
+    let reply = answer_read(&harness.nfs, &call, arrival);
+    counters.hold_writes.store(false, Ordering::SeqCst);
+    counters.answer_held_writes();
+    // Its interrupt is queued as the session reads it, before it reaches the filesystem
+    counters.wait_for_fsyncs(1);
+    let when_synced = interrupts(&harness);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !writing.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ended = writing.is_finished();
+    let at_end = interrupts(&harness);
+    // Should it not have been interrupted
+    for (_, reply) in counters.fsyncs_until_interrupted.lock().drain(..) {
+        reply.error(Errno::EINTR);
+    }
+    let written = compound_result(&ops, &writing.join().unwrap()).0;
+    assert_eq!(compound_result(&next, &reply).0, 0);
+    assert!(ended, "the FSYNC sent once told was not interrupted");
+    assert_eq!((when_read, when_synced, at_end), (1, 2, 2));
+    assert_ne!(written, 0);
+    harness.finish();
+}
+
+/// A COMPOUND on `slot` of `session`, with `sequence`, that asks for the root's type
+fn getattr_on(session: &[u8; 16], slot: u32, sequence: u32) -> Ops {
+    vec![
+        sequence_on(session, slot, sequence),
+        (OP_PUTROOTFH, Vec::new()),
+        (OP_GETATTR, bitmap_of(&[FATTR4_TYPE])),
+    ]
+}
+
+/// Through the RPC server, with the slots as the macOS client takes them, lowest free first: a
+/// write on slot 0 that the filesystem holds, and 15 more of the file on slots 1 to 15 that wait
+/// for its lock, take every thread. Calls on slots 16 to 31, given up on for others, wait for
+/// one, then the client gives up on the 16 too. The calls given up on while queued are dropped,
+/// which leaves room to read the next requests, which tell the 16: those waiting for the lock
+/// fail, and the next requests are answered while the filesystem still holds the write
+#[test]
+fn calls_given_up_on_while_they_wait_for_a_thread_leave_room() {
+    let mut harness = start(false);
+    let (socket_dir, stop, running) = serve(&mut harness);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let file = harness.make_file("file", 0o644);
+    let mut stream = UnixStream::connect(socket_dir.socket()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let counters = harness.counters.clone();
+    let writes = || counters.writes.load(Ordering::SeqCst);
+    let writes_before = writes();
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    // Slot 0 is the harness's too: its sequence ids go on from the harness's
+    let first = harness.sequence + 1;
+    let sequence = |slot: u32, n: u32| if slot == 0 { first + n - 1 } else { n };
+    let slots = 0..rpc::WORKERS as u32;
+    let mut written = Vec::new();
+    for slot in slots.clone() {
+        let ops = write_on(&session, slot, sequence(slot, 1), &file, b"given up");
+        written.push(send_over(&mut harness, &mut stream, &ops));
+        if slot == 0 {
+            counters.wait_for_held_writes(1);
+        }
+    }
+    // Each taken up by a thread, so that none still waits in the queue, where the next request
+    // for its slot would drop it unanswered, nor has yet to lock the file: one given up on as its
+    // WRITE began would lock it once the held write is answered, as an operation begun finishes
+    wait_until("the others wait for the file's lock", || {
+        harness.fuse.lock_waiters() == rpc::WORKERS - 1
+    });
+    // Calls on slots 16 to 31 then wait for a thread, and their processes are interrupted: each
+    // is given up on for the slot's next, which takes its place in the queue
+    let (mut wanted, mut given_up) = (Vec::new(), Vec::new());
+    for n in [1, 2] {
+        for slot in rpc::WORKERS as u32..2 * rpc::WORKERS as u32 {
+            let xid = send_over(&mut harness, &mut stream, &getattr_on(&session, slot, n));
+            if n == 2 { &mut wanted } else { &mut given_up }.push(xid);
+        }
+    }
+    for slot in slots {
+        let ops = [
+            sequence_on(&session, slot, sequence(slot, 2)),
+            (OP_PUTROOTFH, Vec::new()),
+        ];
+        wanted.push(send_over(&mut harness, &mut stream, &ops));
+    }
+    let mut statuses = HashMap::new();
+    while !wanted.iter().all(|xid| statuses.contains_key(xid)) {
+        let Ok((xid, status)) = reply_over(&mut stream) else {
+            break;
+        };
+        statuses.insert(xid, status);
+    }
+    let while_held = wanted.iter().all(|xid| statuses.get(xid) == Some(&0));
+    let interrupts = harness.mounted.transport().interrupts_sent();
+    counters.hold_writes.store(false, Ordering::SeqCst);
+    counters.answer_held_writes();
+    let held = written[0];
+    while !statuses.contains_key(&held) {
+        let Ok((xid, status)) = reply_over(&mut stream) else {
+            break;
+        };
+        statuses.insert(xid, status);
+    }
+    let reached = writes() - writes_before;
+    drop(stream);
+    stop.stop();
+    running.join().unwrap();
+    harness.finish();
+    assert!(while_held, "replies: {statuses:?}");
+    assert_eq!(statuses.get(&held), Some(&0));
+    // Those waiting for the lock failed
+    assert!(written[1..].iter().all(|xid| statuses.get(xid) != Some(&0)));
+    assert!(given_up.iter().all(|xid| !statuses.contains_key(xid)));
+    assert!(interrupts > 0);
+    assert_eq!(reached, 1);
 }
 
 #[test]
@@ -3031,7 +3752,7 @@ fn a_create_opens_a_file_made_since_it_was_looked_up() {
 }
 
 #[test]
-fn a_commit_syncs_the_handle_an_upgrade_replaced() {
+fn a_commit_syncs_each_handle_of_an_open() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o600);
@@ -3057,6 +3778,72 @@ fn a_commit_syncs_the_handle_an_upgrade_replaced() {
         (OP_PUTFH, opaque_args(&file)),
         (OP_CLOSE, close_args(&stateid)),
     ]);
+    harness.finish();
+}
+
+/// Two of a user's processes open a file, one to read and then one to write. macOS's client
+/// sends both OPENs as the user's open-owner, and the second asks to read as well, then to write
+/// alone if that is refused. It opens the file for just that, as open(2) would, rather than for
+/// both, which the filesystem may refuse where it allows each. What goes through the open, a
+/// lock too, goes through a handle opened for it, or else the last: macOS sends a write lock
+/// through an open only for reading for flock(LOCK_EX)
+#[test]
+fn an_owners_second_open_opens_the_file_for_just_what_it_asks() {
+    let mut harness = start(false);
+    let counters = Arc::clone(&harness.counters);
+    counters.handles_by_access.store(true, Ordering::SeqCst);
+    counters.setlk.store(true, Ordering::SeqCst);
+    let clientid = harness.start_session();
+    let file = harness.make_file("file", 0o600);
+    let opened_for = |access| handle_by_access(node_of(&file), access);
+    let open = |access| open_args(clientid, b"user", access, None, None);
+    let on = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let lock = |stateid: &[u8], owner: &[u8], lock_type: u32| {
+        let mut lock = lock_args(stateid, clientid, owner, 0, 10);
+        // READ_LT or WRITE_LT
+        lock[..4].copy_from_slice(&lock_type.to_be_bytes());
+        on(OP_LOCK, lock)
+    };
+    let (status, stateid) = harness.open(&file, open(1));
+    assert_eq!(status, 0);
+    harness.ok(&lock(&stateid, b"flock", 2));
+    counters.refuse_read_write.store(true, Ordering::SeqCst);
+    assert_eq!(harness.open(&file, open(3)).0, ACCESS);
+    let (status, opened) = harness.open(&file, open(2));
+    assert_eq!(status, 0);
+    // The same open, with a handle for each. Another for what it has a handle for opens
+    // nothing more
+    assert_eq!(opened[4..], stateid[4..]);
+    assert_eq!(harness.open(&file, open(2)).0, 0);
+    assert_eq!(counters.open.load(Ordering::SeqCst), 2);
+    let read = io_args(&stateid, 0, |out| out.put_u32(4));
+    harness.ok(&on(OP_READ, read));
+    let write = io_args(&stateid, 0, |out| {
+        out.put_u32(2);
+        out.put_opaque(b"data");
+    });
+    harness.ok(&on(OP_WRITE, write));
+    let truncate = setattr_args(FATTR4_SIZE, &1u64.to_be_bytes());
+    harness.ok(&on(OP_SETATTR, [&stateid[..], &truncate[16..]].concat()));
+    harness.ok(&lock(&stateid, b"writer", 2));
+    harness.ok(&lock(&stateid, b"reader", 1));
+    let (read_only, write_only) = (opened_for(libc::O_RDONLY), opened_for(libc::O_WRONLY));
+    assert_eq!(*counters.io_handles.lock(), [read_only, write_only]);
+    assert_eq!(counters.truncates_with_handle.load(Ordering::SeqCst), 1);
+    // c_short on macOS
+    #[allow(clippy::unnecessary_cast)]
+    let (read_lock, write_lock) = (libc::F_RDLCK as i32, libc::F_WRLCK as i32);
+    assert_eq!(
+        *counters.setlks.lock(),
+        [
+            (read_only, write_lock),
+            (write_only, write_lock),
+            (read_only, read_lock)
+        ]
+    );
+    harness.ok(&on(OP_CLOSE, close_args(&stateid)));
+    await_releases(&harness.fuse);
+    assert_eq!(counters.open.load(Ordering::SeqCst), 0);
     harness.finish();
 }
 
@@ -3198,7 +3985,7 @@ fn a_lock_taken_as_its_open_closes_is_dropped() {
         let id = u64::from_be_bytes(body[4..12].try_into().unwrap());
         // A second LOCK has found where its lock goes, as another request closes the file:
         // which drops the lock-owner's locks, and forgets its stateid
-        let target = harness.nfs.lock_target(id, node).unwrap();
+        let target = harness.nfs.lock_target(id, node, LockType::Write).unwrap();
         harness.ok(&[
             (OP_PUTFH, opaque_args(&file)),
             (OP_CLOSE, close_args(&stateid)),
@@ -3325,14 +4112,14 @@ fn opens_and_locks() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let root = handle_of(ROOT);
-    // An open that creates, written and read through its stateid, then closed. Only POSIX
-    // locks are promised: no confirmation, as in NFSv4.0
+    // An open that creates, written and read through its stateid, then closed. POSIX locks
+    // are promised, and that the file stays open if removed: no confirmation, as in NFSv4.0
     let open = open_args(clientid, b"owner", 3, Some((0, 0o640)), Some(b"file"));
     let (status, body) = harness.compound(&[(OP_PUTFH, opaque_args(&root)), (OP_OPEN, open)]);
     assert_eq!(status, 0);
     let stateid = body[..16].to_vec();
-    // rflags, after the change_info4
-    assert_eq!(body[36..40], 4u32.to_be_bytes());
+    // rflags, after the change_info4: OPEN4_RESULT_LOCKTYPE_POSIX and _PRESERVE_UNLINKED
+    assert_eq!(body[36..40], 12u32.to_be_bytes());
     let file = harness.lookup(&root, "file");
     let data: Vec<u8> = (0..10_000u32).map(|index| index as u8).collect();
     let write = io_args(&stateid, 0, |out| {
@@ -3436,6 +4223,81 @@ fn opens_and_locks() {
     ]);
     let open = open_args(clientid, b"owner", 1, None, Some(b"missing"));
     assert_eq!(harness.open(&root, open).0, NOENT);
+    harness.finish();
+}
+
+/// What OPEN4_RESULT_PRESERVE_UNLINKED promises, for which a client removes a file it has open
+/// rather than rename it to a ".nfs" name: the file is still written and read through its open
+/// until CLOSE releases it, once the COMPOUND is done
+#[test]
+fn a_file_removed_while_open_stays_open() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let open = open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"file"));
+    let (status, stateid) = harness.open(&root, open);
+    assert_eq!(status, 0);
+    let file = harness.lookup(&root, "file");
+    harness.ok(&remove_ops(&root, b"file"));
+    let write = io_args(&stateid, 0, |out| {
+        out.put_u32(0);
+        out.put_opaque(b"hello");
+    });
+    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    let read = io_args(&stateid, 0, |out| out.put_u32(100));
+    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+    assert_eq!(Reader::new(&body[4..]).opaque(), Ok(&b"hello"[..]));
+    // Opened again by its handle (CLAIM_FH): which gets the open it has, and no other handle
+    let mut reopen = saved_and_current(&root, &file);
+    reopen.push((OP_OPEN, open_args(clientid, b"owner", 1, None, None)));
+    assert_eq!(harness.ok(&reopen)[4..16], stateid[4..]);
+    assert_eq!(harness.counters.open.load(Ordering::SeqCst), 1);
+    // Closed as macOS's client closes, asking for the attributes after: which the file still
+    // has, though the filesystem frees it once its handle is released
+    harness
+        .counters
+        .free_at_release
+        .store(true, Ordering::SeqCst);
+    let getattr = || (OP_GETATTR, bitmap_of(&[FATTR4_TYPE]));
+    harness.ok(&[
+        (OP_PUTFH, opaque_args(&file)),
+        (OP_CLOSE, close_args(&stateid)),
+        getattr(),
+    ]);
+    await_releases(&harness.fuse);
+    let ops = [(OP_PUTFH, opaque_args(&file)), getattr()];
+    assert_eq!(harness.status(&ops), STALE);
+    harness.finish();
+}
+
+/// Reads and writes through an open of a file that the filesystem has since answered is a
+/// directory fail as without an open, and reach nothing. Not with NFS4ERR_BAD_STATEID, which
+/// would have the client recover its state
+#[test]
+fn an_open_reads_and_writes_nothing_once_its_node_is_a_directory() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let root = handle_of(ROOT);
+    let open = open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"file"));
+    let (status, stateid) = harness.open(&root, open);
+    assert_eq!(status, 0);
+    let file = harness.lookup(&root, "file");
+    let on = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let lock = lock_args(&stateid, clientid, b"locker", 0, 1);
+    let lock_stateid = harness.ok(&on(OP_LOCK, lock))[..16].to_vec();
+    *harness.counters.retyped.lock() = Some((node_of(&file), FileType::Directory));
+    assert_eq!(harness.attrs(&file, &[FATTR4_TYPE]), NF4DIR.to_be_bytes());
+    let write = io_args(&stateid, 0, |out| {
+        out.put_u32(0);
+        out.put_opaque(b"data");
+    });
+    // Through the lock taken through the open, as the client sends what a lock holder reads
+    let read = io_args(&lock_stateid, 0, |out| out.put_u32(100));
+    assert_eq!(harness.status(&on(OP_WRITE, write)), ISDIR);
+    assert_eq!(harness.status(&on(OP_READ, read)), ISDIR);
+    assert_eq!(harness.counters.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.counters.reads.load(Ordering::SeqCst), 0);
+    harness.ok(&on(OP_CLOSE, close_args(&stateid)));
     harness.finish();
 }
 

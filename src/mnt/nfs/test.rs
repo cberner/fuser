@@ -19,12 +19,19 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use parking_lot::Mutex;
+use zerocopy::FromBytes;
 use zerocopy::FromZeros;
+use zerocopy::IntoBytes;
 
+use super::fuse::CASE_INSENSITIVE;
 use super::fuse::Fuse;
 use super::fuse::OpenFile;
 use super::fuse::PendingCall;
 use super::fuse::ROOT;
+use super::fuse::S_IFDIR;
+use super::fuse::S_IFIFO;
+use super::fuse::S_IFLNK;
+use super::fuse::S_IFMT;
 use super::fuse::S_IFREG;
 use super::fuse::as_caller;
 use super::fuse::within_call;
@@ -57,6 +64,7 @@ use crate::ReplyOpen;
 use crate::ReplyStatfs;
 use crate::ReplyWrite;
 use crate::Request;
+use crate::RequestId;
 use crate::Session;
 use crate::SessionACL;
 use crate::TimeOrNow;
@@ -64,6 +72,12 @@ use crate::WriteFlags;
 use crate::channel::Channel;
 use crate::dev_fuse::DevFuse;
 use crate::ll::flags::fattr_flags::FattrFlags;
+use crate::ll::fuse_abi::fuse_entry_out;
+use crate::ll::fuse_abi::fuse_mkdir_in;
+use crate::ll::fuse_abi::fuse_opcode;
+use crate::ll::fuse_abi::fuse_out_header;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::ll::fuse_abi::fuse_rename_in;
 use crate::ll::fuse_abi::fuse_setattr_in;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -92,19 +106,33 @@ pub(crate) struct Counters {
     /// The largest write received
     pub(crate) largest_write: AtomicU64,
     pub(crate) reads: AtomicU64,
+    pub(crate) writes: AtomicU64,
     pub(crate) fsyncs: AtomicU64,
     /// Lookups yet to miss a name that is there, as one just before the name was made would
     pub(crate) missing_lookups: AtomicU64,
     /// The file handles synced
     pub(crate) synced: Mutex<Vec<u64>>,
-    /// Whether syncs are answered two at a time: the first once the second has come, as that of
-    /// a filesystem that takes its time is
-    pub(crate) paired_fsyncs: AtomicBool,
+    /// Whether writes and syncs are left unanswered once done, as those of a filesystem that
+    /// takes its time are, until `answer_held_writes` and `answer_held_fsyncs`
+    pub(crate) hold_writes: AtomicBool,
+    pub(crate) held_writes: Mutex<Vec<(ReplyWrite, u32)>>,
+    pub(crate) hold_fsyncs: AtomicBool,
+    pub(crate) held_fsyncs: Mutex<Vec<ReplyEmpty>>,
     /// Whether opens are answered two at a time, as two made at once may be: the first once
     /// the second has come, and with file handles that differ
     pub(crate) paired_opens: AtomicBool,
+    /// Whether opens are answered with a file handle for the node and access opened: see
+    /// `handle_by_access`
+    pub(crate) handles_by_access: AtomicBool,
+    /// Whether opens to both read and write are refused, as by a filesystem that opens a file
+    /// for one or the other
+    pub(crate) refuse_read_write: AtomicBool,
+    /// The file handle of each read and write
+    pub(crate) io_handles: Mutex<Vec<u64>>,
     /// Whether setlk is answered, by a filesystem that then has locks but not getlk
     pub(crate) setlk: AtomicBool,
+    /// The file handle and lock type of each setlk answered
+    pub(crate) setlks: Mutex<Vec<(u64, i32)>>,
     /// The owners whose locks setlk was asked to drop
     pub(crate) unlocked: Mutex<Vec<u64>>,
     /// Flushes yet to fail, as those of a filesystem that could not complete a write do
@@ -113,10 +141,21 @@ pub(crate) struct Counters {
     pub(crate) flushes: AtomicU64,
     pub(crate) creates: AtomicU64,
     pub(crate) setattrs: AtomicU64,
+    /// The renames, links and removals that came
+    pub(crate) name_changes: AtomicU64,
+    /// The links of a directory that came, which the kernel never asks for
+    pub(crate) dir_links: AtomicU64,
     /// Whether `access`, `flush` and `create` are answered as by a filesystem without them
     pub(crate) no_access: AtomicBool,
     pub(crate) no_flush: AtomicBool,
     pub(crate) no_create: AtomicBool,
+    /// Whether interrupts are taken, as by a filesystem that acts on them, rather than refused
+    /// as by one without `interrupt`, which has no more sent
+    pub(crate) takes_interrupts: AtomicBool,
+    /// Whether syncs are left unanswered until interrupted, then fail with EINTR, as those of a
+    /// filesystem that ends a request only then: the syncs so left, by request
+    pub(crate) interruptible_fsyncs: AtomicBool,
+    pub(crate) fsyncs_until_interrupted: Mutex<Vec<(RequestId, ReplyEmpty)>>,
     /// Attribute changes yet to be refused, as those the caller may not make are
     pub(crate) failing_setattrs: AtomicU64,
     /// What setlk fails with, if not zero
@@ -125,6 +164,23 @@ pub(crate) struct Counters {
     pub(crate) getattr_uids: Mutex<Vec<Option<u32>>>,
     /// Whether a directory is listed as "." without end, as by a filesystem gone wrong
     pub(crate) endless_listing: AtomicBool,
+    /// Whether a directory is listed as it was when it was opened, at offsets into what it held
+    /// then, as by a filesystem that keeps a listing with its handle, as libfuse's high-level
+    /// API does
+    pub(crate) snapshot_listings: AtomicBool,
+    /// How often a directory was opened
+    pub(crate) dirs_opened: AtomicU64,
+    /// Directory handles open now
+    pub(crate) open_dirs: AtomicU64,
+    /// How often a directory's entries were asked for
+    pub(crate) readdirs: AtomicU64,
+    /// Whether directory listings are left unanswered once read, until `answer_held_readdirs`
+    pub(crate) hold_readdirs: AtomicBool,
+    pub(crate) held_readdirs: Mutex<Vec<ReplyDirectory>>,
+    /// Whether opens of directories are left unanswered once done, until
+    /// `answer_held_opendirs`, each with the handle it is to be answered with
+    pub(crate) hold_opendirs: AtomicBool,
+    pub(crate) held_opendirs: Mutex<Vec<(ReplyOpen, u64)>>,
     /// Whether files are answered to be larger than FUSE's offsets reach, as by such a one
     pub(crate) oversized: AtomicBool,
     /// Whether statfs panics, as a filesystem with a bug does
@@ -153,9 +209,24 @@ pub(crate) struct Counters {
     pub(crate) held_name: Mutex<Option<OsString>>,
     /// The lookup left unanswered, with what it is to be answered with
     pub(crate) held_lookup: Mutex<Option<(ReplyEntry, Result<FileAttr, Errno>)>>,
+    /// The node whose next getattr is left unanswered likewise, until `answer_held_getattr`
+    pub(crate) held_getattr_node: Mutex<Option<u64>>,
+    /// The getattr left unanswered, with the attributes the node had when asked
+    pub(crate) held_getattr: Mutex<Option<(ReplyAttr, FileAttr)>>,
+    /// The name whose next lookup waits in the filesystem, on the thread that took it, until
+    /// `gate_open`, and is answered from what the filesystem holds then: as by a filesystem that
+    /// answers requests in any order, so that one sent before another is answered after it
+    pub(crate) gated_name: Mutex<Option<OsString>>,
+    /// Whether the lookup of `gated_name` waits
+    pub(crate) gated: AtomicBool,
+    pub(crate) gate_open: AtomicBool,
     /// Whether flushes are left unanswered likewise, until `answer_held_flushes`
     pub(crate) hold_flushes: AtomicBool,
     pub(crate) held_flushes: Mutex<Vec<ReplyEmpty>>,
+    /// Whether removals of directories are left unanswered once done, until
+    /// `answer_held_rmdirs`
+    pub(crate) hold_rmdirs: AtomicBool,
+    pub(crate) held_rmdirs: Mutex<Vec<ReplyEmpty>>,
     /// Whether a flush takes a while, as one with data to write out does
     pub(crate) slow_flushes: AtomicBool,
     /// Each file handle that a flush was done with, and with `true` each one released
@@ -163,14 +234,28 @@ pub(crate) struct Counters {
     pub(crate) destroyed: AtomicBool,
     /// The file handles that were open when the filesystem was destroyed
     pub(crate) open_when_destroyed: AtomicU64,
+    /// And the directory handles
+    pub(crate) open_dirs_when_destroyed: AtomicU64,
+    /// Whether the id of a node removed goes to the next node made, the last removed first, as
+    /// by a filesystem that frees ids as it removes nodes rather than once they are forgotten.
+    /// Tests remove a file so only once its handles are released, as the module docs ask
+    pub(crate) reuse_ids: AtomicBool,
+    /// Whether a removed file is freed as a handle of it is released, as by a filesystem that
+    /// keeps a file it removes for the handles open on it alone
+    pub(crate) free_at_release: AtomicBool,
+    /// A node, and the type it has once its attributes are next asked for or changed, as when
+    /// another program replaces a passthrough's file with one of another type, which the
+    /// backing filesystem gives the same inode number
+    pub(crate) retyped: Mutex<Option<(u64, FileType)>>,
+    /// The type of the nodes made, and that links are answered with, in place of the one
+    /// asked for, as a filesystem gone wrong might have
+    pub(crate) created_kind: Mutex<Option<FileType>>,
 }
 
 impl Counters {
-    /// Waits for `count` reads to be held
+    /// Waits for `count` reads to be held, failing should they not be within 10 seconds
     pub(crate) fn wait_for_held_reads(&self, count: usize) {
-        while self.held_reads.lock().len() < count {
-            std::thread::yield_now();
-        }
+        wait_until("reads held", || self.held_reads.lock().len() >= count);
     }
 
     /// Answers the reads held so far
@@ -180,11 +265,9 @@ impl Counters {
         }
     }
 
-    /// Waits for the lookup of `held_name` to be held
+    /// Waits for the lookup of `held_name` to be held, failing should none be within 10 seconds
     pub(crate) fn wait_for_held_lookup(&self) {
-        while self.held_lookup.lock().is_none() {
-            std::thread::yield_now();
-        }
+        wait_until("a lookup held", || self.held_lookup.lock().is_some());
     }
 
     /// Answers the lookup held
@@ -193,11 +276,21 @@ impl Counters {
         answer_lookup(reply, found);
     }
 
-    /// Waits for `count` flushes to be held
+    /// Waits for the getattr of `held_getattr_node` to be held, failing should none be within 10
+    /// seconds
+    pub(crate) fn wait_for_held_getattr(&self) {
+        wait_until("a getattr held", || self.held_getattr.lock().is_some());
+    }
+
+    /// Answers the getattr held
+    pub(crate) fn answer_held_getattr(&self) {
+        let (reply, attr) = self.held_getattr.lock().take().expect("a getattr held");
+        reply.attr(&TTL, &attr);
+    }
+
+    /// Waits for `count` flushes to be held, failing should they not be within 10 seconds
     pub(crate) fn wait_for_held_flushes(&self, count: usize) {
-        while self.held_flushes.lock().len() < count {
-            std::thread::yield_now();
-        }
+        wait_until("flushes held", || self.held_flushes.lock().len() >= count);
     }
 
     /// Answers the flushes held so far
@@ -205,6 +298,120 @@ impl Counters {
         let held = std::mem::take(&mut *self.held_flushes.lock());
         for reply in held {
             reply.ok();
+        }
+    }
+
+    /// Waits for `count` removals of directories to be held, failing should they not be within
+    /// 10 seconds
+    pub(crate) fn wait_for_held_rmdirs(&self, count: usize) {
+        wait_until("removals of directories held", || {
+            self.held_rmdirs.lock().len() >= count
+        });
+    }
+
+    /// Answers the removals of directories held so far
+    pub(crate) fn answer_held_rmdirs(&self) {
+        let held = std::mem::take(&mut *self.held_rmdirs.lock());
+        for reply in held {
+            reply.ok();
+        }
+    }
+
+    /// Holds nothing more, lets the gated lookup on, and answers what is held: as a test that
+    /// holds requests ends, however it does, so that the threads that wait for them end too.
+    /// What is to be held is cleared before what is held is answered, and the filesystem reads
+    /// the one and holds a request in the other under a lock that this takes too, so none is
+    /// held once this is done
+    pub(crate) fn let_held_go(&self) {
+        *self.held_name.lock() = None;
+        *self.held_getattr_node.lock() = None;
+        self.gate_open.store(true, Ordering::SeqCst);
+        self.hold_reads.store(false, Ordering::SeqCst);
+        self.hold_flushes.store(false, Ordering::SeqCst);
+        self.hold_writes.store(false, Ordering::SeqCst);
+        self.hold_fsyncs.store(false, Ordering::SeqCst);
+        self.hold_readdirs.store(false, Ordering::SeqCst);
+        self.hold_rmdirs.store(false, Ordering::SeqCst);
+        self.hold_opendirs.store(false, Ordering::SeqCst);
+        let lookup = self.held_lookup.lock().take();
+        if let Some((reply, found)) = lookup {
+            answer_lookup(reply, found);
+        }
+        let getattr = self.held_getattr.lock().take();
+        if let Some((reply, attr)) = getattr {
+            reply.attr(&TTL, &attr);
+        }
+        self.answer_held_reads();
+        self.answer_held_flushes();
+        self.answer_held_writes();
+        self.answer_held_fsyncs();
+        self.answer_held_readdirs();
+        self.answer_held_rmdirs();
+        self.answer_held_opendirs();
+    }
+
+    /// Waits for `count` writes to be held, failing should they not be within 10 seconds
+    pub(crate) fn wait_for_held_writes(&self, count: usize) {
+        wait_until("writes held", || self.held_writes.lock().len() >= count);
+    }
+
+    /// Answers the writes held so far
+    pub(crate) fn answer_held_writes(&self) {
+        let held = std::mem::take(&mut *self.held_writes.lock());
+        for (reply, size) in held {
+            reply.written(size);
+        }
+    }
+
+    /// Waits for `count` syncs to be held, failing should they not be within 10 seconds
+    pub(crate) fn wait_for_held_fsyncs(&self, count: usize) {
+        wait_until("syncs held", || self.held_fsyncs.lock().len() >= count);
+    }
+
+    /// Answers the syncs held so far
+    pub(crate) fn answer_held_fsyncs(&self) {
+        let held = std::mem::take(&mut *self.held_fsyncs.lock());
+        for reply in held {
+            reply.ok();
+        }
+    }
+
+    /// Waits for `count` syncs to have reached the filesystem, whether or not they were answered
+    /// since, failing should they not have within 10 seconds
+    pub(crate) fn wait_for_fsyncs(&self, count: u64) {
+        wait_until("syncs reached", || {
+            self.fsyncs.load(Ordering::SeqCst) >= count
+        });
+    }
+    /// Waits for `count` directory listings to be held, failing should they not be within 10
+    /// seconds
+    pub(crate) fn wait_for_held_readdirs(&self, count: usize) {
+        wait_until("directory listings held", || {
+            self.held_readdirs.lock().len() >= count
+        });
+    }
+
+    /// Answers the directory listings held so far
+    pub(crate) fn answer_held_readdirs(&self) {
+        let held = std::mem::take(&mut *self.held_readdirs.lock());
+        for reply in held {
+            reply.ok();
+        }
+    }
+
+    /// Waits for `count` opens of directories to be held, failing should they not be within 10
+    /// seconds
+    pub(crate) fn wait_for_held_opendirs(&self, count: usize) {
+        wait_until("opens of directories held", || {
+            self.held_opendirs.lock().len() >= count
+        });
+    }
+
+    /// Answers the opens of directories held so far
+    pub(crate) fn answer_held_opendirs(&self) {
+        let held = std::mem::take(&mut *self.held_opendirs.lock());
+        for (reply, fh) in held {
+            reply.opened(FileHandle(fh), FopenFlags::empty());
         }
     }
 }
@@ -227,11 +434,34 @@ pub(crate) struct MemFs {
     capabilities: InitFlags,
     /// The first of a pair of opens, yet to be answered
     first_open: Mutex<Option<ReplyOpen>>,
-    /// The first of a pair of syncs, yet to be answered
-    first_fsync: Mutex<Option<ReplyEmpty>>,
+    /// The last directory handle opened
+    last_dir_handle: AtomicU64,
+    /// What each directory open now held when it was opened, by its handle: see
+    /// `Counters::snapshot_listings`
+    snapshots: Mutex<HashMap<u64, Vec<Entry>>>,
+    /// The ids of the nodes removed while `Counters::reuse_ids` is set, which the next nodes
+    /// made are given
+    free_ids: Mutex<Vec<u64>>,
 }
 
+/// A directory's entry, as listed: its node, type and name
+type Entry = (u64, FileType, OsString);
+
 impl MemFs {
+    /// Waits, for the lookup of `Counters::gated_name`, until `Counters::gate_open`
+    fn wait_at_gate(&self, name: &OsStr) {
+        let mut gated_name = self.counters.gated_name.lock();
+        if gated_name.as_deref() != Some(name) {
+            return;
+        }
+        *gated_name = None;
+        drop(gated_name);
+        self.counters.gated.store(true, Ordering::SeqCst);
+        while !self.counters.gate_open.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub(crate) fn new(counters: Arc<Counters>) -> Self {
         let fs = MemFs {
             nodes: Mutex::default(),
@@ -239,7 +469,9 @@ impl MemFs {
             counters,
             capabilities: InitFlags::empty(),
             first_open: Mutex::default(),
-            first_fsync: Mutex::default(),
+            last_dir_handle: AtomicU64::new(0),
+            snapshots: Mutex::default(),
+            free_ids: Mutex::default(),
         };
         let root = fs.node(1, 1, FileType::Directory, 0o755);
         fs.nodes.lock().insert(1, root);
@@ -314,7 +546,9 @@ impl MemFs {
         if dir.children.contains_key(name) {
             return Err(Errno::EEXIST);
         }
-        let ino = self.next_ino.fetch_add(1, Ordering::SeqCst);
+        let reused = self.free_ids.lock().pop();
+        let ino = reused.unwrap_or_else(|| self.next_ino.fetch_add(1, Ordering::SeqCst));
+        let kind = self.counters.created_kind.lock().unwrap_or(kind);
         let mut node = self.node(ino, parent, kind, perm);
         node.direct = name.as_bytes().starts_with(b"direct");
         node.keep_cache = name.as_bytes().starts_with(b"cached");
@@ -342,7 +576,45 @@ impl MemFs {
             _ => {}
         }
         nodes.get_mut(&parent).unwrap().children.remove(name);
+        self.drop_link(&mut nodes, ino);
         Ok(())
+    }
+
+    /// Takes one of a node's names away. One that no name leads to any more has no links: it is
+    /// freed while `Counters::reuse_ids` is set, and else kept, as until a FORGET
+    fn drop_link(&self, nodes: &mut HashMap<u64, Node>, ino: u64) {
+        let node = nodes.get_mut(&ino).unwrap();
+        node.attr.nlink = node.attr.nlink.saturating_sub(1);
+        if node.attr.nlink == 0 && self.counters.reuse_ids.load(Ordering::SeqCst) {
+            nodes.remove(&ino);
+            self.free_ids.lock().push(ino);
+        }
+    }
+
+    /// Gives a node the type that the test has it take: see `Counters::retyped`
+    fn retype(&self, node: &mut Node) {
+        let retyped = self
+            .counters
+            .retyped
+            .lock()
+            .take_if(|(ino, _)| *ino == node.attr.ino.0);
+        if let Some((_, kind)) = retyped {
+            node.attr.kind = kind;
+        }
+    }
+
+    /// What a directory holds, "." and ".." first, in the order it is listed
+    fn entries(&self, ino: u64) -> Vec<Entry> {
+        let nodes = self.nodes.lock();
+        let node = &nodes[&ino];
+        let mut entries = vec![
+            (ino, FileType::Directory, OsString::from(".")),
+            (node.parent, FileType::Directory, OsString::from("..")),
+        ];
+        for (name, child) in &node.children {
+            entries.push((*child, nodes[child].attr.kind, name.clone()));
+        }
+        entries
     }
 }
 
@@ -359,10 +631,15 @@ impl Filesystem for MemFs {
         self.counters
             .open_when_destroyed
             .store(open, Ordering::SeqCst);
+        let open_dirs = self.counters.open_dirs.load(Ordering::SeqCst);
+        self.counters
+            .open_dirs_when_destroyed
+            .store(open_dirs, Ordering::SeqCst);
         self.counters.destroyed.store(true, Ordering::SeqCst);
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        self.wait_at_gate(name);
         let nodes = self.nodes.lock();
         let Some(dir) = nodes.get(&parent.0) else {
             reply.error(Errno::ENOENT);
@@ -379,7 +656,16 @@ impl Filesystem for MemFs {
                 left.checked_sub(1)
             })
             .is_ok();
-        let found = match dir.children.get(name).map(|ino| nodes[ino].attr) {
+        // One that asked to be case-insensitive finds a name in any case, as on APFS
+        let ignore_case = self.capabilities.contains(CASE_INSENSITIVE);
+        let in_any_case = |(child, _): &(&OsString, &u64)| {
+            ignore_case && child.as_bytes().eq_ignore_ascii_case(name.as_bytes())
+        };
+        let child = dir.children.get(name).or_else(|| {
+            let mut children = dir.children.iter();
+            children.find(in_any_case).map(|(_, child)| child)
+        });
+        let found = match child.map(|ino| nodes[ino].attr) {
             Some(attr) if !missed => Ok(self.entry_attr(attr)),
             _ => Err(Errno::ENOENT),
         };
@@ -398,8 +684,18 @@ impl Filesystem for MemFs {
         if error != 0 {
             return reply.error(Errno::from_i32(error));
         }
-        match self.nodes.lock().get(&ino.0) {
-            Some(node) => reply.attr(&TTL, &self.checked_size(node.attr)),
+        match self.nodes.lock().get_mut(&ino.0) {
+            Some(node) => {
+                self.retype(node);
+                let attr = self.checked_size(node.attr);
+                let mut held_node = self.counters.held_getattr_node.lock();
+                if *held_node == Some(ino.0) {
+                    *held_node = None;
+                    *self.counters.held_getattr.lock() = Some((reply, attr));
+                } else {
+                    reply.attr(&TTL, &attr);
+                }
+            }
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -446,6 +742,7 @@ impl Filesystem for MemFs {
             reply.error(Errno::ENOENT);
             return;
         };
+        self.retype(node);
         let time = |given: TimeOrNow| match given {
             TimeOrNow::SpecificTime(at) => at,
             TimeOrNow::Now => SystemTime::now(),
@@ -499,6 +796,7 @@ impl Filesystem for MemFs {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         match self.remove(parent.0, name, false) {
             Ok(()) => reply.ok(),
             Err(errno) => reply.error(errno),
@@ -506,8 +804,17 @@ impl Filesystem for MemFs {
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         match self.remove(parent.0, name, true) {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                // Read with those held locked, for `Counters::let_held_go`
+                let mut held = self.counters.held_rmdirs.lock();
+                if self.counters.hold_rmdirs.load(Ordering::SeqCst) {
+                    return held.push(reply);
+                }
+                drop(held);
+                reply.ok();
+            }
             Err(errno) => reply.error(errno),
         }
     }
@@ -542,6 +849,7 @@ impl Filesystem for MemFs {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         let mut nodes = self.nodes.lock();
         let Some(ino) = nodes
             .get_mut(&parent.0)
@@ -550,12 +858,15 @@ impl Filesystem for MemFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        nodes
+        let replaced = nodes
             .get_mut(&newparent.0)
             .unwrap()
             .children
             .insert(newname.to_owned(), ino);
         nodes.get_mut(&ino).unwrap().parent = newparent.0;
+        if let Some(replaced) = replaced {
+            self.drop_link(&mut nodes, replaced);
+        }
         reply.ok();
     }
 
@@ -579,7 +890,9 @@ impl Filesystem for MemFs {
             libc::O_WRONLY => 0o200,
             _ => 0o600,
         };
-        if node.attr.perm & needed_bits != needed_bits {
+        let refused =
+            access == libc::O_RDWR && self.counters.refuse_read_write.load(Ordering::SeqCst);
+        if node.attr.perm & needed_bits != needed_bits || refused {
             reply.error(Errno::EACCES);
             return;
         }
@@ -588,7 +901,9 @@ impl Filesystem for MemFs {
             self.counters.write_opens.fetch_add(1, Ordering::SeqCst);
         }
         let flags = open_flags(node.direct, node.keep_cache);
-        if !self.counters.paired_opens.load(Ordering::SeqCst) {
+        if self.counters.handles_by_access.load(Ordering::SeqCst) {
+            reply.opened(FileHandle(handle_by_access(ino.0, access)), flags);
+        } else if !self.counters.paired_opens.load(Ordering::SeqCst) {
             reply.opened(FileHandle(ino.0), flags);
         } else if let Some(first) = self.first_open.lock().take() {
             first.opened(FileHandle(1), flags);
@@ -602,7 +917,7 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
@@ -610,6 +925,7 @@ impl Filesystem for MemFs {
         reply: ReplyData,
     ) {
         self.counters.reads.fetch_add(1, Ordering::SeqCst);
+        self.counters.io_handles.lock().push(fh.0);
         let nodes = self.nodes.lock();
         let node = &nodes[&ino.0];
         let data = &node.data;
@@ -620,19 +936,20 @@ impl Filesystem for MemFs {
         };
         let start = (offset as usize).min(data.len());
         let end = (start + size).min(data.len());
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_reads.lock();
         if self.counters.hold_reads.load(Ordering::SeqCst) {
-            let held = (reply, data[start..end].to_vec());
-            self.counters.held_reads.lock().push(held);
-        } else {
-            reply.data(&data[start..end]);
+            return held.push((reply, data[start..end].to_vec()));
         }
+        drop(held);
+        reply.data(&data[start..end]);
     }
 
     fn write(
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         data: &[u8],
         write_flags: WriteFlags,
@@ -640,6 +957,8 @@ impl Filesystem for MemFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        self.counters.writes.fetch_add(1, Ordering::SeqCst);
+        self.counters.io_handles.lock().push(fh.0);
         self.counters
             .largest_write
             .fetch_max(data.len() as u64, Ordering::SeqCst);
@@ -653,12 +972,19 @@ impl Filesystem for MemFs {
         }
         node.data[offset as usize..end].copy_from_slice(data);
         node.attr.size = node.data.len() as u64;
-        reply.written(data.len() as u32);
+        let written = data.len() as u32;
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_writes.lock();
+        if self.counters.hold_writes.load(Ordering::SeqCst) {
+            return held.push((reply, written));
+        }
+        drop(held);
+        reply.written(written);
     }
 
     fn fsync(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
         _datasync: bool,
@@ -673,13 +999,17 @@ impl Filesystem for MemFs {
             .is_ok()
         {
             reply.error(Errno::EIO);
-        } else if !self.counters.paired_fsyncs.load(Ordering::SeqCst) {
-            reply.ok();
-        } else if let Some(first) = self.first_fsync.lock().take() {
-            first.ok();
-            reply.ok();
+        } else if self.counters.interruptible_fsyncs.load(Ordering::SeqCst) {
+            let held = (req.unique(), reply);
+            self.counters.fsyncs_until_interrupted.lock().push(held);
         } else {
-            *self.first_fsync.lock() = Some(reply);
+            // Read with those held locked, for `Counters::let_held_go`
+            let mut held = self.counters.held_fsyncs.lock();
+            if self.counters.hold_fsyncs.load(Ordering::SeqCst) {
+                return held.push(reply);
+            }
+            drop(held);
+            reply.ok();
         }
     }
 
@@ -687,7 +1017,7 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         lock_owner_id: LockOwner,
         _start: u64,
         _end: u64,
@@ -700,6 +1030,7 @@ impl Filesystem for MemFs {
             reply.error(Errno::ENOSYS);
             return;
         }
+        self.counters.setlks.lock().push((fh.0, typ));
         let error = self.counters.setlk_error.load(Ordering::SeqCst);
         if error != 0 {
             return reply.error(Errno::from_i32(error));
@@ -722,10 +1053,12 @@ impl Filesystem for MemFs {
         if self.counters.no_flush.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
         }
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_flushes.lock();
         if self.counters.hold_flushes.load(Ordering::SeqCst) {
-            self.counters.held_flushes.lock().push(reply);
-            return;
+            return held.push(reply);
         }
+        drop(held);
         if self.counters.slow_flushes.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -741,7 +1074,7 @@ impl Filesystem for MemFs {
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
@@ -750,6 +1083,41 @@ impl Filesystem for MemFs {
     ) {
         self.counters.closes.lock().push((fh.0, true));
         self.counters.open.fetch_sub(1, Ordering::SeqCst);
+        let mut nodes = self.nodes.lock();
+        let removed = nodes.get(&ino.0).is_some_and(|node| node.attr.nlink == 0);
+        if removed && self.counters.free_at_release.load(Ordering::SeqCst) {
+            nodes.remove(&ino.0);
+        }
+        drop(nodes);
+        reply.ok();
+    }
+
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        self.counters.dirs_opened.fetch_add(1, Ordering::SeqCst);
+        self.counters.open_dirs.fetch_add(1, Ordering::SeqCst);
+        let fh = self.last_dir_handle.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.counters.snapshot_listings.load(Ordering::SeqCst) {
+            self.snapshots.lock().insert(fh, self.entries(ino.0));
+        }
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_opendirs.lock();
+        if self.counters.hold_opendirs.load(Ordering::SeqCst) {
+            return held.push((reply, fh));
+        }
+        drop(held);
+        reply.opened(FileHandle(fh), FopenFlags::empty());
+    }
+
+    fn releasedir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        self.snapshots.lock().remove(&fh.0);
+        self.counters.open_dirs.fetch_sub(1, Ordering::SeqCst);
         reply.ok();
     }
 
@@ -757,28 +1125,28 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        self.counters.readdirs.fetch_add(1, Ordering::SeqCst);
         if self.counters.endless_listing.load(Ordering::SeqCst) {
             let _ = reply.add(ino, offset + 1, FileType::Directory, ".");
             return reply.ok();
         }
-        let nodes = self.nodes.lock();
-        let node = &nodes[&ino.0];
-        let mut entries = vec![
-            (ino.0, FileType::Directory, OsString::from(".")),
-            (node.parent, FileType::Directory, OsString::from("..")),
-        ];
-        for (name, child) in &node.children {
-            entries.push((*child, nodes[child].attr.kind, name.clone()));
-        }
+        let snapshot = self.snapshots.lock().get(&fh.0).cloned();
+        let entries = snapshot.unwrap_or_else(|| self.entries(ino.0));
         for (index, (ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
             if reply.add(INodeNo(ino), index as u64 + 1, kind, &name) {
                 break;
             }
         }
+        // Read with those held locked, for `Counters::let_held_go`
+        let mut held = self.counters.held_readdirs.lock();
+        if self.counters.hold_readdirs.load(Ordering::SeqCst) {
+            return held.push(reply);
+        }
+        drop(held);
         reply.ok();
     }
 
@@ -798,17 +1166,13 @@ impl Filesystem for MemFs {
         if self.counters.no_create.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
         }
-        match self.add(
-            parent.0,
-            name,
-            FileType::RegularFile,
-            (mode & 0o7777) as u16,
-        ) {
+        let perm = (mode & 0o7777) as u16;
+        match self.add(parent.0, name, FileType::RegularFile, perm) {
             Ok(attr) => {
                 self.counters.open.fetch_add(1, Ordering::SeqCst);
                 reply.created(
                     &TTL,
-                    &attr,
+                    &self.entry_attr(attr),
                     Generation(0),
                     FileHandle(attr.ino.0),
                     open_flags(
@@ -829,13 +1193,18 @@ impl Filesystem for MemFs {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         let mut nodes = self.nodes.lock();
         if nodes[&newparent.0].children.contains_key(newname) {
             return reply.error(Errno::EEXIST);
         }
         let node = nodes.get_mut(&ino.0).unwrap();
+        if node.attr.kind == FileType::Directory {
+            self.counters.dir_links.fetch_add(1, Ordering::SeqCst);
+        }
         node.attr.nlink += 1;
-        let attr = node.attr;
+        let mut attr = node.attr;
+        attr.kind = self.counters.created_kind.lock().unwrap_or(attr.kind);
         nodes
             .get_mut(&newparent.0)
             .unwrap()
@@ -885,6 +1254,18 @@ impl Filesystem for MemFs {
         }
     }
 
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+        let mut held = self.counters.fsyncs_until_interrupted.lock();
+        if let Some(at) = held.iter().position(|(held, _)| *held == unique) {
+            held.remove(at).1.error(Errno::EINTR);
+        }
+        if self.counters.takes_interrupts.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(Errno::ENOSYS)
+        }
+    }
+
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         assert!(!self.counters.panicking_statfs.load(Ordering::SeqCst));
         reply.statfs(100, 50, 40, 10, 5, 512, NAME_MAX, 4096);
@@ -901,6 +1282,12 @@ fn open_flags(direct: bool, keep_cache: bool) -> FopenFlags {
         flags |= FopenFlags::FOPEN_KEEP_CACHE;
     }
     flags
+}
+
+/// The file handle that an open of `node` for `access`, O_RDONLY, O_WRONLY or O_RDWR, is
+/// answered with, with `Counters::handles_by_access`
+pub(crate) fn handle_by_access(node: u64, access: i32) -> u64 {
+    (node << 2) | access as u64
 }
 
 /// Not the usual 255, to tell it from a default
@@ -956,27 +1343,82 @@ impl TestMount {
         &self.transport
     }
 
+    /// Has the filesystem make the directory `name` in `dir`, through a request that `fuse` never
+    /// sees, as when the filesystem makes a node itself: the node's id
+    pub(crate) fn make_unseen(&self, dir: u64, name: &[u8]) -> u64 {
+        let arg = fuse_mkdir_in {
+            mode: S_IFDIR | 0o755,
+            umask: 0,
+        };
+        let args = [arg.as_bytes(), name, b"\0"];
+        let (_, reply) = self
+            .transport
+            .submit(fuse_opcode::FUSE_MKDIR, dir, test_user(), &args)
+            .unwrap();
+        let reply = reply.recv().unwrap();
+        let (header, entry) = fuse_out_header::read_from_prefix(&reply).unwrap();
+        assert_eq!(header.error, 0);
+        fuse_entry_out::read_from_prefix(entry).unwrap().0.nodeid
+    }
+
+    /// Has the filesystem move `name` from `dir` to `newdir`, through a request that `fuse`
+    /// never sees, as when another program moves it in a passthrough's backing filesystem
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn rename_unseen(&self, dir: u64, name: &[u8], newdir: u64) {
+        let arg = fuse_rename_in { newdir };
+        let args = [arg.as_bytes(), name, b"\0", name, b"\0"];
+        let (_, reply) = self
+            .transport
+            .submit(fuse_opcode::FUSE_RENAME, dir, test_user(), &args)
+            .unwrap();
+        let reply = reply.recv().unwrap();
+        let (header, _) = fuse_out_header::read_from_prefix(&reply).unwrap();
+        assert_eq!(header.error, 0);
+    }
+
     fn open_handles(&self) -> u64 {
         self.counters.open.load(Ordering::SeqCst)
     }
 
-    /// Ends the session, checking that every file handle was released before the filesystem
-    /// was destroyed
+    /// Ends the session, checking that every file and directory handle was released before the
+    /// filesystem was destroyed
     pub(crate) fn finish(self) {
         self.fuse.shutdown();
         self.background.join().unwrap();
         assert!(self.counters.destroyed.load(Ordering::SeqCst));
         assert_eq!(self.counters.open_when_destroyed.load(Ordering::SeqCst), 0);
         assert_eq!(self.counters.open.load(Ordering::SeqCst), 0);
+        let open_dirs = &self.counters.open_dirs_when_destroyed;
+        assert_eq!(open_dirs.load(Ordering::SeqCst), 0);
     }
 }
 
-/// Waits for the filesystem to have seen the files closed so far released. A flush that was
-/// not waited for is read ahead of the first of these requests, and the release that its
-/// answer queued ahead of the second
+/// Waits for the filesystem to have seen the files closed so far released, where one thread
+/// answers its requests. A flush that was not waited for is read ahead of the first of these
+/// requests, and the release that its answer queued ahead of the second
 pub(crate) fn await_releases(fuse: &Fuse) {
     for _ in 0..2 {
         fuse.getattr(ROOT).unwrap();
+    }
+}
+
+/// Waits until `done`, failing with `what` should that take more than 10 seconds
+pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Runs its closure once dropped, as when a test fails: so that requests the test holds are
+/// answered, and the threads that wait for them end, before the scope it spawned them in joins
+/// them, which would otherwise wait for good
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -1037,6 +1479,41 @@ fn a_call_given_up_on_still_sends_what_it_has_to() {
     mounted.finish();
 }
 
+/// A request that a call sends once given up on is interrupted from the start, but not one that
+/// drops a lock or flushes a file, as an operation sends to undo or end what it did: the
+/// filesystem gets it whole, so that one that acts on interrupts leaves no lock behind
+#[test]
+fn a_call_given_up_on_drops_a_lock_and_flushes_a_file_uninterrupted() {
+    let mounted = mount();
+    mounted
+        .counters
+        .takes_interrupts
+        .store(true, Ordering::SeqCst);
+    mounted.counters.setlk.store(true, Ordering::SeqCst);
+    let (entry, opened) = mounted
+        .fuse
+        .create_open(ROOT, b"file", 0o644, true)
+        .unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    let call = Arc::new(PendingCall::default());
+    mounted.fuse.give_up(&call);
+    within_call(call.clone(), || {
+        mounted
+            .fuse
+            .setlk(node, file.fh, 1, 0, 10, F_UNLCK)
+            .unwrap();
+        mounted.fuse.flush_file(node, file).unwrap();
+    });
+    assert_eq!(*mounted.counters.setlks.lock(), [(file.fh, F_UNLCK)]);
+    assert_eq!(mounted.counters.flushes.load(Ordering::SeqCst), 1);
+    assert_eq!(mounted.transport().interrupts_sent(), 0);
+    // While what else it sends is interrupted
+    within_call(call, || mounted.fuse.getattr(node)).unwrap();
+    assert_eq!(mounted.transport().interrupts_sent(), 1);
+    mounted.fuse.release_file(node, file);
+    mounted.finish();
+}
+
 #[test]
 fn names_and_attributes() {
     let mounted = mount();
@@ -1070,8 +1547,208 @@ fn names_and_attributes() {
     mounted.finish();
 }
 
+/// A rename between two names of one node, as one that changes only the case of a name, reaches
+/// a filesystem that asked to be case-insensitive, and replaces nothing. One to the very same
+/// name does not
+#[test]
+fn a_case_insensitive_filesystem_is_asked_to_change_the_case_of_a_name() {
+    let mounted = mount_with(CASE_INSENSITIVE, SessionACL::Owner);
+    let fuse = &mounted.fuse;
+    fuse.mknod(ROOT, b"readme", S_IFREG | 0o644, 0).unwrap();
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    fuse.rename(ROOT, b"readme", ROOT, b"README").unwrap();
+    fuse.rename(ROOT, b"dir", ROOT, b"DIR").unwrap();
+    // The directory is not taken for one that a rename over it removed
+    fuse.mkdir(dir, b"made", 0o755).unwrap();
+    fuse.rename(ROOT, b"DIR", ROOT, b"DIR").unwrap();
+    assert_eq!(mounted.counters.name_changes.load(Ordering::SeqCst), 2);
+    mounted.finish();
+}
+
+/// A filesystem may give a removed node's id to a new node of another type, as one that frees
+/// ids as it removes nodes does: the id is then taken for the new node, of the type its entry
+/// gave, as the kernel takes it
+#[test]
+fn a_reused_node_id_is_of_the_type_last_answered() {
+    let mounted = mount();
+    mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+    let fuse = &mounted.fuse;
+    // A directory's, given to a regular file that CREATE makes
+    let id = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    fuse.remove(ROOT, b"dir").unwrap();
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
+    assert_eq!(entry.nodeid, id);
+    assert_eq!(fuse.file_type(id), S_IFREG);
+    assert_eq!(fuse.lookup(id, b"x").unwrap_err(), libc::ENOTDIR);
+    // Then to a symlink, and to a directory in another one
+    fuse.remove(ROOT, b"file").unwrap();
+    assert_eq!(fuse.symlink(ROOT, b"link", b"target").unwrap().nodeid, id);
+    assert_eq!(fuse.file_type(id), S_IFLNK);
+    let parent = fuse.mkdir(ROOT, b"parent", 0o755).unwrap().nodeid;
+    fuse.remove(ROOT, b"link").unwrap();
+    assert_eq!(fuse.mkdir(parent, b"dir", 0o755).unwrap().nodeid, id);
+    assert_eq!(fuse.parent(id), Ok(parent));
+    mounted.finish();
+}
+
+/// A node is of the type its attributes last said, as when another program replaces a
+/// passthrough's file with one of another type that has the same inode number. A directory
+/// known so has no known parent, and may be below any other: none is moved into it
+#[test]
+fn a_node_is_of_the_type_its_attributes_last_said() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+    let id = fuse.mkdir(a, b"dir", 0o755).unwrap().nodeid;
+    *mounted.counters.retyped.lock() = Some((id, FileType::RegularFile));
+    assert_eq!(fuse.getattr(id).unwrap().mode & S_IFMT, S_IFREG);
+    assert_eq!(fuse.lookup(id, b"x").unwrap_err(), libc::ENOTDIR);
+    *mounted.counters.retyped.lock() = Some((id, FileType::Directory));
+    let mut arg = fuse_setattr_in::new_zeroed();
+    arg.valid = FattrFlags::FATTR_MODE.bits();
+    arg.mode = 0o750;
+    assert_eq!(fuse.setattr(id, arg).unwrap().mode & S_IFMT, S_IFDIR);
+    assert_eq!(fuse.parent(id).unwrap_err(), libc::ENOENT);
+    let below = fuse.mkdir(id, b"below", 0o755).unwrap().nodeid;
+    let moved = fuse.rename(ROOT, b"a", below, b"a");
+    assert_eq!(moved.unwrap_err(), libc::EINVAL);
+    mounted.finish();
+}
+
+/// A request for what a node is: a LOOKUP of its name, or a GETATTR
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    Lookup,
+    Getattr,
+}
+
+/// Asks what `name` in `dir` is, as `asked`, and has the filesystem answer once `meanwhile` is
+/// done, with what it had when asked, as one that answers on several threads may. Returns what
+/// `meanwhile` did
+fn answered_late<T: Send>(
+    mounted: &TestMount,
+    asked: Asked,
+    dir: u64,
+    name: &str,
+    meanwhile: impl FnOnce() -> Result<T, i32> + Send,
+) -> T {
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let node = fuse.lookup(dir, name.as_bytes()).unwrap().nodeid;
+    match asked {
+        Asked::Lookup => *counters.held_name.lock() = Some(name.into()),
+        Asked::Getattr => *counters.held_getattr_node.lock() = Some(node),
+    }
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| match asked {
+            Asked::Lookup => fuse.lookup(dir, name.as_bytes()).map(|entry| entry.attr),
+            Asked::Getattr => fuse.getattr(node),
+        });
+        match asked {
+            Asked::Lookup => counters.wait_for_held_lookup(),
+            Asked::Getattr => counters.wait_for_held_getattr(),
+        }
+        let done = meanwhile();
+        // Sent last, as one is on a busy mount: an answer is not taken for being noted later
+        fuse.getattr(ROOT).unwrap();
+        match asked {
+            Asked::Lookup => counters.answer_held_lookup(),
+            Asked::Getattr => counters.answer_held_getattr(),
+        }
+        assert_eq!(asking.join().unwrap().unwrap().ino, node);
+        done.unwrap()
+    })
+}
+
+/// What the filesystem answered of a node before the node was removed, noted only once its id
+/// was given to a directory, is not taken over what made the directory: the request was sent
+/// before
+#[test]
+fn a_late_answer_does_not_undo_a_directory_given_the_id() {
+    let mounted = mount();
+    mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+    let fuse = &mounted.fuse;
+    let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+    let file = fuse.mknod(a, b"file", S_IFREG | 0o644, 0).unwrap().nodeid;
+    let dir = answered_late(&mounted, Asked::Lookup, a, "file", || {
+        fuse.remove(a, b"file")?;
+        fuse.mkdir(a, b"dir", 0o755)
+    });
+    assert_eq!(dir.nodeid, file);
+    assert_eq!(fuse.parent(file), Ok(a));
+    mounted.finish();
+}
+
+/// Nor is what it answered of a directory before the directory was removed taken over the
+/// regular file given its id
+#[test]
+fn a_late_answer_does_not_undo_a_file_given_the_id() {
+    let mounted = mount();
+    mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+    let fuse = &mounted.fuse;
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    let (entry, opened) = answered_late(&mounted, Asked::Getattr, ROOT, "dir", || {
+        fuse.remove(ROOT, b"dir")?;
+        fuse.create_open(ROOT, b"file", 0o644, true)
+    });
+    fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
+    assert_eq!(entry.nodeid, dir);
+    assert_eq!(fuse.file_type(dir), S_IFREG);
+    mounted.finish();
+}
+
+/// Nor is the type that a file had before a LINK of it waited for its locks taken: should the
+/// file be removed meanwhile, and its id given to a directory, the filesystem is not asked to
+/// link the directory, as the kernel never asks. A node of another type given the id is linked,
+/// as the file's handle reaches it
+#[test]
+fn a_link_that_waits_does_not_link_a_directory_given_the_id() {
+    for file_type in [S_IFDIR, S_IFIFO] {
+        let mounted = mount();
+        mounted.counters.reuse_ids.store(true, Ordering::SeqCst);
+        let fuse = &mounted.fuse;
+        let [a, b] = ["a", "b"].map(|name| {
+            let made = fuse.mkdir(ROOT, name.as_bytes(), 0o755);
+            made.unwrap().nodeid
+        });
+        let file = fuse.mknod(ROOT, b"file", S_IFREG | 0o644, 0).unwrap();
+        fuse.mknod(a, b"held", S_IFREG | 0o644, 0).unwrap();
+        // A removal in "a", whose lookup the filesystem takes its time over: the LINK into "a"
+        // waits for it
+        let counters = &mounted.counters;
+        *counters.held_name.lock() = Some("held".into());
+        let (made, linked) = std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            let removing = scope.spawn(|| fuse.remove(a, b"held"));
+            counters.wait_for_held_lookup();
+            let linking = scope.spawn(|| fuse.link(file.nodeid, a, b"link"));
+            wait_until("the LINK waiting for the lock of its directory", || {
+                fuse.lock_waiters() == 1
+            });
+            let made = fuse.remove(ROOT, b"file").and_then(|()| match file_type {
+                S_IFDIR => fuse.mkdir(b, b"made", 0o755),
+                _ => fuse.mknod(b, b"made", file_type | 0o644, 0),
+            });
+            counters.answer_held_lookup();
+            removing.join().unwrap().unwrap();
+            (made, linking.join().unwrap())
+        });
+        assert_eq!(made.unwrap().nodeid, file.nodeid, "{file_type:o}");
+        let linked = linked.map(|entry| entry.attr.mode & S_IFMT);
+        let expected = if file_type == S_IFDIR {
+            Err(libc::EPERM)
+        } else {
+            Ok(file_type)
+        };
+        assert_eq!(linked, expected, "{file_type:o}");
+        let dir_links = mounted.counters.dir_links.load(Ordering::SeqCst);
+        assert_eq!(dir_links, 0, "{file_type:o}");
+        mounted.finish();
+    }
+}
+
 /// How long a request is given to be done in, where it should wait for another
-const OVERLAP: Duration = Duration::from_millis(100);
+pub(crate) const OVERLAP: Duration = Duration::from_millis(100);
 
 /// Runs `first` until the filesystem holds its lookup of `held_name`, which is answered once
 /// `second`, begun meanwhile, has had time to be done. Returns what each answered
@@ -1156,6 +1833,313 @@ fn a_directory_is_locked_while_a_request_changes_its_entries() {
     );
     assert_eq!(renamed, Ok(()));
     assert_eq!(made.unwrap_err(), libc::EEXIST);
+    mounted.finish();
+}
+
+#[test]
+fn a_directory_is_listed_once_the_request_changing_its_entries_is_done() {
+    let mounted = mount();
+    let fuse = &mounted.fuse;
+    fuse.mknod(ROOT, b"entry", S_IFREG | 0o644, 0).unwrap();
+    // A listing that comes while an entry is being removed waits, as for the kernel, rather
+    // than reach the filesystem meanwhile
+    let (removed, listed) = overlap(
+        &mounted,
+        "entry",
+        || fuse.remove(ROOT, b"entry"),
+        || fuse.read_dir(ROOT, 0, |_| true),
+    );
+    assert_eq!(removed, Ok(()));
+    let (entries, _) = listed.unwrap();
+    assert!(entries.iter().all(|entry| entry.name != b"entry"));
+    mounted.finish();
+}
+
+/// A directory's removal, by RMDIR or by a RENAME over it, waits for a request emptying it, as
+/// for the kernel's lock of its inode, and waits with nothing locked, as what it waits for may
+/// wait for what it would hold
+#[test]
+fn a_directory_is_removed_once_the_request_changing_its_entries_is_done() {
+    for rename in [false, true] {
+        let mounted = mount();
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+        fuse.mknod(dir, b"entry", S_IFREG | 0o644, 0).unwrap();
+        fuse.mkdir(ROOT, b"empty", 0o755).unwrap();
+        *counters.held_name.lock() = Some("entry".into());
+        std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            let emptied = scope.spawn(|| fuse.remove(dir, b"entry"));
+            counters.wait_for_held_lookup();
+            let removed = scope.spawn(move || {
+                if rename {
+                    fuse.rename(ROOT, b"empty", ROOT, b"dir")
+                } else {
+                    fuse.remove(ROOT, b"dir")
+                }
+            });
+            wait_until("the removal waiting for the directory", || {
+                fuse.lock_waiters() == 1
+            });
+            let made = scope.spawn(|| fuse.mkdir(ROOT, b"made", 0o755));
+            wait_until("the root's entries changed meanwhile", || {
+                made.is_finished()
+            });
+            assert!(!removed.is_finished(), "{rename}");
+            counters.answer_held_lookup();
+            assert_eq!(emptied.join().unwrap(), Ok(()));
+            assert_eq!(removed.join().unwrap(), Ok(()));
+            made.join().unwrap().unwrap();
+        });
+        mounted.finish();
+    }
+}
+
+/// A directory removed is asked nothing more of its entries, as the kernel marks it dead. A
+/// request that comes as it is being removed waits for that, as for the kernel's lock of its
+/// inode, rather than make an entry that no name leads to
+#[test]
+fn a_removed_directory_is_asked_nothing_more_of_its_entries() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    // And a listing begun before, as by a READDIR that opened the directory just then
+    let listing = fuse.listing(dir, 0).unwrap();
+    counters.hold_rmdirs.store(true, Ordering::SeqCst);
+    let (made, listed) = std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let removed = scope.spawn(|| fuse.remove(ROOT, b"dir"));
+        counters.wait_for_held_rmdirs(1);
+        let made = scope.spawn(|| fuse.mkdir(dir, b"lost", 0o755));
+        let listed = scope.spawn(move || listing.read(0, |_| true).map(drop));
+        wait_until("the MKDIR and the listing waiting for its lock", || {
+            fuse.lock_waiters() == 2
+        });
+        counters.hold_rmdirs.store(false, Ordering::SeqCst);
+        counters.answer_held_rmdirs();
+        assert_eq!(removed.join().unwrap(), Ok(()));
+        (made.join().unwrap(), listed.join().unwrap())
+    });
+    assert_eq!(made.unwrap_err(), libc::ESTALE);
+    assert_eq!(listed.unwrap_err(), libc::ESTALE);
+    // Nor are those that come once it is removed
+    assert_eq!(fuse.lookup(dir, b"x").unwrap_err(), libc::ESTALE);
+    let created = fuse.create_open(dir, b"x", 0o644, true);
+    assert_eq!(created.unwrap_err(), libc::ESTALE);
+    assert_eq!(fuse.read_dir(dir, 0, |_| true).unwrap_err(), libc::ESTALE);
+    // Its attributes are still asked for, and its parent known, as through the kernel
+    assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
+    assert_eq!(fuse.parent(dir), Ok(ROOT));
+    mounted.finish();
+}
+
+/// A directory moved, then removed, is noted removed though a lookup that found it where it
+/// was before the move is answered as it is removed: that answer, to a request sent before the
+/// move, does not take it back to the directory it was in then
+#[test]
+fn a_moved_directory_removed_is_noted_removed_despite_a_late_lookup() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+    let b = fuse.mkdir(ROOT, b"b", 0o755).unwrap().nodeid;
+    let x = fuse.mkdir(a, b"x", 0o755).unwrap().nodeid;
+    *counters.held_name.lock() = Some("x".into());
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let found = scope.spawn(|| fuse.lookup(a, b"x"));
+        counters.wait_for_held_lookup();
+        fuse.rename(a, b"x", b, b"x").unwrap();
+        counters.hold_rmdirs.store(true, Ordering::SeqCst);
+        let removed = scope.spawn(|| fuse.remove(b, b"x"));
+        counters.wait_for_held_rmdirs(1);
+        counters.answer_held_lookup();
+        assert_eq!(found.join().unwrap().unwrap().nodeid, x);
+        counters.hold_rmdirs.store(false, Ordering::SeqCst);
+        counters.answer_held_rmdirs();
+        assert_eq!(removed.join().unwrap(), Ok(()));
+    });
+    assert_eq!(fuse.parent(x), Ok(b));
+    assert_eq!(fuse.mkdir(x, b"lost", 0o755).unwrap_err(), libc::ESTALE);
+    mounted.finish();
+}
+
+#[test]
+fn a_files_writes_size_changes_and_syncs_reach_the_filesystem_one_at_a_time() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    let done = || {
+        let done = [&counters.writes, &counters.setattrs, &counters.fsyncs];
+        done.map(|count| count.load(Ordering::SeqCst))
+    };
+    let mut size = fuse_setattr_in::new_zeroed();
+    size.valid = FattrFlags::FATTR_SIZE.bits();
+    size.size = 50;
+    // A write that the filesystem takes its time over: another, a change of size and a sync,
+    // which the macOS client sends without waiting for it, wait for it, as for the kernel's lock
+    // of the file's inode
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let first = scope.spawn(|| fuse.write_with(node, file, 0, b"first"));
+        counters.wait_for_held_writes(1);
+        let later = [
+            scope.spawn(|| fuse.write_with(node, file, 100, b"second")),
+            scope.spawn(move || fuse.setattr(node, size).map(drop)),
+            scope.spawn(|| fuse.fsync_with(node, file)),
+        ];
+        wait_until("the others waiting for the file's lock", || {
+            fuse.lock_waiters() == later.len()
+        });
+        let meanwhile = done();
+        counters.let_held_go();
+        assert_eq!(meanwhile, [1, 0, 0]);
+        assert_eq!(first.join().unwrap(), Ok(()));
+        for later in later {
+            assert_eq!(later.join().unwrap(), Ok(()));
+        }
+    });
+    assert_eq!(done(), [2, 1, 1]);
+    fuse.close_file(node, file).unwrap();
+    mounted.finish();
+}
+
+#[test]
+fn a_file_is_renamed_linked_or_removed_once_its_write_is_done() {
+    for change in ["rename of it", "rename over it", "link", "removal"] {
+        let mounted = mount();
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+        let (node, file) = (entry.nodeid, opened.unwrap());
+        fuse.mknod(ROOT, b"other", S_IFREG | 0o644, 0).unwrap();
+        // A write that the filesystem takes its time over: a rename, link or removal of the
+        // file, which the macOS client may send meanwhile, waits for it, as for the kernel's
+        // lock of the file's inode
+        counters.hold_writes.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            let writing = scope.spawn(|| fuse.write_with(node, file, 0, b"x"));
+            counters.wait_for_held_writes(1);
+            let changing = scope.spawn(|| match change {
+                "rename of it" => fuse.rename(ROOT, b"file", ROOT, b"moved"),
+                "rename over it" => fuse.rename(ROOT, b"other", ROOT, b"file"),
+                "link" => fuse.link(node, ROOT, b"link").map(drop),
+                _ => fuse.remove(ROOT, b"file"),
+            });
+            wait_until(&format!("the {change} waiting for the file's lock"), || {
+                fuse.lock_waiters() == 1
+            });
+            let meanwhile = counters.name_changes.load(Ordering::SeqCst);
+            counters.let_held_go();
+            assert_eq!(meanwhile, 0, "{change}");
+            assert_eq!(writing.join().unwrap(), Ok(()));
+            assert_eq!(changing.join().unwrap(), Ok(()), "{change}");
+        });
+        fuse.close_file(node, file).unwrap();
+        mounted.finish();
+    }
+}
+
+#[test]
+fn a_call_given_up_on_as_the_node_it_waits_for_is_unlocked_stops_waiting() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    // A write that the filesystem takes its time over, and another of the file's, which waits
+    // for it
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let first = scope.spawn(|| fuse.write_with(node, file, 0, b"first"));
+        counters.wait_for_held_writes(1);
+        let call = Arc::new(PendingCall::default());
+        let waiting = call.clone();
+        let second =
+            scope.spawn(move || within_call(waiting, || fuse.write_with(node, file, 5, b"second")));
+        wait_until("the second write waiting for the file's lock", || {
+            fuse.lock_waiters() == 1
+        });
+        // Its client gives up on it just as the first is done, whose unlocking of the file
+        // wakes it before it is told: it does not go on to lock the file
+        call.note_given_up();
+        counters.hold_writes.store(false, Ordering::SeqCst);
+        counters.answer_held_writes();
+        assert_eq!(first.join().unwrap(), Ok(()));
+        assert_eq!(second.join().unwrap(), Err(libc::EINTR));
+    });
+    assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
+    fuse.close_file(node, file).unwrap();
+    mounted.finish();
+}
+
+#[test]
+fn a_call_given_up_on_stops_waiting_for_its_turn_to_move_an_entry() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| {
+        let made = fuse.mkdir(ROOT, name.as_bytes(), 0o755);
+        made.unwrap().nodeid
+    });
+    fuse.mknod(a, b"first", S_IFREG | 0o644, 0).unwrap();
+    fuse.mknod(c, b"second", S_IFREG | 0o644, 0).unwrap();
+    // A rename from one directory to another, whose lookup the filesystem takes its time over,
+    // and one between two others, which waits for it: such renames are made one at a time
+    *counters.held_name.lock() = Some("first".into());
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let first = scope.spawn(|| fuse.rename(a, b"first", b, b"first"));
+        counters.wait_for_held_lookup();
+        let call = Arc::new(PendingCall::default());
+        let (answer, answered) = std::sync::mpsc::channel();
+        let waiting = call.clone();
+        scope.spawn(move || {
+            let renamed = within_call(waiting, || fuse.rename(c, b"second", d, b"second"));
+            answer.send(renamed).unwrap();
+        });
+        wait_until("the second rename waiting for its turn", || {
+            fuse.lock_waiters() == 1
+        });
+        // Its client gives up on it meanwhile: it waits no longer, as for a node
+        fuse.give_up(&call);
+        let second = answered.recv_timeout(Duration::from_secs(10));
+        let renames = counters.name_changes.load(Ordering::SeqCst);
+        counters.answer_held_lookup();
+        assert_eq!((second, renames), (Ok(Err(libc::EINTR)), 0));
+        assert_eq!(first.join().unwrap(), Ok(()));
+    });
+    assert!(fuse.lookup(c, b"second").is_ok());
+    assert_eq!(fuse.lookup(d, b"second").unwrap_err(), libc::ENOENT);
+    mounted.finish();
+}
+
+/// One that says at INIT that it orders the requests on a node itself
+#[cfg(target_os = "macos")]
+#[test]
+fn a_filesystem_that_orders_a_nodes_requests_has_them_as_they_come() {
+    let mounted = mount_with(InitFlags::FUSE_NODE_RWLOCK, SessionACL::Owner);
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    // Two writes of the file, the first of which the filesystem takes its time over: the
+    // second does not wait for it
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        for offset in [0, 1] {
+            scope.spawn(move || fuse.write_with(node, file, offset, b"x").unwrap());
+        }
+        let held = || counters.held_writes.lock().len();
+        let started = Instant::now();
+        while held() < 2 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let both_held = held() == 2;
+        counters.hold_writes.store(false, Ordering::SeqCst);
+        counters.answer_held_writes();
+        assert!(both_held);
+    });
+    fuse.close_file(node, file).unwrap();
     mounted.finish();
 }
 
@@ -1519,31 +2503,75 @@ fn a_handle_being_synced_before_its_release_is_still_found() {
     let fuse = &mounted.fuse;
     let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
     fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
-    let fsyncs = || mounted.counters.fsyncs.load(Ordering::SeqCst);
+    let counters = &mounted.counters;
+    let fsyncs = || counters.fsyncs.load(Ordering::SeqCst);
     // The handle kept for a write goes idle, and is synced before it is released, which the
     // filesystem takes its time over
     fuse.write(entry.nodeid, 0, b"hello").unwrap();
-    mounted.counters.paired_fsyncs.store(true, Ordering::SeqCst);
-    let sweep = {
-        let fuse = fuse.clone();
-        std::thread::spawn(move || fuse.release_idle(Duration::ZERO))
-    };
-    while fsyncs() == 0 {
-        std::thread::yield_now();
-    }
-    // A COMMIT that comes meanwhile finds the handle, which is where the filesystem may hold
-    // what was written: it is answered only once the filesystem has synced through it
-    assert!(fuse.fsync_cached(entry.nodeid).unwrap());
-    assert_eq!(fsyncs(), 2);
-    sweep.join().unwrap();
+    counters.hold_fsyncs.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let sweep = scope.spawn(|| fuse.release_idle(Duration::ZERO));
+        counters.wait_for_held_fsyncs(1);
+        // A COMMIT that comes meanwhile finds the handle, which is where the filesystem may
+        // hold what was written: it is answered only once the filesystem has synced through
+        // it, after the first sync, as the file is locked meanwhile
+        let commit = scope.spawn(|| fuse.fsync_cached(entry.nodeid));
+        wait_until("the COMMIT waiting for the file's lock", || {
+            fuse.lock_waiters() == 1 || commit.is_finished()
+        });
+        counters.hold_fsyncs.store(false, Ordering::SeqCst);
+        counters.answer_held_fsyncs();
+        assert_eq!(commit.join().unwrap(), Ok(true));
+        assert_eq!(fsyncs(), 2);
+        sweep.join().unwrap();
+    });
     // Released then, or in a later round if the COMMIT was still using it
-    mounted
-        .counters
-        .paired_fsyncs
-        .store(false, Ordering::SeqCst);
     fuse.release_idle(Duration::ZERO);
     await_releases(fuse);
     assert_eq!((fsyncs(), mounted.open_handles()), (2, 0));
+    mounted.finish();
+}
+
+#[test]
+fn a_handle_whose_file_is_locked_is_released_in_a_later_round() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    let (node, file) = (entry.nodeid, opened.unwrap());
+    let (other, opened) = fuse.create_open(ROOT, b"other", 0o644, true).unwrap();
+    fuse.close_file(other.nodeid, opened.unwrap()).unwrap();
+    let fsyncs = || counters.fsyncs.load(Ordering::SeqCst);
+    // A handle kept for a write of the file, which is to be synced before it is released, and
+    // one kept for a read of the other, besides the file's own open
+    fuse.write(node, 0, b"hello").unwrap();
+    fuse.read(other.nodeid, 0, 1).unwrap();
+    assert_eq!(mounted.open_handles(), 3);
+    // A write through the open that the filesystem takes its time over, with the file locked
+    counters.hold_writes.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| fuse.write_with(node, file, 5, b"world"));
+        counters.wait_for_held_writes(1);
+        // The handles going idle meanwhile are let go without waiting for it: but for the
+        // file's, which is left to be synced
+        let sweep = scope.spawn(|| fuse.release_idle(Duration::ZERO));
+        let started = Instant::now();
+        while !sweep.is_finished() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let swept = (sweep.is_finished(), fsyncs());
+        counters.hold_writes.store(false, Ordering::SeqCst);
+        counters.answer_held_writes();
+        assert_eq!(swept, (true, 0));
+        assert_eq!(writing.join().unwrap(), Ok(()));
+    });
+    await_releases(fuse);
+    assert_eq!(mounted.open_handles(), 2);
+    // Which a later round syncs, and lets go
+    fuse.release_idle(Duration::ZERO);
+    await_releases(fuse);
+    assert_eq!((fsyncs(), mounted.open_handles()), (1, 1));
+    fuse.close_file(node, file).unwrap();
     mounted.finish();
 }
 
@@ -1599,11 +2627,384 @@ fn directories_are_listed_a_page_at_a_time() {
     mounted.finish();
 }
 
+/// No client reads a removed directory on: its listing's handle is released as it is removed,
+/// by RMDIR or by a rename over it, or once the READDIR reading through it meanwhile is done
+#[test]
+fn a_removed_directorys_listing_is_released() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let open = || {
+        await_releases(fuse);
+        counters.open_dirs.load(Ordering::SeqCst)
+    };
+    let mkdir = |name: &[u8]| fuse.mkdir(ROOT, name, 0o755).unwrap().nodeid;
+    let listed = |dir| {
+        let mut listing = fuse.listing(dir, 0).unwrap();
+        listing.read(0, |_| true).unwrap();
+        listing.keep();
+        listing
+    };
+    for name in ["kept", "removed", "replaced"] {
+        drop(listed(mkdir(name.as_bytes())));
+    }
+    mkdir(b"other");
+    assert_eq!(open(), 3);
+    fuse.remove(ROOT, b"removed").unwrap();
+    fuse.rename(ROOT, b"other", ROOT, b"replaced").unwrap();
+    assert_eq!(open(), 1);
+    // Emptied and removed while a READDIR looks its entries up
+    let dir = mkdir(b"dir");
+    fuse.mknod(dir, b"entry", S_IFREG | 0o644, 0).unwrap();
+    let reading = listed(dir);
+    fuse.remove(dir, b"entry").unwrap();
+    fuse.remove(ROOT, b"dir").unwrap();
+    assert_eq!(open(), 2);
+    drop(reading);
+    assert_eq!(open(), 1);
+    mounted.finish();
+}
+
+/// A READDIR that opens a directory as it is removed reads nothing once it is, and keeps no
+/// handle of it, though the filesystem gives the id to a new directory, noted before the removal
+/// is or after. One begun on the new directory reads it, and is kept, though begun before the
+/// removal is noted: the removal counts once
+#[test]
+fn a_listing_opened_as_its_directory_is_removed_is_not_kept() {
+    for made_first in [false, true] {
+        let mounted = mount();
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        counters.reuse_ids.store(true, Ordering::SeqCst);
+        let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
+        let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+        counters.hold_opendirs.store(true, Ordering::SeqCst);
+        let id = std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            let listed = scope.spawn(|| {
+                let mut listing = fuse.listing(dir, 0)?;
+                listing.read(0, |_| true)?;
+                listing.keep();
+                Ok(())
+            });
+            counters.wait_for_held_opendirs(1);
+            counters.hold_opendirs.store(false, Ordering::SeqCst);
+            counters.hold_rmdirs.store(made_first, Ordering::SeqCst);
+            let removed = scope.spawn(|| fuse.remove(ROOT, b"dir"));
+            if made_first {
+                counters.wait_for_held_rmdirs(1);
+                counters.hold_rmdirs.store(false, Ordering::SeqCst);
+            } else {
+                wait_until("the removal answered", || removed.is_finished());
+            }
+            assert_eq!(fuse.mkdir(other, b"made", 0o755).unwrap().nodeid, dir);
+            let mut new = fuse.listing(dir, 0).unwrap();
+            counters.answer_held_rmdirs();
+            assert_eq!(removed.join().unwrap(), Ok(()));
+            counters.answer_held_opendirs();
+            assert_eq!(listed.join().unwrap(), Err(libc::ESTALE), "{made_first}");
+            let read = new.read(0, |_| true).map(|(entries, _)| entries.len());
+            assert_eq!(read, Ok(2), "{made_first}");
+            new.keep();
+            new.id
+        });
+        assert_eq!(fuse.listing(dir, id).unwrap().id, id, "{made_first}");
+        await_releases(fuse);
+        assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0, "{made_first}");
+        mounted.finish();
+    }
+}
+
+/// A LOOKUP sent before an RMDIR, once the directory's parent was locked for it, that the
+/// filesystem answers after it, with the id given to a new directory elsewhere, finds the new one,
+/// whether noted before the removal is or after, whatever was answered of the removed one
+/// meanwhile: the LOOKUP waits in the filesystem
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_node_found_elsewhere_by_a_lookup_sent_before_a_removal_with_its_id_is_the_new_one() {
+    for noted_first in [true, false] {
+        // One thread waits with the LOOKUP while the other answers the rest
+        let config = Config {
+            n_threads: Some(2),
+            ..Config::default()
+        };
+        let mounted = mount_session(InitFlags::empty(), SessionACL::Owner, config);
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        counters.reuse_ids.store(true, Ordering::SeqCst);
+        let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
+        let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+        std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            // The removal's own lookup is held, so that the LOOKUP is sent after it
+            *counters.held_name.lock() = Some("dir".into());
+            let removing = scope.spawn(|| fuse.remove(ROOT, b"dir"));
+            counters.wait_for_held_lookup();
+            *counters.gated_name.lock() = Some("made".into());
+            let finding = scope.spawn(|| fuse.lookup(other, b"made"));
+            wait_until("the lookup waiting", || {
+                counters.gated.load(Ordering::SeqCst)
+            });
+            // Noted before the removal's own lookup, which is then not taken
+            assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
+            counters.hold_rmdirs.store(true, Ordering::SeqCst);
+            counters.answer_held_lookup();
+            counters.wait_for_held_rmdirs(1);
+            counters.hold_rmdirs.store(false, Ordering::SeqCst);
+            assert_eq!(mounted.make_unseen(other, b"made"), dir);
+            if noted_first {
+                counters.gate_open.store(true, Ordering::SeqCst);
+                assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
+                counters.answer_held_rmdirs();
+                assert_eq!(removing.join().unwrap(), Ok(()));
+            } else {
+                counters.answer_held_rmdirs();
+                assert_eq!(removing.join().unwrap(), Ok(()));
+                counters.gate_open.store(true, Ordering::SeqCst);
+                assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
+            }
+        });
+        let listed = fuse
+            .read_dir(dir, 0, |_| true)
+            .map(|(entries, _)| entries.len());
+        assert_eq!(listed, Ok(2), "{noted_first}");
+        let looked = fuse.lookup(dir, b"nothing").map(drop);
+        assert_eq!(looked, Err(libc::ENOENT), "{noted_first}");
+        assert_eq!(fuse.parent(dir), Ok(other), "{noted_first}");
+        // Its RELEASEDIR may be read by the other thread, which await_releases does not wait for
+        wait_until("the listing released", || {
+            counters.open_dirs.load(Ordering::SeqCst) == 0
+        });
+        mounted.finish();
+    }
+}
+
+/// A LOOKUP that finds a directory in the one it is being removed from, sent once that was
+/// locked for the removal and answered before the RMDIR, finds the removed directory, though it was
+/// known to be elsewhere, as the filesystem moved it itself: it stays removed, whether that answer
+/// is noted before the removal is or after, and keeps that directory for its parent. The removal's
+/// own LOOKUP is answered after a client's GETATTR, so that its answer is not taken
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_directory_found_where_it_is_being_removed_from_stays_removed() {
+    for noted_first in [true, false] {
+        // One thread waits with the removal's LOOKUP while the other answers the rest
+        let config = Config {
+            n_threads: Some(2),
+            ..Config::default()
+        };
+        let mounted = mount_session(InitFlags::empty(), SessionACL::Owner, config);
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+        let b = fuse.mkdir(ROOT, b"b", 0o755).unwrap().nodeid;
+        let dir = fuse.mkdir(a, b"dir", 0o755).unwrap().nodeid;
+        mounted.rename_unseen(a, b"dir", b);
+        std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            *counters.gated_name.lock() = Some("dir".into());
+            let removing = scope.spawn(|| fuse.remove(b, b"dir"));
+            wait_until("the removal's lookup waiting", || {
+                counters.gated.load(Ordering::SeqCst)
+            });
+            assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
+            *counters.held_name.lock() = Some("dir".into());
+            let finding = scope.spawn(|| fuse.lookup(b, b"dir"));
+            counters.wait_for_held_lookup();
+            counters.hold_rmdirs.store(true, Ordering::SeqCst);
+            counters.gate_open.store(true, Ordering::SeqCst);
+            counters.wait_for_held_rmdirs(1);
+            counters.hold_rmdirs.store(false, Ordering::SeqCst);
+            if noted_first {
+                counters.answer_held_lookup();
+                assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
+                counters.answer_held_rmdirs();
+                assert_eq!(removing.join().unwrap(), Ok(()));
+            } else {
+                counters.answer_held_rmdirs();
+                assert_eq!(removing.join().unwrap(), Ok(()));
+                counters.answer_held_lookup();
+                assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
+            }
+        });
+        let made_in = fuse.mkdir(dir, b"x", 0o755).map(drop);
+        assert_eq!(made_in, Err(libc::ESTALE), "{noted_first}");
+        assert_eq!(fuse.parent(dir), Ok(b), "{noted_first}");
+        mounted.finish();
+    }
+}
+
+/// A LOOKUP sent once a directory was removed, that finds a new directory given its id where it
+/// was, finds the new one, though attributes answered to a request sent after it, which may be of
+/// the removed one, are noted first
+#[test]
+fn a_directory_found_where_one_was_removed_with_its_id_is_new_whatever_is_noted_first() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    counters.reuse_ids.store(true, Ordering::SeqCst);
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    fuse.remove(ROOT, b"dir").unwrap();
+    assert_eq!(mounted.make_unseen(ROOT, b"dir"), dir);
+    *counters.held_name.lock() = Some("dir".into());
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let found = scope.spawn(|| fuse.lookup(ROOT, b"dir"));
+        counters.wait_for_held_lookup();
+        assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
+        counters.answer_held_lookup();
+        assert_eq!(found.join().unwrap().unwrap().nodeid, dir);
+    });
+    fuse.mkdir(dir, b"x", 0o755).unwrap();
+    assert_eq!(fuse.parent(dir), Ok(ROOT));
+    mounted.finish();
+}
+
+/// Where a directory given a removed one's id is goes by the LOOKUP sent last, whatever is noted
+/// first: here one made in another directory, which the filesystem then moves, found where it was
+/// by a LOOKUP sent before the move, and where it went by one sent after
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_removed_directorys_id_is_where_it_was_found_last_whatever_is_noted_first() {
+    for before_first in [false, true] {
+        let case = format!("found before the move noted first: {before_first}");
+        // One thread waits with the LOOKUP sent after the move while the other answers the rest
+        let config = Config {
+            n_threads: Some(2),
+            ..Config::default()
+        };
+        let mounted = mount_session(InitFlags::empty(), SessionACL::Owner, config);
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        counters.reuse_ids.store(true, Ordering::SeqCst);
+        let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
+        let b = fuse.mkdir(ROOT, b"b", 0o755).unwrap().nodeid;
+        let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+        fuse.remove(ROOT, b"dir").unwrap();
+        assert_eq!(mounted.make_unseen(a, b"new"), dir, "{case}");
+        std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            *counters.held_name.lock() = Some("new".into());
+            let before = scope.spawn(|| fuse.lookup(a, b"new"));
+            counters.wait_for_held_lookup();
+            mounted.rename_unseen(a, b"new", b);
+            *counters.gated_name.lock() = Some("new".into());
+            let after = scope.spawn(|| fuse.lookup(b, b"new"));
+            wait_until("the lookup waiting", || {
+                counters.gated.load(Ordering::SeqCst)
+            });
+            if before_first {
+                counters.answer_held_lookup();
+                assert_eq!(before.join().unwrap().unwrap().nodeid, dir, "{case}");
+                counters.gate_open.store(true, Ordering::SeqCst);
+                assert_eq!(after.join().unwrap().unwrap().nodeid, dir, "{case}");
+            } else {
+                counters.gate_open.store(true, Ordering::SeqCst);
+                assert_eq!(after.join().unwrap().unwrap().nodeid, dir, "{case}");
+                counters.answer_held_lookup();
+                assert_eq!(before.join().unwrap().unwrap().nodeid, dir, "{case}");
+            }
+        });
+        assert_eq!(fuse.parent(dir), Ok(b), "{case}");
+        mounted.finish();
+    }
+}
+
+/// A directory whose id the filesystem gives to a node of another type, as when another
+/// program replaces a passthrough's directory with a file, has gone, its removal noted or not:
+/// the handles kept for its listings are released, that of one being read once it is done, and
+/// a listing begun on it reads nothing more, though a directory has the id again by then
+#[test]
+fn a_directorys_listings_go_once_its_id_is_given_to_a_node_of_another_type() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    let mut kept = fuse.listing(dir, 0).unwrap();
+    kept.read(0, |_| true).unwrap();
+    kept.keep();
+    let id = kept.id;
+    drop(kept);
+    let mut begun = fuse.listing(dir, 0).unwrap();
+    *counters.retyped.lock() = Some((dir, FileType::RegularFile));
+    assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFREG);
+    await_releases(fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 1);
+    *counters.retyped.lock() = Some((dir, FileType::Directory));
+    assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
+    assert_eq!(begun.read(0, |_| true).map(drop), Err(libc::ESTALE));
+    begun.keep();
+    drop(begun);
+    assert_ne!(fuse.listing(dir, id).unwrap().id, id);
+    await_releases(fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    mounted.finish();
+}
+
+/// A directory that a RENAME moves is the same directory: its listings read on, through the
+/// handles kept for them
+#[test]
+fn a_moved_directorys_listings_read_on() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    fuse.mknod(dir, b"entry", S_IFREG | 0o644, 0).unwrap();
+    let mut listing = fuse.listing(dir, 0).unwrap();
+    listing.read(0, |_| true).unwrap();
+    listing.keep();
+    let id = listing.id;
+    drop(listing);
+    // One taken by a READDIR as the directory is moved, and one kept meanwhile
+    let mut taken = fuse.listing(dir, id).unwrap();
+    assert_eq!(taken.id, id);
+    fuse.rename(ROOT, b"dir", other, b"dir").unwrap();
+    let (entries, _) = taken.read(0, |_| true).unwrap();
+    let names = entries
+        .iter()
+        .map(|entry| String::from_utf8_lossy(&entry.name));
+    assert_eq!(names.collect::<Vec<_>>(), [".", "..", "entry"]);
+    taken.keep();
+    drop(taken);
+    fuse.rename(other, b"dir", ROOT, b"dir").unwrap();
+    // Released as it is dropped without being kept
+    assert_eq!(fuse.listing(dir, id).unwrap().id, id);
+    await_releases(fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    mounted.finish();
+}
+
+/// Shutting down releases the listings' handles before it closes the connection, as
+/// `close_listings` does: one that a READDIR holds between its reads is read through no more,
+/// nor released again, but one that the filesystem is reading through is left to its READDIR
+#[test]
+fn listings_are_released_at_shutdown_but_not_under_their_reads() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    let mut listing = fuse.listing(dir, 0).unwrap();
+    listing.read(0, |_| true).unwrap();
+    counters.hold_readdirs.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let _let_go = OnDrop(|| counters.let_held_go());
+        let reading = scope.spawn(|| fuse.listing(ROOT, 0)?.read(0, |_| true).map(drop));
+        counters.wait_for_held_readdirs(1);
+        fuse.close_listings();
+        await_releases(fuse);
+        assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 1);
+        counters.let_held_go();
+        assert_eq!(reading.join().unwrap(), Ok(()));
+    });
+    let readdirs = counters.readdirs.load(Ordering::SeqCst);
+    assert_eq!(listing.read(0, |_| true).map(drop), Err(libc::ENOTCONN));
+    assert_eq!(counters.readdirs.load(Ordering::SeqCst), readdirs);
+    listing.keep();
+    drop(listing);
+    await_releases(fuse);
+    // Each released once: a second release would wrap the count
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    mounted.finish();
+}
+
 #[test]
 fn answers_the_kernel_would_not_take_are_errors() {
     let mounted = mount();
     let fuse = &mounted.fuse;
     fuse.mkdir(ROOT, b"dir", 0o755).unwrap();
+    let fifo = fuse.mknod(ROOT, b"fifo", S_IFIFO | 0o644, 0).unwrap();
     // An entry is not the root, which has no name. Only a lookup's may be of no node, which
     // says that the name is not there
     for (node, looked_up) in [(0, libc::ENOENT), (ROOT, libc::EIO)] {
@@ -1614,6 +3015,10 @@ fn answers_the_kernel_would_not_take_are_errors() {
             fuse.mkdir(ROOT, name.as_bytes(), 0o755).unwrap_err(),
             libc::EIO
         );
+        // Nor CREATE's: the handle it opened is released, though the kernel leaves it open
+        let name = format!("created{node}");
+        let created = fuse.create_open(ROOT, name.as_bytes(), 0o644, true);
+        assert_eq!(created.unwrap_err(), libc::EIO);
     }
     *mounted.counters.entry_node.lock() = None;
     assert!(fuse.lookup(ROOT, b"dir").is_ok());
@@ -1640,6 +3045,20 @@ fn answers_the_kernel_would_not_take_are_errors() {
     assert!(fuse.read_dir(ROOT, 0, |_| true).is_ok());
     fuse.mkdir(ROOT, b"a/b", 0o755).unwrap();
     assert_eq!(fuse.read_dir(ROOT, 0, |_| true).unwrap_err(), libc::EIO);
+    // What CREATE makes is a regular file. The handle it opened with anything else is
+    // released, though the kernel leaves it open
+    *mounted.counters.created_kind.lock() = Some(FileType::Directory);
+    let created = fuse.create_open(ROOT, b"made", 0o644, true);
+    assert_eq!(created.unwrap_err(), libc::EIO);
+    // Nor is the node that LINK, or MKNOD for OPEN's create without CREATE, answered with of
+    // another type than they make, which the kernel fails likewise
+    assert_eq!(
+        fuse.link(fifo.nodeid, ROOT, b"link").unwrap_err(),
+        libc::EIO
+    );
+    mounted.counters.no_create.store(true, Ordering::SeqCst);
+    let created = fuse.create_open(ROOT, b"made-file", 0o644, true);
+    assert_eq!(created.unwrap_err(), libc::EIO);
     mounted.finish();
 }
 

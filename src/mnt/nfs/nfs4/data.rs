@@ -1,7 +1,8 @@
 //! File data: READ, WRITE and COMMIT.
 //!
-//! I/O that names an open goes through that open's FUSE handle. With the anonymous stateid it
-//! goes through a handle the FUSE side keeps for the purpose.
+//! I/O that names an open goes through a FUSE handle of that open that can do it. With the
+//! anonymous stateid, or an open without one, it goes through a handle the FUSE side keeps for
+//! the purpose.
 
 use std::sync::Arc;
 
@@ -33,14 +34,12 @@ impl Nfs4 {
         let count = args.u32()?.min(MAX_IO);
         // No further than FUSE's signed offsets reach
         let count = u64::from(count).min(OFFSET_MAX.saturating_sub(offset)) as u32;
-        let open = self.file_open_handle(stateid, node)?;
+        let open = self.file_open_handle(stateid, node, false)?;
         let (data, eof) = match &open {
             // Where they end, and beyond, no file has data
             _ if offset >= OFFSET_MAX => (Vec::new(), true),
-            Some(handle) if handle.file.readable() => {
-                self.fuse.read_with(node, handle.file, offset, count)?
-            }
-            _ => self.fuse.read(node, offset, count)?,
+            Some(handle) => self.fuse.read_with(node, handle.file, offset, count)?,
+            None => self.fuse.read(node, offset, count)?,
         };
         out.put_bool(eof);
         out.put_opaque(&data);
@@ -62,8 +61,7 @@ impl Nfs4 {
         if offset > OFFSET_MAX - data.len() as u64 {
             return Err(NFS4ERR_FBIG.into());
         }
-        let open = self.file_open_handle(stateid, node)?;
-        let open = open.filter(|handle| handle.file.writable());
+        let open = self.file_open_handle(stateid, node, true)?;
         // As it is before the write: should what is written be lost before this is answered,
         // the COMMIT's differs from it
         let verifier = self.write_verifier();
@@ -85,14 +83,19 @@ impl Nfs4 {
         Ok(())
     }
 
-    /// The open that READ or WRITE names, as `open_handle` finds it. An open is of a regular
-    /// file, but a special stateid names none, and may come with a node of any type, which
-    /// is refused as `check_regular` has it
-    fn file_open_handle(&self, id: Option<u64>, node: u64) -> Result<Option<Arc<Handle>>> {
-        let open = self.open_handle(id, node)?;
-        if open.is_none() {
-            check_regular(self.fuse.file_type(node))?;
-        }
+    /// The handle that READ, or with `write` WRITE, goes through of the open it names, as
+    /// `open_handle` finds it. The node must be a regular file, as `check_regular` has it,
+    /// though an open names it: the filesystem may since have answered that the open's node is
+    /// of another type, as when the file's id went to a directory. The stateid is not refused,
+    /// which would have the client recover its state
+    fn file_open_handle(
+        &self,
+        id: Option<u64>,
+        node: u64,
+        write: bool,
+    ) -> Result<Option<Arc<Handle>>> {
+        let open = self.open_handle(id, node, write)?;
+        check_regular(self.fuse.file_type(node))?;
         Ok(open)
     }
 

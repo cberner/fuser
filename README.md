@@ -105,14 +105,44 @@ than `backend=fskit`.
 Experimental: with the `experimental-macos-nfs` feature, fuser needs no macFUSE, on macOS 27 or
 later. It serves the filesystem over NFSv4.1 from within the process, on a
 Unix-domain socket that only the user running it can reach, and mounts it with macOS's own
-`mount_nfs`; filesystems use the same API, and opens and byte-range locks reach them as with FUSE.
+`mount_nfs`; filesystems use the same API, and opens, byte-range locks and the removal of open
+files reach them as with FUSE, except a file open only to users other than the one removing or
+replacing it, as `SessionACL::All` and `RootAndOwner` allow, which macOS renames to a hidden
+`.nfs.*` name and removes once it is closed. A filesystem is to give the id of a file removed while
+open to no other node until every handle of the file is released, as FUSE's lookup counts have it,
+and then to a regular file alone: macOS takes a node given that id for the removed file, so that a
+file given it sooner loses what is written to it, and a directory fails with ESTALE.
+As with FUSE, a file's writes, syncs, attribute changes, renames, links and removals reach the
+filesystem one at a time, unless it asks for `InitFlags::FUSE_NODE_RWLOCK`, and a directory is
+listed through one `opendir`, whose handle is released once the directory is removed. A listing is
+read on through a new one, though, once the client has not read it for a minute, or once 64 other
+listings read more recently are kept: `readdir` offsets should hold from one open to the next, and
+may be asked for again.
 `MountOption::CUSTOM` values are passed to `mount_nfs`. NFS carries less than FUSE: requests
 carry the caller's uid and gid but no supplementary groups, there are no extended attributes, and
 notifications only invalidate what the client cached, within a second. As with FUSE, a request
-waits for the filesystem however long it takes, unless a termination signal interrupts the
-caller; one that takes some seconds may have macOS report the server as not responding. Calls to
-the mount of a process that has gone wait likewise, until `umount -f`; with
-`MountOption::AutoUnmount`, macOS unmounts it about a minute after it is next used. macOS's
+waits for the filesystem however long it takes, unless macOS drops the mount, as below, or a
+termination signal interrupts the caller, which none does while it opens, closes or locks a file;
+one that takes some seconds may have macOS report the server as not responding. Calls to the mount
+of a process that has gone without unmounting wait likewise, until `umount -f`, or until macOS drops
+the mount about five minutes after it is next used: a process killed while it has a file open there
+cannot exit until then. `MountOption::AutoUnmount` is recommended: a watcher that the process forks
+then unmounts the mount by force as the process exits, so that it can. A filesystem mounted over it
+is left alone, and the mount goes once that has, though one mounted over it just as the watcher
+unmounts the mount is unmounted in its place. An exit that waits on the mount itself, as with a
+thread of the process inside an open, close or lock there, or a file open there above the watcher's
+pipe, which is kept at a high descriptor, ends only when macOS drops the mount, or with `umount -f`.
+Should the watcher be killed first, the mount stays until then too, and a child forked without exec
+keeps it until the child ends. With or without `MountOption::AutoUnmount`, macOS drops the mount of
+a live process that answers nothing for five minutes too, as one stopped in a debugger, or one whose
+filesystem holds up 16 requests while the client has 16 more waiting, as one large copy can, which
+keeps the client from renewing its lease: requests waiting for one of
+those 32 to be answered fail after about 200 seconds, and files lose their byte-range locks. It
+drops a mount as `umount -f` would: calls to it fail, what applications wrote there but the client
+had not yet sent to the filesystem is lost, though write(2) succeeded, and the mount goes, and the
+session ends with it. With `MountOption::CUSTOM("deadtimeout=0")`, macOS never drops the mount: that
+of a process that has gone stays until `umount -f`, or until the watcher unmounts it, and an exit
+that waits on it hangs until `umount -f`. macOS's
 client cannot give a file the owner or group 0 while it maps ids through its identity service:
 `chown` fails with "No space left on device".
 `sudo sysctl vfs.generic.nfs.client.idmap_ctrl=0` has it map them itself. See `src/mnt/nfs/mod.rs`

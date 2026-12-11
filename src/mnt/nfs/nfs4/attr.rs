@@ -452,7 +452,8 @@ impl Nfs4 {
         let stateid = context.stateid(args)?;
         let SetAttrArgs { attrs, mask } = SetAttrArgs::decode(args)?;
         let node = context.file()?;
-        let open = self.open_handle(stateid, node)?;
+        // Its handle for writing, which only a size is set through
+        let open = self.open_handle(stateid, node, true)?;
         self.set_attrs(node, &attrs, open.as_deref())?;
         mask.put(out);
         Ok(())
@@ -650,7 +651,9 @@ impl Nfs4 {
                 | FATTR4_NO_TRUNC => {
                     values.put_bool(true);
                 }
-                FATTR4_NAMED_ATTR | FATTR4_CASE_INSENSITIVE => values.put_bool(false),
+                FATTR4_NAMED_ATTR => values.put_bool(false),
+                // As the filesystem asked at INIT: see `fuse::CASE_INSENSITIVE`
+                FATTR4_CASE_INSENSITIVE => values.put_bool(self.fuse.is_case_insensitive()?),
                 // One filesystem, whose id is "fuse" and 1
                 FATTR4_FSID => {
                     values.put_u64(0x6675_7365);
