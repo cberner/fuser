@@ -130,15 +130,30 @@ impl ExitWatcher {
         source: &str,
         mountpoint: &Path,
     ) -> io::Result<Self> {
+        // PROBE: trace the shell to a file
+        let trace = std::env::var_os("FUSER_PROBE_TRACE");
+        let script = match &trace {
+            Some(_) => format!("PS4='+ $(/bin/date +%T) '; set -x\n{SCRIPT}"),
+            None => SCRIPT.to_owned(),
+        };
+        let stderr = match &trace {
+            Some(path) => Stdio::from(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?,
+            ),
+            None => Stdio::null(),
+        };
         let mut shell = Command::new(SHELL)
-            .args(["-c", SCRIPT, "sh"])
+            .args(["-c", &script, "sh"])
             .arg(list)
             .arg(unmount)
             .arg(source)
             .arg(mountpoint)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             // Holding no directory busy, as one on a volume to be ejected
             .current_dir("/")
             // A group of its own, which signals sent to this process's, as on Ctrl-C, miss

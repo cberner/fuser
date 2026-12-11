@@ -159,9 +159,54 @@ fn is_mounted(mountpoint: &Path) -> bool {
 fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sender, result) = mpsc::channel();
     std::thread::spawn(move || sender.send(work()));
-    result
-        .recv_timeout(FINISHED_WITHIN)
-        .expect("hung, or panicked")
+    // PROBE: what this process and the others involved wait on, should it stall
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        if !watching.load(std::sync::atomic::Ordering::SeqCst) {
+            probe_dump(std::process::id(), 15);
+        }
+    });
+    let out = result.recv_timeout(FINISHED_WITHIN);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    out.expect("hung, or panicked")
+}
+
+fn probe_stamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap();
+    format!("{}.{:03}", now.as_secs() % 86400, now.subsec_millis())
+}
+
+/// PROBE: what the processes involved wait on, and their stacks
+fn probe_dump(pid: u32, at: u64) {
+    eprintln!("PROBE {} dump of {pid} at {at}s", probe_stamp());
+    let ps = Command::new("/bin/ps")
+        .args(["-axo", "pid,ppid,pgid,stat,wchan,etime,command"])
+        .output()
+        .unwrap();
+    for line in String::from_utf8_lossy(&ps.stdout).lines() {
+        if line.contains("macos_mount")
+            || line.contains("sh -c")
+            || line.contains("mount")
+            || line.contains("sleep")
+            || line.contains("WCHAN")
+        {
+            eprintln!("PROBE ps {line}");
+        }
+    }
+    let file = format!("/tmp/probe-spindump-{pid}-{at}.txt");
+    let spun = Command::new("sudo")
+        .args(["-n", "/usr/sbin/spindump", &pid.to_string(), "1", "10", "-file", &file])
+        .output();
+    eprintln!("PROBE spindump {pid} -> {file}: {:?}", spun.map(|out| out.status));
+    let all = format!("/tmp/probe-spindump-all-{pid}-{at}.txt");
+    let spun = Command::new("sudo")
+        .args(["-n", "/usr/sbin/spindump", "-notarget", "1", "10", "-file", &all])
+        .output();
+    eprintln!("PROBE spindump all -> {all}: {:?}", spun.map(|out| out.status));
 }
 
 /// Both ways of mounting return the error of a mount that fails: here for want of a
@@ -501,22 +546,33 @@ mod auto_unmount {
         // The root of the mount that the other covers
         let covered = File::open(&mountpoint).unwrap();
         let path = mountpoint.clone();
+        eprintln!("PROBE {} cover: child up", probe_stamp());
         let cover =
             within(move || fuser::spawn_mount(OneFileFs, &path, &Config::default()).unwrap());
+        eprintln!("PROBE {} cover: cover mounted", probe_stamp());
         assert_eq!(mounts_on(&mountpoint), 2);
         kill(child, Instant::now() + UNMOUNTED_WITHIN);
+        eprintln!("PROBE {} cover: child reaped", probe_stamp());
         // As the shell looks at the mount table every few seconds
         std::thread::sleep(UNMOUNTED_WITHIN / 3);
         assert_eq!(mounts_on(&mountpoint), 2);
+        eprintln!("PROBE {} cover: stat", probe_stamp());
         let file = mountpoint.join("file");
         assert!(within(move || file.exists()));
-        // macOS asks the covered mount about its root before it unmounts the other. The first
-        // call that nothing answers waits until the mount goes, and leads macOS to mark it
-        // unresponsive, after which it answers the next from its cache
+        eprintln!("PROBE {} cover: first", probe_stamp());
         let first = covered.try_clone().unwrap();
-        std::thread::spawn(move || first.metadata());
-        within(move || drop(covered.metadata()));
+        std::thread::spawn(move || {
+            let got = first.metadata().map(|m| m.len());
+            eprintln!("PROBE {} cover: first returned {got:?}", probe_stamp());
+        });
+        within(move || {
+            let got = covered.metadata().map(|m| m.len());
+            eprintln!("PROBE {} cover: second returned {got:?}", probe_stamp());
+        });
+        eprintln!("PROBE {} cover: drop", probe_stamp());
         within(move || drop(cover));
+        eprintln!("PROBE {} cover: dropped", probe_stamp());
         wait_until_unmounted(&mountpoint, Instant::now() + UNMOUNTED_WITHIN);
+        eprintln!("PROBE {} cover: done", probe_stamp());
     }
 }
