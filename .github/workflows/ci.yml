@@ -220,23 +220,46 @@ jobs:
 
   freebsd-ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Long enough to download every package from a slow mirror when none is cached, which can
+    # take 25 minutes, so that the run finishes and caches them
+    timeout-minutes: 60
+    env:
+      FREEBSD_VERSION: '14.3'
     steps:
       - uses: actions/checkout@v4
+
+      # The package files that pkg downloads, kept between runs. pkg still fetches the
+      # repository's catalogue, checks each cached file against it, and downloads anew any that
+      # it has replaced
+      - name: Restore FreeBSD packages
+        id: pkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: pkg-cache
+          key: freebsd-${{ env.FREEBSD_VERSION }}-pkg-
+          restore-keys: freebsd-${{ env.FREEBSD_VERSION }}-pkg-
 
       - name: FreeBSD CI
         uses: cross-platform-actions/action@v1.0.0
         with:
           operating_system: freebsd
-          version: '14.3'
+          version: ${{ env.FREEBSD_VERSION }}
           shell: bash
           run: |
             sudo kldload fusefs
-            sudo pkg install -y rust bash
+            # Package files go to and come from pkg-cache, which the action copies back to the
+            # runner once this script has run
+            pkg_cached() {
+              sudo env PKG_CACHEDIR="$GITHUB_WORKSPACE/pkg-cache" pkg "$@"
+            }
+            pkg_cached install -y rust bash
             # PJDFS setup
             # /etc/fuse.conf isn't used on FreeBSD, but simple.rs uses it
             echo user_allow_other | sudo tee /etc/fuse.conf
-            sudo pkg install -y automake autoconf git
+            pkg_cached install -y automake autoconf git
+            # Only what the repository still has, owned by the user that copies it back
+            pkg_cached clean -y
+            sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/pkg-cache"
             cd /tmp
             git clone https://github.com/fleetfs/pjdfstest
             cd pjdfstest
@@ -252,6 +275,26 @@ jobs:
             sudo ./tests/bsd_pjdfs.sh
             # Clean up root-owned files so cross-platform-actions rsync teardown doesn't fail
             sudo rm -rf target
+
+      # Named for the files, whose names hold their versions, so that a new cache is saved only
+      # when pkg downloaded something new
+      - name: Name FreeBSD packages
+        id: pkg-key
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -n "$(ls -A pkg-cache 2>/dev/null)" ]; then
+            hash=$(cd pkg-cache && find . | LC_ALL=C sort | sha256sum | cut -c1-16)
+            echo "key=freebsd-$FREEBSD_VERSION-pkg-$hash" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save FreeBSD packages
+        if: >-
+          ${{ !cancelled() && steps.pkg-key.outputs.key != '' &&
+          steps.pkg-key.outputs.key != steps.pkg-cache.outputs.cache-matched-key }}
+        uses: actions/cache/save@v4
+        with:
+          path: pkg-cache
+          key: ${{ steps.pkg-key.outputs.key }}
 
   test:
     runs-on: ubuntu-24.04
