@@ -37,9 +37,6 @@ New features:
 * macOS: support `Config::n_threads`
 
 Bug fixes:
-* macOS NFS: preserve permission changes, directory listings and cache invalidations when requests
-  overlap. Fix premature replies to retries and missing handle releases at unmount
-* macOS NFS: prevent verbose `mount_nfs` errors from blocking mount startup
 * macOS: `spawn_mount()` and `Session::spawn()` wait for the mount to complete, and return an
   error if it fails
 * macOS: fix a hang when dropping a session before its mount completed
