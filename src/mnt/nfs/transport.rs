@@ -51,8 +51,7 @@ pub(crate) type Request<'a> = (fuse_opcode, u64, &'a [u8]);
 struct Pending {
     /// It opens a file or a directory: see `State::open`
     opens: bool,
-    /// Where its reply goes: until the connection closes or, as what it opens is then still
-    /// to be released, until the connection ends
+    /// Where its reply goes, until the connection ends
     reply: Option<mpsc::SyncSender<Vec<u8>>>,
     /// The session has read it: the kernel's FR_SENT
     read: bool,
@@ -67,7 +66,7 @@ enum Phase {
     #[default]
     Open,
     /// Closed: no request is taken but the release of what is still open, which its readers
-    /// wait for
+    /// wait for. Those taken before are still answered
     Closed,
     /// Nothing is taken, and its readers end as an unmount would have them
     Ended,
@@ -140,14 +139,11 @@ impl State {
         self.open = self.open.saturating_sub(1);
     }
 
-    /// Leaves those that wait for a reply to see it fail: all but, with `but_opens`, those
-    /// whose request opens. A request whose caller was interrupted before is still followed
-    /// by its interrupt once read, which is dropped should it be answered first
-    fn drop_replies(&mut self, but_opens: bool) {
+    /// Leaves those that wait for a reply to see it fail. A request whose caller was
+    /// interrupted before is still followed by its interrupt once read, which is dropped
+    /// should it be answered first
+    fn drop_replies(&mut self) {
         self.pending.retain(|_, pending| {
-            if but_opens && pending.opens {
-                return true;
-            }
             pending.reply = None;
             pending.interrupted
         });
@@ -358,7 +354,11 @@ impl Transport {
                 Phase::Open => self.readable.wait(&mut state),
                 Phase::Failed => return Err(Errno::EIO),
                 Phase::Ended => return Err(Errno::ENODEV),
-                Phase::Closed if waited_for == 0 => state.phase = Phase::Ended,
+                Phase::Closed if waited_for == 0 => {
+                    // Nothing open is left that a request still unanswered could be using
+                    state.phase = Phase::Ended;
+                    state.drop_replies();
+                }
                 Phase::Closed if !timed_out => {
                     let waited = self.readable.wait_for(&mut state, self.release_wait);
                     timed_out = waited.timed_out();
@@ -366,7 +366,8 @@ impl Transport {
                 Phase::Closed => {
                     // What follows is read all the same, so that the filesystem is told of it
                     // before the session ends: of a file's release, where it did not answer
-                    // the flush. Whoever waits for the answer to an open sees it fail
+                    // the flush. Whoever waits for an answer sees it fail, and what it opens
+                    // or uses is not released
                     log::warn!(
                         "The filesystem has not answered {} requests, and {} files or \
                          directories are still open: no longer waiting for them",
@@ -374,7 +375,7 @@ impl Transport {
                         state.open
                     );
                     state.phase = Phase::Ended;
-                    state.drop_replies(false);
+                    state.drop_replies();
                     let mut overdue: Vec<_> =
                         state.following.drain().map(|(_, then)| then).collect();
                     overdue.sort_unstable_by_key(|(unique, _)| *unique);
@@ -444,24 +445,23 @@ impl Transport {
         Ok(())
     }
 
-    /// Closes the connection. Requests already queued are still delivered, as are those that
-    /// follow an answer, but their replies go nowhere, and requests still waiting for one see
-    /// it fail. Not so one that opens a file or a directory: its caller is still answered, to
-    /// release what it opened, which the connection still takes. Its readers end once nothing
-    /// is open: see `receive`
+    /// Closes the connection, which takes no more requests. Those it took are still delivered
+    /// and answered: so that whoever waits for one releases what it opened, or what it used,
+    /// only once the filesystem is done with the request, which the connection still takes.
+    /// Its readers end once nothing is open, and whoever still waits for an answer then sees
+    /// it fail: see `receive`
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         if state.phase != Phase::Open {
             return;
         }
         state.phase = Phase::Closed;
-        state.drop_replies(true);
         drop(state);
         self.readable.notify_all();
     }
 
-    /// Ends the connection, which no reader is left to read: whoever still waits for the
-    /// answer to an open sees it fail, and no release is taken from then on
+    /// Ends the connection, which no reader is left to read: whoever still waits for an
+    /// answer sees it fail, and no release is taken from then on
     pub(crate) fn readers_gone(&self) {
         self.end(Phase::Ended);
     }
@@ -478,7 +478,7 @@ impl Transport {
         if state.phase != Phase::Failed {
             state.phase = ended;
         }
-        state.drop_replies(false);
+        state.drop_replies();
         drop(state);
         self.readable.notify_all();
     }
@@ -692,11 +692,11 @@ mod test {
         transport.interrupt(answered);
         transport.interrupt(unread);
         transport.close();
-        assert!(reply.recv().is_err());
         answer(&transport, answered);
         assert_eq!(next(&transport).unwrap().2, unread);
         assert_eq!(next_interrupt(&transport), unread);
         assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+        assert!(reply.recv().is_err());
     }
 
     #[test]
@@ -712,14 +712,14 @@ mod test {
                 .unwrap_err(),
             Errno::ENOTCONN
         );
+        let mut buf = [0u8; 64];
+        assert_eq!(transport.receive(&mut buf).unwrap(), 40);
+        assert_eq!(transport.receive(&mut buf).unwrap_err(), Errno::ENODEV);
         // The waiter learns that no reply will come
         assert_eq!(
             waiting.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
-        let mut buf = [0u8; 64];
-        assert_eq!(transport.receive(&mut buf).unwrap(), 40);
-        assert_eq!(transport.receive(&mut buf).unwrap_err(), Errno::ENODEV);
 
         let transport = Transport::default();
         transport.fail();
@@ -766,28 +766,25 @@ mod test {
         transport.submit_release(CALLER, None, (fuse_opcode::FUSE_RELEASE, node, &[]))
     }
 
-    /// As at shutdown, with files that calls are opening still
+    /// As at shutdown, with files that calls are opening still, or using
     #[test]
     fn a_closed_connection_ends_once_what_was_opened_is_released() {
         let transport = Transport::default();
-        let open = |node| {
-            transport
-                .submit(fuse_opcode::FUSE_OPEN, node, CALLER, &[])
-                .unwrap()
-        };
-        let (opened, opened_reply) = open(7);
-        let (failed, failed_reply) = open(8);
-        let (_, other_reply) = transport
-            .submit(fuse_opcode::FUSE_GETATTR, 1, CALLER, &[])
-            .unwrap();
-        for _ in 0..3 {
+        let submit = |opcode, node| transport.submit(opcode, node, CALLER, &[]).unwrap();
+        let (opened, opened_reply) = submit(fuse_opcode::FUSE_OPEN, 7);
+        let (failed, failed_reply) = submit(fuse_opcode::FUSE_OPEN, 8);
+        let (written, written_reply) = submit(fuse_opcode::FUSE_WRITE, 7);
+        let (_, unanswered_reply) = submit(fuse_opcode::FUSE_GETATTR, 1);
+        for _ in 0..4 {
             next(&transport).unwrap();
         }
         transport.close();
-        // Only who opens is still answered, to release what it opened
-        assert!(other_reply.recv().is_err());
+        // What it took is still answered: who opens then releases what it opened, and who
+        // uses what is open releases it only once the filesystem is done with the request
         answer(&transport, opened);
         assert!(opened_reply.recv().is_ok());
+        answer(&transport, written);
+        assert!(written_reply.recv().is_ok());
         release_file(&transport, 7).unwrap();
         // An open that failed leaves nothing to wait for
         answer_with(&transport, failed, libc::EACCES);
@@ -796,7 +793,9 @@ mod test {
         assert_eq!(next(&transport).unwrap().0, RELEASE);
         assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
         assert!(waiting.elapsed() < RELEASE_WAIT);
-        // No release is taken once the readers have ended
+        // Whoever still waits for an answer sees it fail once the readers have ended, and
+        // no release is taken
+        assert!(unanswered_reply.recv().is_err());
         assert_eq!(release_file(&transport, 9).unwrap_err(), Errno::ENOTCONN);
     }
 

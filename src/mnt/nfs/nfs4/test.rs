@@ -3608,7 +3608,8 @@ fn what_a_client_left_open_is_closed_before_the_filesystem_is_destroyed() {
 }
 
 /// A handle that a call still uses as the session shuts down, or opens, is closed by that
-/// call: the session waits for it, so that the filesystem sees it released all the same
+/// call, once the filesystem has answered what the call asked through it: the session waits
+/// for it, so that the filesystem sees it released all the same
 #[test]
 fn what_calls_use_at_shutdown_is_closed_before_the_filesystem_is_destroyed() {
     let mut harness = start(false);
@@ -3638,9 +3639,9 @@ fn what_calls_use_at_shutdown_is_closed_before_the_filesystem_is_destroyed() {
 
     harness.nfs.shutdown();
     counters.let_held_go();
-    // Neither is done, with NFS4ERR_IO: the open that the OPEN would have made would be held
-    // by none
-    assert_eq!(compound_result(&commit, &committing.join().unwrap()).0, 5);
+    // The COMMIT is still answered, and closes the handle only then. The OPEN is not done,
+    // with NFS4ERR_IO: the open that it would have made would be held by none
+    assert_eq!(compound_result(&commit, &committing.join().unwrap()).0, 0);
     assert_eq!(compound_result(&open, &opening.join().unwrap()).0, 5);
     harness.finish();
 }

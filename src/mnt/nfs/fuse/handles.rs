@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
+use super::Fuse;
 use super::OpenFile;
 
 #[derive(Debug)]
@@ -35,7 +36,8 @@ pub(super) struct EvictedHandle {
 struct Table {
     by_node: HashMap<u64, Vec<CachedHandle>>,
     last_id: u64,
-    /// No handle is cached any more
+    /// No handle is cached any more: those left are in use, each released by whoever uses
+    /// it last
     closed: bool,
 }
 
@@ -43,23 +45,27 @@ struct Table {
 #[derive(Debug, Default)]
 pub(super) struct HandleCache(Mutex<Table>);
 
-/// A cached handle in use, which keeps it from being released as idle until dropped
+/// A cached handle in use, which keeps it from being released until dropped: as idle, or as
+/// the cache closes, after which the last to use it releases it
 #[derive(Debug)]
 pub(super) struct HandleGuard<'a> {
-    cache: &'a HandleCache,
+    /// Whose cache it is in, to release it through
+    fuse: &'a Fuse,
     pub(super) node: u64,
     id: u64,
     pub(super) file: OpenFile,
 }
 
 impl HandleCache {
-    /// A handle of `node` that `owner` opened and that can read, or write, if one is cached
-    pub(super) fn find(
+    /// A handle of `node` that `owner` opened and that can read, or write, if one is cached.
+    /// `fuse` is whose cache this is, here as below
+    pub(super) fn find<'a>(
         &self,
+        fuse: &'a Fuse,
         node: u64,
         owner: (u32, u32),
         write: bool,
-    ) -> Option<HandleGuard<'_>> {
+    ) -> Option<HandleGuard<'a>> {
         let mut table = self.0.lock();
         let cached = table.by_node.get_mut(&node)?.iter_mut().find(|cached| {
             let usable = if write {
@@ -72,7 +78,7 @@ impl HandleCache {
         cached.users += 1;
         cached.last_used = Instant::now();
         Some(HandleGuard {
-            cache: self,
+            fuse,
             node,
             id: cached.id,
             file: cached.file,
@@ -80,7 +86,7 @@ impl HandleCache {
     }
 
     /// Every cached handle of `node` that can write, whoever opened it
-    pub(super) fn writable_handles(&self, node: u64) -> Vec<HandleGuard<'_>> {
+    pub(super) fn writable_handles<'a>(&self, fuse: &'a Fuse, node: u64) -> Vec<HandleGuard<'a>> {
         let mut table = self.0.lock();
         let handles = table.by_node.get_mut(&node).into_iter().flatten();
         handles
@@ -88,7 +94,7 @@ impl HandleCache {
             .map(|cached| {
                 cached.users += 1;
                 HandleGuard {
-                    cache: self,
+                    fuse,
                     node,
                     id: cached.id,
                     file: cached.file,
@@ -99,12 +105,13 @@ impl HandleCache {
 
     /// Caches a handle that `owner` just opened, in use. Once closed, the cache takes none: it
     /// is handed back, to be released
-    pub(super) fn insert(
+    pub(super) fn insert<'a>(
         &self,
+        fuse: &'a Fuse,
         node: u64,
         owner: (u32, u32),
         file: OpenFile,
-    ) -> Result<HandleGuard<'_>, OpenFile> {
+    ) -> Result<HandleGuard<'a>, OpenFile> {
         let mut table = self.0.lock();
         if table.closed {
             return Err(file);
@@ -120,7 +127,7 @@ impl HandleCache {
             dirty: false,
         });
         Ok(HandleGuard {
-            cache: self,
+            fuse,
             node,
             id,
             file,
@@ -130,7 +137,7 @@ impl HandleCache {
     /// The handles unused for `idle` that were written through since they were last synced,
     /// which are to be synced before they are let go. In use and still cached, so that whoever
     /// syncs the node meanwhile finds them too
-    pub(super) fn idle_dirty(&self, idle: Duration) -> Vec<HandleGuard<'_>> {
+    pub(super) fn idle_dirty<'a>(&self, fuse: &'a Fuse, idle: Duration) -> Vec<HandleGuard<'a>> {
         let mut table = self.0.lock();
         let mut guards = Vec::new();
         for (&node, handles) in &mut table.by_node {
@@ -140,7 +147,7 @@ impl HandleCache {
             {
                 cached.users += 1;
                 guards.push(HandleGuard {
-                    cache: self,
+                    fuse,
                     node,
                     id: cached.id,
                     file: cached.file,
@@ -167,14 +174,42 @@ impl HandleCache {
         evicted
     }
 
-    /// Closes the cache: returns the handles it held, to be released, and takes no more
+    /// Closes the cache, which takes no more: returns the handles that no one is using, to be
+    /// released. One in use, which the filesystem may be working through, is released by
+    /// whoever uses it last, once done: see `HandleGuard`
     pub(super) fn close(&self) -> Vec<EvictedHandle> {
         let mut table = self.0.lock();
         table.closed = true;
-        std::mem::take(&mut table.by_node)
-            .into_iter()
-            .flat_map(|(node, handles)| handles.into_iter().map(move |cached| cached.evicted(node)))
-            .collect()
+        let mut unused = Vec::new();
+        table.by_node.retain(|&node, handles| {
+            handles.retain(|cached| {
+                if cached.users == 0 {
+                    unused.push(cached.evicted(node));
+                }
+                cached.users > 0
+            });
+            !handles.is_empty()
+        });
+        unused
+    }
+}
+
+impl Table {
+    /// The handle `id` of `node`, if still cached
+    fn cached(&mut self, node: u64, id: u64) -> Option<&mut CachedHandle> {
+        let handles = self.by_node.get_mut(&node)?;
+        handles.iter_mut().find(|cached| cached.id == id)
+    }
+
+    /// Takes a handle out, to be released
+    fn evict(&mut self, node: u64, id: u64) -> Option<EvictedHandle> {
+        let handles = self.by_node.get_mut(&node)?;
+        let index = handles.iter().position(|cached| cached.id == id)?;
+        let evicted = handles.remove(index).evicted(node);
+        if handles.is_empty() {
+            self.by_node.remove(&node);
+        }
+        Some(evicted)
     }
 }
 
@@ -203,28 +238,18 @@ impl HandleGuard<'_> {
     /// Takes the handle out of the cache: returns it, to be released. Unless someone else is
     /// using it, or wrote through it since it was last synced: it then stays cached
     pub(super) fn evict(self) -> Option<EvictedHandle> {
-        let mut table = self.cache.0.lock();
-        let handles = table.by_node.get_mut(&self.node)?;
-        let index = handles.iter().position(|cached| cached.id == self.id)?;
-        if handles[index].users > 1 || handles[index].dirty {
+        let mut table = self.fuse.0.handles.0.lock();
+        let cached = table.cached(self.node, self.id)?;
+        if cached.users > 1 || cached.dirty {
             return None;
         }
-        let evicted = handles.remove(index).evicted(self.node);
-        if handles.is_empty() {
-            table.by_node.remove(&self.node);
-        }
         // Dropped with the table unlocked again, and finding nothing cached to change
-        Some(evicted)
+        table.evict(self.node, self.id)
     }
 
-    /// Changes the handle's entry in the cache, unless the cache was closed meanwhile
+    /// Changes the handle's entry in the cache, unless it was taken out meanwhile
     fn update(&self, change: impl FnOnce(&mut CachedHandle)) {
-        let mut table = self.cache.0.lock();
-        let cached = table
-            .by_node
-            .get_mut(&self.node)
-            .and_then(|handles| handles.iter_mut().find(|cached| cached.id == self.id));
-        if let Some(cached) = cached {
+        if let Some(cached) = self.fuse.0.handles.0.lock().cached(self.node, self.id) {
             change(cached);
         }
     }
@@ -232,9 +257,22 @@ impl HandleGuard<'_> {
 
 impl Drop for HandleGuard<'_> {
     fn drop(&mut self) {
-        self.update(|cached| {
-            cached.users -= 1;
-            cached.last_used = Instant::now();
-        });
+        let mut table = self.fuse.0.handles.0.lock();
+        let closed = table.closed;
+        let Some(cached) = table.cached(self.node, self.id) else {
+            return;
+        };
+        cached.users -= 1;
+        cached.last_used = Instant::now();
+        if !closed || cached.users > 0 {
+            return;
+        }
+        // Closed while in use, and this used it last: the filesystem has answered whatever
+        // it was asked through it
+        let evicted = table.evict(self.node, self.id);
+        drop(table);
+        if let Some(EvictedHandle { node, file }) = evicted {
+            self.fuse.close_file_no_wait(node, file);
+        }
     }
 }
