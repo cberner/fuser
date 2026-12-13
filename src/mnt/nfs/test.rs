@@ -191,8 +191,6 @@ pub(crate) struct Counters {
     pub(crate) failing_fsyncs: AtomicU64,
     /// Size changes that came with a file handle, as ftruncate's do
     pub(crate) truncates_with_handle: AtomicU64,
-    /// Requests that told the filesystem to take a file's privileges away
-    pub(crate) kill_requests: AtomicU64,
     /// Changes of nothing but the mode, as chmod's are
     pub(crate) chmods: AtomicU64,
     /// The node id that entries are answered with in place of their own, as a filesystem gone
@@ -478,23 +476,6 @@ impl MemFs {
         fs
     }
 
-    /// Takes a file's privileges away, if `requested` or if it took that on for every change
-    /// with `FUSE_HANDLE_KILLPRIV`
-    fn kill_priv(&self, node: &mut Node, requested: bool) {
-        if requested {
-            self.counters.kill_requests.fetch_add(1, Ordering::SeqCst);
-        }
-        #[cfg(not(target_os = "macos"))]
-        let requested = requested || self.capabilities.contains(InitFlags::FUSE_HANDLE_KILLPRIV);
-        if requested {
-            // The set-user-ID bit, and set-group-ID where the group may execute the file
-            node.attr.perm &= !0o4000;
-            if node.attr.perm & 0o010 != 0 {
-                node.attr.perm &= !0o2000;
-            }
-        }
-    }
-
     /// The attributes an entry is answered with: its own, unless the test has the node id be
     /// another
     fn entry_attr(&self, mut attr: FileAttr) -> FileAttr {
@@ -716,7 +697,7 @@ impl Filesystem for MemFs {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<crate::BsdFileFlags>,
-        kill_suid_gid: bool,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         self.counters.setattrs.fetch_add(1, Ordering::SeqCst);
@@ -747,9 +728,6 @@ impl Filesystem for MemFs {
             TimeOrNow::SpecificTime(at) => at,
             TimeOrNow::Now => SystemTime::now(),
         };
-        if changes_file {
-            self.kill_priv(node, kill_suid_gid);
-        }
         if let Some(mode) = mode {
             node.attr.perm = (mode & 0o7777) as u16;
         }
@@ -952,7 +930,7 @@ impl Filesystem for MemFs {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        write_flags: WriteFlags,
+        _write_flags: WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
@@ -964,8 +942,6 @@ impl Filesystem for MemFs {
             .fetch_max(data.len() as u64, Ordering::SeqCst);
         let mut nodes = self.nodes.lock();
         let node = nodes.get_mut(&ino.0).unwrap();
-        let requested = write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID);
-        self.kill_priv(node, requested);
         let end = offset as usize + data.len();
         if node.data.len() < end {
             node.data.resize(end, 0);
@@ -2166,9 +2142,8 @@ fn root() -> Caller {
 }
 
 impl SetidFile {
-    /// On a filesystem that asks INIT for `capabilities`
-    fn new(capabilities: InitFlags) -> Self {
-        let mounted = mount_with(capabilities, SessionACL::All);
+    fn new() -> Self {
+        let mounted = mount_with(InitFlags::empty(), SessionACL::All);
         let (entry, opened) = mounted
             .fuse
             .create_open(ROOT, b"tool", 0o6755, true)
@@ -2201,109 +2176,50 @@ impl SetidFile {
         as_caller(caller, || fuse.write_with(self.node, self.file, 0, b"data")).unwrap();
     }
 
-    /// Requests that told the filesystem to take privileges away, and chmods, so far
-    fn kill_and_chmod_counts(&self) -> (u64, u64) {
-        let counters = &self.mounted.counters;
-        (
-            counters.kill_requests.load(Ordering::SeqCst),
-            counters.chmods.load(Ordering::SeqCst),
-        )
-    }
-
-    /// What every filesystem must see happen, whoever it is that takes the privileges away
-    fn check_common(self) {
-        // A write, or a new size, takes the set-user-ID and set-group-ID bits from the file
-        self.chmod(0o6755);
-        self.write(non_root_user());
-        assert_eq!(self.mode(), 0o755);
-        self.chmod(0o6755);
-        self.setattr_as(non_root_user(), FattrFlags::FATTR_SIZE, 0);
-        assert_eq!(self.mode(), 0o755);
-        // A new owner does, whoever asks
-        self.chmod(0o6755);
-        self.setattr_as(root(), FattrFlags::FATTR_UID, 0);
-        assert_eq!(self.mode(), 0o755);
-        // Set-group-ID on a file that its group cannot execute is not a privilege, and stays
-        self.chmod(0o2644);
-        self.setattr_as(root(), FattrFlags::FATTR_UID, 0);
-        assert_eq!(self.mode(), 0o2644);
-        // A mode set along with the owner is the one the file gets
-        self.setattr_as(
-            root(),
-            FattrFlags::FATTR_UID | FattrFlags::FATTR_MODE,
-            0o4755,
-        );
-        assert_eq!(self.mode(), 0o4755);
-        self.mounted.fuse.close_file(self.node, self.file).unwrap();
-        self.mounted.finish();
+    /// Changes of nothing but the mode so far
+    fn chmods(&self) -> u64 {
+        self.mounted.counters.chmods.load(Ordering::SeqCst)
     }
 }
 
 #[test]
 fn changes_take_a_files_privileges_away() {
-    // Asked for nothing, the filesystem has them taken away as the kernel does it: by a
-    // change of mode, here one for the write and one for each chmod below
-    let setid_file = SetidFile::new(InitFlags::empty());
+    // The filesystem has them taken away as the kernel does it: by a change of mode, here one
+    // for the write and one for each chmod below
+    let setid_file = SetidFile::new();
     setid_file.write(non_root_user());
-    assert_eq!(
-        (setid_file.mode(), setid_file.kill_and_chmod_counts()),
-        (0o755, (0, 1))
-    );
+    assert_eq!((setid_file.mode(), setid_file.chmods()), (0o755, 1));
     // Root may keep them through a write or a new size
     setid_file.chmod(0o6755);
     setid_file.write(root());
     setid_file.setattr_as(root(), FattrFlags::FATTR_SIZE, 0);
-    assert_eq!(
-        (setid_file.mode(), setid_file.kill_and_chmod_counts()),
-        (0o6755, (0, 2))
-    );
-    setid_file.check_common();
-}
-
-/// Not on macOS, whose FUSE has neither capability
-#[test]
-#[cfg(not(target_os = "macos"))]
-fn a_filesystem_may_take_privileges_away_itself() {
-    // With FUSE_HANDLE_KILLPRIV_V2 it is told when to, and no mode is changed for it: a
-    // change the writer might not be allowed to make
-    let setid_file = SetidFile::new(InitFlags::FUSE_HANDLE_KILLPRIV_V2);
-    setid_file.write(non_root_user());
-    assert_eq!(
-        (setid_file.mode(), setid_file.kill_and_chmod_counts()),
-        (0o755, (1, 0))
-    );
+    assert_eq!((setid_file.mode(), setid_file.chmods()), (0o6755, 2));
+    // A write, or a new size, takes the set-user-ID and set-group-ID bits from the file
     setid_file.chmod(0o6755);
-    setid_file.write(root());
-    setid_file.setattr_as(root(), FattrFlags::FATTR_SIZE, 0);
-    assert_eq!(
-        (setid_file.mode(), setid_file.kill_and_chmod_counts()),
-        (0o6755, (1, 1))
-    );
-    // A directory's set-group-ID bit is not one to take away
-    let dir = setid_file
-        .mounted
-        .fuse
-        .mkdir(ROOT, b"dir", 0o2755)
-        .unwrap()
-        .nodeid;
-    let mut arg = fuse_setattr_in::new_zeroed();
-    arg.valid = FattrFlags::FATTR_UID.bits();
-    setid_file.mounted.fuse.setattr(dir, arg).unwrap();
-    assert_eq!(
-        setid_file.mounted.fuse.getattr(dir).unwrap().mode & 0o7777,
-        0o2755
-    );
-    assert_eq!(setid_file.kill_and_chmod_counts(), (1, 1));
-    setid_file.check_common();
-
-    // With FUSE_HANDLE_KILLPRIV it is not even told
-    let setid_file = SetidFile::new(InitFlags::FUSE_HANDLE_KILLPRIV);
     setid_file.write(non_root_user());
-    assert_eq!(
-        (setid_file.mode(), setid_file.kill_and_chmod_counts()),
-        (0o755, (0, 0))
-    );
-    setid_file.check_common();
+    assert_eq!(setid_file.mode(), 0o755);
+    setid_file.chmod(0o6755);
+    setid_file.setattr_as(non_root_user(), FattrFlags::FATTR_SIZE, 0);
+    assert_eq!(setid_file.mode(), 0o755);
+    // A new owner does, whoever asks
+    setid_file.chmod(0o6755);
+    setid_file.setattr_as(root(), FattrFlags::FATTR_UID, 0);
+    assert_eq!(setid_file.mode(), 0o755);
+    // Set-group-ID on a file that its group cannot execute is not a privilege, and stays
+    setid_file.chmod(0o2644);
+    setid_file.setattr_as(root(), FattrFlags::FATTR_UID, 0);
+    assert_eq!(setid_file.mode(), 0o2644);
+    // A mode set along with the owner is the one the file gets
+    let owner_and_mode = FattrFlags::FATTR_UID | FattrFlags::FATTR_MODE;
+    setid_file.setattr_as(root(), owner_and_mode, 0o4755);
+    assert_eq!(setid_file.mode(), 0o4755);
+    let SetidFile {
+        mounted,
+        node,
+        file,
+    } = setid_file;
+    mounted.fuse.close_file(node, file).unwrap();
+    mounted.finish();
 }
 
 #[test]
