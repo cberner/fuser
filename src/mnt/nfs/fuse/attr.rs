@@ -37,7 +37,7 @@ impl Fuse {
         let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
         self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
-        self.track_attr(nodeid, &out.attr);
+        self.track_attr(nodeid, &out.attr, sent);
         Ok(out.attr)
     }
 
@@ -65,37 +65,40 @@ impl Fuse {
         let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
         self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
-        self.track_attr(nodeid, &out.attr);
+        self.track_attr(nodeid, &out.attr, sent);
         Ok(out.attr)
     }
 
-    /// Notes what later checks need of attributes the filesystem just answered with: whether
-    /// a file has privileges that a change to it may take away, and whether a directory has
-    /// the sticky bit, and whose it is. The kernel has these in its cache of attributes
-    pub(super) fn track_attr(&self, nodeid: u64, attr: &fuse_attr) {
+    /// Notes whether attributes that the filesystem just answered, to the request `sent`,
+    /// have a mode bit that a later check goes by: a file's set-user-ID or set-group-ID bit,
+    /// which a change to the file may take away, or a directory's sticky bit. The kernel has
+    /// these in its cache of attributes, which takes none older than those it has. Here
+    /// answers are noted in any order, as threads come to them, and a filesystem may answer a
+    /// request before one sent earlier. So a bit seen is always noted, and the check then
+    /// asks the node anew: a note that no longer holds costs that request, and no more. And
+    /// attributes without one take the note away only if their request was sent after the
+    /// bit was last noted: sent before, it may have been answered before the node had the bit
+    pub(super) fn track_attr(&self, nodeid: u64, attr: &fuse_attr, sent: u64) {
         let file_type = attr.mode & S_IFMT;
         let privileged = file_type == S_IFREG && attr.mode & (S_ISUID | S_ISGID) != 0;
-        let mut known = self.0.privileged.lock();
-        if privileged {
-            known.insert(nodeid);
-        } else if !known.is_empty() {
-            known.remove(&nodeid);
+        let sticky = file_type == S_IFDIR && attr.mode & S_ISVTX != 0;
+        if privileged || sticky {
+            let noted = self.0.transport.last_unique();
+            self.0.special_modes.lock().insert(nodeid, noted);
+            return;
         }
-        drop(known);
-        let mut sticky = self.0.sticky.lock();
-        if file_type == S_IFDIR && attr.mode & S_ISVTX != 0 {
-            sticky.insert(nodeid, attr.uid);
-        } else if !sticky.is_empty() {
-            sticky.remove(&nodeid);
+        let mut special = self.0.special_modes.lock();
+        if special.get(&nodeid).is_some_and(|noted| sent > *noted) {
+            special.remove(&nodeid);
         }
     }
 
     /// The mode of a file without the privileges that a change by the caller takes away: its
     /// set-user-ID bit, and its set-group-ID bit if the file is group-executable, or the
     /// caller neither root nor of its group. None if it has none of these, which is so of all
-    /// but the files last seen with such a bit
+    /// but the files seen with such a bit: see `track_attr`
     fn without_privileges(&self, nodeid: u64) -> FuseResult<Option<u32>> {
-        if !self.0.privileged.lock().contains(&nodeid) {
+        if !self.0.special_modes.lock().contains_key(&nodeid) {
             return Ok(None);
         }
         // Asked anew, as what was seen may have changed since

@@ -196,6 +196,8 @@ pub(crate) struct Counters {
     /// Whether the lookup of `gated_name` waits
     pub(crate) gated: AtomicBool,
     pub(crate) gate_open: AtomicBool,
+    /// Has the next setattr wait likewise, and change nothing until `gate_open`
+    pub(crate) gate_setattr: AtomicBool,
     /// Whether a flush takes a while, as one with data to write out does
     pub(crate) slow_flushes: AtomicBool,
     /// Each file handle that a flush was done with, and with `true` each one released
@@ -446,6 +448,11 @@ impl MemFs {
         }
         *gated_name = None;
         drop(gated_name);
+        self.wait_for_gate();
+    }
+
+    /// Waits until `Counters::gate_open`
+    fn wait_for_gate(&self) {
         self.counters.gated.store(true, Ordering::SeqCst);
         while !self.counters.gate_open.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
@@ -687,6 +694,9 @@ impl Filesystem for MemFs {
         reply: ReplyAttr,
     ) {
         self.counters.setattrs.fetch_add(1, Ordering::SeqCst);
+        if self.counters.gate_setattr.swap(false, Ordering::SeqCst) {
+            self.wait_for_gate();
+        }
         let fail = |left: u64| left.checked_sub(1);
         let failing = &self.counters.failing_setattrs;
         if failing
@@ -1595,6 +1605,120 @@ fn answered_late<T: Send>(
         assert_eq!(asking.join().unwrap().unwrap().ino, node);
         done.unwrap()
     })
+}
+
+/// A directory with an entry, each of its own user, in a session that answers every user: a
+/// third user may remove the entry unless the directory has the sticky bit
+fn dir_with_entry(mounted: &TestMount) -> u64 {
+    let fuse = &mounted.fuse;
+    let dir = fuse.mkdir(ROOT, b"dir", 0o777).unwrap().nodeid;
+    let entry = fuse
+        .mknod(dir, b"entry", S_IFREG | 0o644, 0)
+        .unwrap()
+        .nodeid;
+    for (node, uid) in [(dir, 1001), (entry, 1002)] {
+        let mut arg = fuse_setattr_in::new_zeroed();
+        arg.valid = FattrFlags::FATTR_UID.bits();
+        arg.uid = uid;
+        fuse.setattr(node, arg).unwrap();
+    }
+    dir
+}
+
+fn chmod(fuse: &Fuse, node: u64, mode: u32) -> Result<(), i32> {
+    let mut arg = fuse_setattr_in::new_zeroed();
+    arg.valid = FattrFlags::FATTR_MODE.bits();
+    arg.mode = mode;
+    fuse.setattr(node, arg).map(drop)
+}
+
+/// What the filesystem answered of a node before its mode was changed, noted only after the
+/// change, does not hide a bit that the change set: neither a directory's sticky bit, by which
+/// its entries are kept from other users, nor a file's set-user-ID bit, which a write by
+/// another user takes away
+#[test]
+fn an_older_answer_does_not_hide_a_mode_bit_set_since() {
+    for asked in [Asked::Lookup, Asked::Getattr] {
+        let mounted = mount_with(InitFlags::empty(), SessionACL::All);
+        let fuse = &mounted.fuse;
+        let dir = dir_with_entry(&mounted);
+        answered_late(&mounted, asked, ROOT, "dir", || chmod(fuse, dir, 0o1777));
+        let removed = as_caller(non_root_user(), || fuse.remove(dir, b"entry"));
+        assert_eq!(removed, Err(libc::EPERM), "{asked:?}");
+
+        let file = fuse
+            .mknod(ROOT, b"file", S_IFREG | 0o777, 0)
+            .unwrap()
+            .nodeid;
+        answered_late(&mounted, asked, ROOT, "file", || chmod(fuse, file, 0o4777));
+        as_caller(non_root_user(), || fuse.write(file, 0, b"data")).unwrap();
+        assert_eq!(
+            fuse.getattr(file).unwrap().mode & 0o7777,
+            0o777,
+            "{asked:?}"
+        );
+        mounted.finish();
+    }
+}
+
+/// A filesystem that answers on several threads may get to a GETATTR before a SETATTR that was
+/// sent first. Its answer is without the bit that the SETATTR sets, and is not taken over the
+/// SETATTR's though noted after it, and its request sent later: the bit is noted as of the
+/// request sent last
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn an_answer_given_before_a_mode_bit_was_set_does_not_hide_it() {
+    // One thread waits with the SETATTR while the other answers the GETATTR
+    let config = Config {
+        n_threads: Some(2),
+        ..Config::default()
+    };
+    let mounted = mount_session(InitFlags::empty(), SessionACL::All, config);
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let dir = dir_with_entry(&mounted);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        counters.gate_setattr.store(true, Ordering::SeqCst);
+        let setting = scope.spawn(|| chmod(fuse, dir, 0o1777));
+        wait_until("the setattr waiting", || {
+            counters.gated.load(Ordering::SeqCst)
+        });
+        counters.hold_getattr(dir);
+        let asking = scope.spawn(|| fuse.getattr(dir));
+        counters.wait_for_held(Held::Getattr, 1);
+        counters.gate_open.store(true, Ordering::SeqCst);
+        assert_eq!(setting.join().unwrap(), Ok(()));
+        counters.answer_held(Held::Getattr);
+        assert_eq!(asking.join().unwrap().unwrap().mode & 0o7777, 0o777);
+    });
+    let removed = as_caller(non_root_user(), || fuse.remove(dir, b"entry"));
+    assert_eq!(removed, Err(libc::EPERM));
+    mounted.finish();
+}
+
+/// A directory that a LOOKUP finds before the request that made it is answered may have its
+/// mode changed by then. What that request answers, noted after the change, is the mode it
+/// was made with, and does not hide the bit set since
+#[test]
+fn what_made_a_node_does_not_hide_a_mode_bit_set_since() {
+    let mounted = mount_with(InitFlags::empty(), SessionACL::All);
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    counters.hold(Held::Mkdirs);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let making = scope.spawn(|| fuse.mkdir(ROOT, b"dir", 0o777));
+        counters.wait_for_held(Held::Mkdirs, 1);
+        counters.hold_no_more(Held::Mkdirs);
+        let dir = fuse.lookup(ROOT, b"dir").unwrap().nodeid;
+        chmod(fuse, dir, 0o1777).unwrap();
+        counters.answer_held(Held::Mkdirs);
+        assert_eq!(making.join().unwrap().unwrap().nodeid, dir);
+        let entry = fuse.mknod(dir, b"entry", S_IFREG | 0o644, 0).unwrap();
+        assert_ne!(entry.attr.uid, non_root_user().uid);
+        let removed = as_caller(non_root_user(), || fuse.remove(dir, b"entry"));
+        assert_eq!(removed, Err(libc::EPERM));
+    });
+    mounted.finish();
 }
 
 /// What the filesystem answered of a node before the node was removed, noted only once its id

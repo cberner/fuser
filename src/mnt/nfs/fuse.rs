@@ -36,7 +36,6 @@ mod posix_locks;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -220,12 +219,11 @@ struct Inner {
     locks: Mutex<Locks>,
     /// Signalled when a lock is let go, or a call is given up on, for those waiting for one
     unlocked: Condvar,
-    /// The directories last seen with the sticky bit, and the owner of each: see
-    /// `Fuse::check_sticky`
-    sticky: Mutex<HashMap<u64, u32>>,
-    /// The files last seen with a set-user-ID or set-group-ID bit, which a change to them may
-    /// take away: see `Fuse::without_privileges`
-    privileged: Mutex<HashSet<u64>>,
+    /// The nodes seen with a mode bit that a check goes by, each with the `unique` of the
+    /// request sent last when it was: a directory with the sticky bit (see
+    /// `Fuse::check_sticky`), or a file with a set-user-ID or set-group-ID bit, which a change
+    /// to it may take away (see `Fuse::without_privileges`). Noted by `Fuse::track_attr`
+    special_modes: Mutex<HashMap<u64, u64>>,
     /// How often writes made without an open may have been lost: see `Fuse::writes_lost`
     writes_lost: AtomicU64,
     /// The filesystem answered FSYNC with ENOSYS, so it is not sent again, as the kernel does
@@ -288,8 +286,7 @@ impl Fuse {
             nodes: Mutex::default(),
             locks: Mutex::default(),
             unlocked: Condvar::new(),
-            sticky: Mutex::default(),
-            privileged: Mutex::default(),
+            special_modes: Mutex::default(),
             writes_lost: AtomicU64::new(0),
             no_fsync: AtomicBool::new(false),
             no_access: AtomicBool::new(false),

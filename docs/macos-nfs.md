@@ -48,7 +48,9 @@ who runs the filesystem, lacks.
 
 What the kernel checks before it asks a FUSE filesystem, the backend checks in its place:
 
-- The entries of a sticky directory are kept from other users.
+- The entries of a sticky directory are kept from other users. A directory seen with the bit is
+  asked for its attributes before a user who is neither root nor the entry's owner removes or
+  renames one.
 - No directory is moved below itself.
 - Nothing more is asked of the entries of a directory once it is removed through the mount, by
   `rmdir` or by a `rename` over it. Its handle is then stale.
