@@ -118,13 +118,17 @@ pub(super) fn mount_nfs(options: &[MountOption]) -> Vec<String> {
 
 /// How long macOS waits, in seconds, to drop a mount whose server it found unresponsive, as it
 /// finds that of a process that has gone once the mount is next used, should nothing be
-/// answered meanwhile: longer than the client goes without renewing its lease, which it does
-/// twice in each while it has a session slot free. Longer too than it waits for a slot before it
-/// fails a call, a hundred times two seconds, so that no stall is dropped that the client waits
-/// out without failing a call. A filesystem that holds up every call that the client has a slot
-/// for, which leaves it none to renew its lease with, is dropped all the same once this has
-/// passed, as one stopped in a debugger is: the calls in flight fail, and writes not yet sent are
-/// lost, which a hard mount without a dead timeout keeps until the filesystem answers
+/// answered meanwhile.
+///
+/// - Longer than the client goes without renewing its lease, which it does twice in each while
+///   it has a session slot free.
+/// - Longer than the client waits for a slot before it fails a call, a hundred times two
+///   seconds, so that no stall is dropped that the client waits out without failing a call.
+///
+/// A filesystem that holds up every call that the client has a slot for, which leaves it none
+/// to renew its lease with, is dropped all the same once this has passed, as one stopped in a
+/// debugger is: the calls in flight fail, and writes not yet sent are lost, which a hard mount
+/// without a dead timeout keeps until the filesystem answers
 const DEAD_TIMEOUT: u32 = 300;
 const _: () = assert!(DEAD_TIMEOUT > LEASE_TIME / 2);
 

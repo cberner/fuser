@@ -19,17 +19,20 @@ use super::proto::*;
 use super::reply_overhead;
 use super::session::Session;
 
-/// Slots in a session's table: requests a client may have outstanding at once. More than
-/// there are threads to answer requests that wait on the filesystem, so that a client whose
-/// requests all wait can have a slot left to renew its lease with, which has priority. Not
-/// always: requests waiting for a thread keep their slots while their client waits for them, so
-/// that one large copy can take every slot, however many there are. No more than are read while
-/// those wait, so that the renewal is read, and so is the next request on any slot, which tells
-/// of the one given up on there: a request placed as it is read replaces any queued for its
-/// slot, which its client no longer waits for (see `Nfs4::place_request`), so that one at most
-/// is queued for each. Requests out of order, or not placed, are not replaced, though, and a
-/// second session on the connection has slots of its own: with these the queue may fill, but
-/// the macOS client sends none of them on a mount
+/// Slots in a session's table: requests a client may have outstanding at once.
+///
+/// - More than there are threads to answer requests that wait on the filesystem, so that a
+///   client whose requests all wait can have a slot left to renew its lease with, which has
+///   priority. Not always: requests waiting for a thread keep their slots while their client
+///   waits for them, so that one large copy can take every slot, however many there are.
+/// - No more than are read while those wait, so that the renewal is read, and so is the next
+///   request on any slot, which tells of the one given up on there: a request placed as it is
+///   read replaces any queued for its slot, which its client no longer waits for (see
+///   `Nfs4::place_request`), so that one at most is queued for each.
+///
+/// Requests out of order, or not placed, are not replaced, though, and a second session on the
+/// connection has slots of its own: with these the queue may fill, but the macOS client sends
+/// none of them on a mount
 pub(super) const MAX_SLOTS: u32 = 32;
 const _: () = assert!(MAX_SLOTS as usize > WORKERS && MAX_SLOTS as usize <= QUEUE_DEPTH);
 /// Replies cached even when the client did not ask, as they are small
@@ -45,9 +48,11 @@ const OUT_OF_ORDER: u64 = u64::MAX;
 /// retransmission is known for one, and answered with the reply kept.
 ///
 /// That is the protocol, which has a client wait for a request's reply before it uses the slot
-/// again. The macOS client does not wait once it has given up on a request: after an
-/// interrupt it sends the next one, and after a reconnection, or one of the few requests it
-/// lets time out, another under the same sequence id.
+/// again. The macOS client does not wait once it has given up on a request:
+/// - after an interrupt, it sends the next one;
+/// - after a reconnection, or one of the few requests it lets time out, it sends another under
+///   the same sequence id.
+///
 /// Refusing those, as the protocol allows, leaves that client out of step with the slot for
 /// good, since it never looks for where the server is. So the slot's request is whichever came
 /// last: only one that is the same as it, to the byte and from the same caller, is a
@@ -56,24 +61,28 @@ const OUT_OF_ORDER: u64 = u64::MAX;
 /// Last as the client sent them, that is, as its connection read them: the threads answering a
 /// connection take requests up in an order of their own, and SEQUENCE alone, which has
 /// priority, overtakes those queued. So each request is placed among those read for its slot
-/// as it is read, if it has the last one's sequence id or the next: others are refused. It
-/// takes the slot from one read before it, which may be more than one sequence id behind when
-/// those read between have yet to be taken up. One read before the slot's own, or before one
-/// of another sequence id, was given up on, and is not run: it is refused, or dropped
-/// unanswered should it still wait in the same queue for a thread (see `MAX_SLOTS`). The
-/// one being answered when one of another sequence id is read was given up on too: it is told
-/// then (see `Fuse::give_up`), rather than once a thread takes that one up, as every thread
-/// may be held up meanwhile. Under the same sequence id, a request may be a retransmission,
-/// which only SEQUENCE knows: one that is not tells the request it replaces once a thread
-/// takes it up.
+/// as it is read (see `Nfs4::place_request`):
+/// - With the last one's sequence id or the next, it takes the slot from one read before it,
+///   which may be more than one sequence id behind when those read between have yet to be
+///   taken up. With any other, it is refused.
+/// - One read before the slot's own, or before one of another sequence id, was given up on,
+///   and is not run: it is refused, or dropped unanswered should it still wait in the same
+///   queue for a thread (see `MAX_SLOTS`).
+/// - The one being answered when one of another sequence id is read was given up on too: it is
+///   told then (see `Fuse::give_up`), rather than once a thread takes that one up, as every
+///   thread may be held up meanwhile.
+/// - Under the same sequence id, a request may be a retransmission, which only SEQUENCE knows:
+///   one that is not tells the request it replaces once a thread takes it up.
 ///
-/// This gives up three things the protocol promises, none of which that client counts on. A request
-/// given up on may still be running when the next one runs, and its reply is not kept. One that
-/// still waits in a queue for a thread when another for its slot joins that queue is dropped
-/// without a reply, where RFC 8881 2.9.2 has a server answer every request, if only with an error,
-/// or close the connection: that client no longer waits for it. And a late copy of a request,
-/// coming after another took its sequence id, is run again rather than refused with
-/// NFS4ERR_SEQ_FALSE_RETRY: a client resends only what it still waits for, so none should come
+/// This gives up three things the protocol promises, none of which that client counts on:
+/// - A request given up on may still be running when the next one runs, and its reply is not
+///   kept.
+/// - One that still waits in a queue for a thread when another for its slot joins that queue is
+///   dropped without a reply, where RFC 8881 2.9.2 has a server answer every request, if only
+///   with an error, or close the connection: that client no longer waits for it.
+/// - A late copy of a request, coming after another took its sequence id, is run again rather
+///   than refused with NFS4ERR_SEQ_FALSE_RETRY: a client resends only what it still waits for,
+///   so none should come
 #[derive(Debug, Default, Clone)]
 pub(super) struct Slot {
     /// The sequence id of the request last taken, what tells that request from another, and
