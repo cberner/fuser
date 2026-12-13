@@ -591,11 +591,6 @@ pub(crate) fn fusermount_unmount(fusermount_bin: &str, mountpoint: &CStr) -> io:
 )))]
 fn is_mounted(fuse_device: &DevFuse) -> bool {
     use std::os::unix::io::AsFd;
-    // The NFS backend's connection is within the process: its placeholder fd says nothing
-    #[cfg(any(fuser_mount_impl = "nfs", test))]
-    if let Some(transport) = &fuse_device.transport {
-        return !transport.is_closed();
-    }
     use std::slice;
 
     use nix::poll::PollFd;

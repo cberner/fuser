@@ -13,9 +13,9 @@
 //! directory is not moved below itself, and nothing more is asked of the entries of one once it
 //! is removed, as the kernel marks it dead (see `Fuse::note_removed`). Nor is a node linked once
 //! the filesystem answers that it is a directory, or has no links (see `Fuse::link`).
-//! Set-user-ID and set-group-ID bits are taken away as INIT settled. An answer the kernel
-//! would not take is an error. Where these go by a file's attributes, they go by those last
-//! answered here, as the kernel goes by its cache.
+//! Set-user-ID and set-group-ID bits are taken away by a change of mode, as macFUSE lets no
+//! filesystem take that on. An answer the kernel would not take is an error. Where these go by
+//! a file's attributes, they go by those last answered here, as the kernel goes by its cache.
 
 mod handles;
 mod listings;
@@ -45,7 +45,6 @@ use crate::SessionACL;
 use crate::ll::flags::fattr_flags::FattrFlags;
 use crate::ll::flags::fopen_flags::FopenFlags;
 use crate::ll::flags::init_flags::InitFlags;
-use crate::ll::flags::write_flags::WriteFlags;
 use crate::ll::fuse_abi::FUSE_KERNEL_MINOR_VERSION;
 use crate::ll::fuse_abi::FUSE_KERNEL_VERSION;
 use crate::ll::fuse_abi::fuse_access_in;
@@ -284,7 +283,7 @@ struct Inner {
     /// `Fuse::check_sticky`
     sticky: Mutex<HashMap<u64, u32>>,
     /// The files last seen with a set-user-ID or set-group-ID bit, which a change to them may
-    /// take away: see `KillPriv::Kernel`
+    /// take away: see `Fuse::without_privileges`
     privileged: Mutex<HashSet<u64>>,
     /// How often writes made without an open may have been lost: see `Fuse::writes_lost`
     writes_lost: AtomicU64,
@@ -314,7 +313,6 @@ struct Locks {
 struct InitSettings {
     /// The largest write to send as one request
     max_write: u32,
-    kill_priv: KillPriv,
     /// The filesystem orders the requests on a node itself: see `Fuse::lock_node`
     node_rwlock: bool,
     /// The filesystem is case-insensitive: see `CASE_INSENSITIVE`
@@ -337,55 +335,6 @@ const NODE_RWLOCK: InitFlags = InitFlags::empty();
 pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_CASE_INSENSITIVE;
 #[cfg(not(target_os = "macos"))]
 pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_SETXATTR_EXT;
-
-/// Who takes a file's set-user-ID and set-group-ID bits away when a write, a new size or a
-/// new owner calls for it, as INIT settles for the kernel too
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KillPriv {
-    /// This side, by setting the mode without them: the filesystem asked for neither
-    /// capability below
-    Kernel,
-    /// The filesystem, at each such change, unasked: `FUSE_HANDLE_KILLPRIV`
-    #[cfg_attr(
-        target_os = "macos",
-        expect(dead_code, reason = "not offered on macOS")
-    )]
-    Filesystem,
-    /// The filesystem, at those a request tells it to: `FUSE_HANDLE_KILLPRIV_V2`
-    #[cfg_attr(
-        target_os = "macos",
-        expect(dead_code, reason = "not offered on macOS")
-    )]
-    WhenTold,
-}
-
-impl KillPriv {
-    /// The capabilities offered to the filesystem: none on macOS, whose FUSE has neither, so
-    /// that this side always takes privileges away there
-    #[cfg(not(target_os = "macos"))]
-    const OFFERED: InitFlags =
-        InitFlags::FUSE_HANDLE_KILLPRIV.union(InitFlags::FUSE_HANDLE_KILLPRIV_V2);
-    #[cfg(target_os = "macos")]
-    const OFFERED: InitFlags = InitFlags::empty();
-
-    /// What the filesystem chose, from the flags it answered INIT with
-    #[cfg(target_os = "macos")]
-    fn from_init_flags(_flags: InitFlags) -> Self {
-        Self::Kernel
-    }
-
-    /// What the filesystem chose, from the flags it answered INIT with
-    #[cfg(not(target_os = "macos"))]
-    fn from_init_flags(flags: InitFlags) -> Self {
-        if flags.contains(InitFlags::FUSE_HANDLE_KILLPRIV_V2) {
-            Self::WhenTold
-        } else if flags.contains(InitFlags::FUSE_HANDLE_KILLPRIV) {
-            Self::Filesystem
-        } else {
-            Self::Kernel
-        }
-    }
-}
 
 /// The FUSE "kernel" side of a session
 #[derive(Debug, Clone)]
@@ -420,10 +369,10 @@ impl Fuse {
     /// Queues `FUSE_INIT`, which must be the first request. `finish_init` takes the reply
     pub(crate) fn start_init(&self) -> FuseResult<mpsc::Receiver<Vec<u8>>> {
         // Not FUSE_RENAME_SWAP, so renames use the plain layout. Locks are asked of the
-        // filesystem whether or not it asks for them here
+        // filesystem whether or not it asks for them here. Nor FUSE_HANDLE_KILLPRIV or its V2,
+        // which macFUSE has not: see `without_privileges`
         let offered = InitFlags::FUSE_BIG_WRITES
             | InitFlags::FUSE_POSIX_LOCKS
-            | KillPriv::OFFERED
             | NODE_RWLOCK
             | CASE_INSENSITIVE;
         let (flags, flags2) = offered.pair();
@@ -454,7 +403,6 @@ impl Fuse {
         let flags = InitFlags::from_bits_retain(field(12).unwrap_or(0).into());
         let init_settings = InitSettings {
             max_write: field(20).unwrap_or(4096).clamp(4096, super::MAX_IO),
-            kill_priv: KillPriv::from_init_flags(flags & KillPriv::OFFERED),
             node_rwlock: flags.intersects(NODE_RWLOCK),
             case_insensitive: flags.intersects(CASE_INSENSITIVE),
         };
@@ -1313,21 +1261,10 @@ impl Fuse {
         let chown = valid.intersects(FattrFlags::FATTR_UID | FattrFlags::FATTR_GID);
         let truncate = valid.contains(FattrFlags::FATTR_SIZE) && self.caller().uid != 0;
         if (chown || truncate) && !valid.contains(FattrFlags::FATTR_MODE) {
-            match self.init_settings()?.kill_priv {
-                // The mode without them is set along with the change, as the kernel does
-                KillPriv::Kernel => {
-                    if let Some(mode) = self.without_privileges(nodeid)? {
-                        arg.valid |= FattrFlags::FATTR_MODE.bits();
-                        arg.mode = mode;
-                    }
-                }
-                KillPriv::Filesystem => {}
-                // A directory's set-group-ID bit is no privilege, and a new owner leaves it
-                KillPriv::WhenTold => {
-                    if truncate || !self.is_dir(nodeid) {
-                        arg.valid |= FattrFlags::FATTR_KILL_SUIDGID.bits();
-                    }
-                }
+            // The mode without them is set along with the change, as the kernel does
+            if let Some(mode) = self.without_privileges(nodeid)? {
+                arg.valid |= FattrFlags::FATTR_MODE.bits();
+                arg.mode = mode;
             }
         }
         self.send_setattr(nodeid, &arg)
@@ -1384,29 +1321,20 @@ impl Fuse {
         Ok((regular && cleared != 0).then_some(attr.mode & 0o7777 & !cleared))
     }
 
-    /// Has a write by the caller take the file's privileges away, unless the caller is root.
-    /// Returns the flags the write is to carry.
-    ///
-    /// Left to this side, that is a change of mode made as the caller, which a filesystem may
-    /// refuse one who is not the file's owner, failing the write: as with the kernel, it must
-    /// take the task on in INIT to tell the two apart
-    fn kill_priv_for_write(&self, nodeid: u64, kill_priv: KillPriv) -> FuseResult<WriteFlags> {
+    /// Has a write by the caller take the file's privileges away, unless the caller is root:
+    /// by a change of mode made as the caller, which a filesystem may refuse one who is not the
+    /// file's owner, failing the write
+    fn kill_priv_for_write(&self, nodeid: u64) -> FuseResult<()> {
         if self.caller().uid == 0 {
-            return Ok(WriteFlags::empty());
+            return Ok(());
         }
-        match kill_priv {
-            KillPriv::Kernel => {
-                if let Some(mode) = self.without_privileges(nodeid)? {
-                    let mut arg = fuse_setattr_in::new_zeroed();
-                    arg.valid = FattrFlags::FATTR_MODE.bits();
-                    arg.mode = mode;
-                    self.send_setattr(nodeid, &arg)?;
-                }
-                Ok(WriteFlags::empty())
-            }
-            KillPriv::Filesystem => Ok(WriteFlags::empty()),
-            KillPriv::WhenTold => Ok(WriteFlags::FUSE_WRITE_KILL_SUIDGID),
+        if let Some(mode) = self.without_privileges(nodeid)? {
+            let mut arg = fuse_setattr_in::new_zeroed();
+            arg.valid = FattrFlags::FATTR_MODE.bits();
+            arg.mode = mode;
+            self.send_setattr(nodeid, &arg)?;
         }
+        Ok(())
     }
 
     pub(crate) fn statfs(&self, nodeid: u64) -> FuseResult<fuse_kstatfs> {
@@ -1750,14 +1678,9 @@ impl Fuse {
         offset: u64,
         data: &[u8],
     ) -> FuseResult<()> {
-        let InitSettings {
-            max_write,
-            kill_priv,
-            ..
-        } = self.init_settings()?;
+        let max_write = self.init_settings()?.max_write as usize;
         let _lock = self.lock_node(nodeid)?;
-        let write_flags = self.kill_priv_for_write(nodeid, kill_priv)?;
-        let max_write = max_write as usize;
+        self.kill_priv_for_write(nodeid)?;
         let mut written = 0;
         while written < data.len() {
             let chunk = &data[written..data.len().min(written + max_write)];
@@ -1765,7 +1688,6 @@ impl Fuse {
             arg.fh = file.fh;
             arg.offset = i64::try_from(offset + written as u64).map_err(|_| libc::EFBIG)?;
             arg.size = chunk.len() as u32;
-            arg.write_flags = write_flags.bits();
             arg.flags = file.flags;
             let out: fuse_write_out =
                 decode(&self.call(fuse_opcode::FUSE_WRITE, nodeid, &[arg.as_bytes(), chunk])?)?;
