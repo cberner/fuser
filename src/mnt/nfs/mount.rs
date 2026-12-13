@@ -2,7 +2,6 @@
 
 use std::ffi::CString;
 use std::io;
-use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
@@ -21,6 +20,7 @@ use parking_lot::Mutex;
 use super::exit_watcher;
 use super::exit_watcher::ExitWatcher;
 use super::exit_watcher::KernelTable;
+use super::mount_nfs;
 use super::options;
 use super::service::Service;
 use crate::MountOption;
@@ -351,34 +351,18 @@ fn unmount_unserved(shared: &Shared) {
 /// Runs `mount_nfs`, killing it if the mount is cancelled meanwhile: its calls may otherwise
 /// wait long for a server that has stopped
 fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("running {MOUNT_NFS}: {err}"))?;
-    let mut killed = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            // Gone, but someone else was told how it ended, as when the process ignores
-            // SIGCHLD: whether the filesystem is mounted is what there is to go by
-            Err(_) if shared.is_mounted() => return Ok(()),
-            Err(err) => return Err(format!("waiting for {MOUNT_NFS}: {err}")),
-        }
-        if !killed && shared.phase() == Phase::Cancelled {
-            let _ = child.kill();
-            killed = true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    if status.success() {
-        return Ok(());
+    match mount_nfs::wait(child, || shared.phase() == Phase::Cancelled) {
+        Ok((status, _)) if status.success() => Ok(()),
+        Ok((status, output)) => Err(format!("mount_nfs failed ({status}): {}", output.trim())),
+        // Gone, but someone else was told how it ended, as when the process ignores SIGCHLD:
+        // whether the filesystem is mounted is what there is to go by
+        Err(_) if shared.is_mounted() => Ok(()),
+        Err(err) => Err(format!("waiting for {MOUNT_NFS}: {err}")),
     }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
-    Err(format!("mount_nfs failed ({status}): {}", stderr.trim()))
 }
