@@ -5,7 +5,8 @@
 //! forgotten id could be given to a new file that old handles would then name.
 //!
 //! A filesystem counts on what the kernel module does besides sending requests, so that is
-//! done here too. What the filesystem said it does not have (ENOSYS) is not asked for again.
+//! done here too. What the filesystem said it does not have (ENOSYS) is not asked for again,
+//! and locks that it does not have are kept here (see `Fuse::set_lock`).
 //! A node is locked, as the kernel locks its inode, while a request writes, syncs or lists it,
 //! changes its attributes or entries, or renames, links or removes it: such requests on one
 //! node reach the filesystem one at a time, unless it orders them itself (see `Fuse::lock_node`
@@ -18,8 +19,8 @@
 //! a file's attributes, they go by those last answered here, as the kernel goes by its cache.
 //!
 //! The connection is here: INIT, requests and their replies, and the end. What is asked through
-//! it is in `names`, `attr`, `files`, `cached` and `dirs`, with what they share in `nodes` and
-//! `locks`, and the handles kept between requests in `handles` and `listings`.
+//! it is in `names`, `attr`, `files`, `posix_locks`, `cached` and `dirs`, with what they share
+//! in `nodes` and `locks`, and the handles kept between requests in `handles` and `listings`.
 
 mod attr;
 mod cached;
@@ -30,6 +31,7 @@ mod listings;
 mod locks;
 mod names;
 mod nodes;
+mod posix_locks;
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -57,10 +59,8 @@ use crate::ll::fuse_abi::FUSE_KERNEL_MINOR_VERSION;
 use crate::ll::fuse_abi::FUSE_KERNEL_VERSION;
 use crate::ll::fuse_abi::fuse_attr;
 use crate::ll::fuse_abi::fuse_entry_out;
-use crate::ll::fuse_abi::fuse_file_lock;
 use crate::ll::fuse_abi::fuse_flush_in;
 use crate::ll::fuse_abi::fuse_init_in;
-use crate::ll::fuse_abi::fuse_lk_in;
 use crate::ll::fuse_abi::fuse_opcode;
 use crate::ll::fuse_abi::fuse_open_out;
 use crate::ll::fuse_abi::fuse_out_header;
@@ -71,6 +71,11 @@ use handles::HandleCache;
 use listings::ListingCache;
 use locks::Locks;
 use nodes::KnownNode;
+pub(crate) use posix_locks::ByteRange;
+pub(crate) use posix_locks::HeldLock;
+pub(crate) use posix_locks::LockError;
+use posix_locks::LockTable;
+pub(crate) use posix_locks::NO_LOCK_OWNER;
 
 /// FUSE's node id of the root
 pub(crate) const ROOT: u64 = 1;
@@ -99,10 +104,6 @@ const S_ISUID: u32 = 0o4000;
 const S_ISGID: u32 = 0o2000;
 const S_ISVTX: u32 = 0o1000;
 const S_IXGRP: u32 = 0o0010;
-
-// The fcntl lock type that drops a lock, as FUSE carries it: c_short on macOS
-#[allow(clippy::unnecessary_cast)]
-const F_UNLCK: i32 = libc::F_UNLCK as i32;
 
 /// A FUSE error: the errno the filesystem replied with
 pub(crate) type FuseResult<T> = Result<T, i32>;
@@ -233,6 +234,10 @@ struct Inner {
     no_access: AtomicBool,
     no_flush: AtomicBool,
     no_create: AtomicBool,
+    /// The filesystem answered SETLK with ENOSYS, so POSIX locks are kept in the table here:
+    /// see `Fuse::set_lock`
+    no_setlk: AtomicBool,
+    posix_locks: Mutex<LockTable>,
 }
 
 /// What the session's answer to INIT settled
@@ -290,6 +295,8 @@ impl Fuse {
             no_access: AtomicBool::new(false),
             no_flush: AtomicBool::new(false),
             no_create: AtomicBool::new(false),
+            no_setlk: AtomicBool::new(false),
+            posix_locks: Mutex::default(),
         }))
     }
 
@@ -508,21 +515,6 @@ fn release_in(file: OpenFile) -> fuse_release_in {
     arg.fh = file.fh;
     arg.flags = file.flags;
     arg
-}
-
-fn lk_in(fh: u64, owner: u64, start: u64, end: u64, lock_type: i32) -> fuse_lk_in {
-    fuse_lk_in {
-        fh,
-        owner,
-        lk: fuse_file_lock {
-            start,
-            end,
-            typ: lock_type,
-            pid: 0,
-        },
-        lk_flags: 0,
-        padding: 0,
-    }
 }
 
 /// Checks a reply's header, returning what follows it, or the error it carries: an errno,

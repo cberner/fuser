@@ -1,13 +1,15 @@
 //! Byte-range locks: LOCK, LOCKT and LOCKU, and the stateids of lock-owners, with TEST_STATEID
 //! and FREE_STATEID.
 //!
-//! Locks go to the filesystem's setlk and getlk. For a filesystem that has neither, they are
-//! kept in a table here.
+//! Locks are the filesystem's, or `Fuse`'s for a filesystem that has none: see
+//! `Fuse::set_lock`.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
+use super::super::fuse::ByteRange;
+use super::super::fuse::HeldLock;
+use super::super::fuse::LockError;
+use super::super::fuse::NO_LOCK_OWNER;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
 use super::Context;
@@ -22,50 +24,24 @@ use super::proto::*;
 use super::put_stateid;
 use super::state::Owner;
 
-// fcntl lock types, as FUSE carries them: c_short on macOS
-#[allow(clippy::unnecessary_cast)]
-const F_RDLCK: i32 = libc::F_RDLCK as i32;
-#[allow(clippy::unnecessary_cast)]
-const F_WRLCK: i32 = libc::F_WRLCK as i32;
-#[allow(clippy::unnecessary_cast)]
-const F_UNLCK: i32 = libc::F_UNLCK as i32;
-
-/// The bytes a lock covers, from `start` to `end`, itself included, as FUSE has them
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ByteRange {
-    start: u64,
-    end: u64,
-}
-
-impl ByteRange {
-    /// The whole of a file
-    pub(super) const WHOLE_FILE: ByteRange = ByteRange {
-        start: 0,
-        end: OFFSET_MAX,
+/// The bytes that NFS's offset and length name, where a length of all ones is to the end of
+/// the file
+pub(super) fn byte_range(offset: u64, length: u64) -> Result<ByteRange> {
+    if length == 0 {
+        return Err(NFS4ERR_INVAL.into());
+    }
+    // Beyond what FUSE's signed offsets reach
+    if offset > OFFSET_MAX {
+        return Err(NFS4ERR_BAD_RANGE.into());
+    }
+    let end = if length == u64::MAX {
+        OFFSET_MAX
+    } else {
+        // Past what FUSE's signed offsets reach is to the end, as all ones means
+        let end = offset.checked_add(length - 1).ok_or(NFS4ERR_INVAL)?;
+        end.min(OFFSET_MAX)
     };
-
-    /// From NFS's offset and length, where a length of all ones is to the end of the file
-    pub(super) fn new(offset: u64, length: u64) -> Result<Self> {
-        if length == 0 {
-            return Err(NFS4ERR_INVAL.into());
-        }
-        // Beyond what FUSE's signed offsets reach
-        if offset > OFFSET_MAX {
-            return Err(NFS4ERR_BAD_RANGE.into());
-        }
-        let end = if length == u64::MAX {
-            OFFSET_MAX
-        } else {
-            // Past what FUSE's signed offsets reach is to the end, as all ones means
-            let end = offset.checked_add(length - 1).ok_or(NFS4ERR_INVAL)?;
-            end.min(OFFSET_MAX)
-        };
-        Ok(Self { start: offset, end })
-    }
-
-    fn overlaps(&self, other: &ByteRange) -> bool {
-        self.start <= other.end && other.start <= self.end
-    }
+    Ok(ByteRange { start: offset, end })
 }
 
 /// What LOCK and LOCKU do to a range
@@ -87,14 +63,6 @@ impl LockType {
         }
     }
 
-    fn to_fcntl(self) -> i32 {
-        match self {
-            LockType::Read => F_RDLCK,
-            LockType::Write => F_WRLCK,
-            LockType::Unlock => F_UNLCK,
-        }
-    }
-
     /// The handle of `open` that this goes through: one that can read for a read lock, or
     /// write for a write lock, as fcntl takes a lock through a descriptor open for that, and
     /// else the last opened. A lock is not refused for its open's access, which RFC 8881
@@ -109,10 +77,6 @@ impl LockType {
         fitting.unwrap_or_else(|| open.last_handle())
     }
 }
-
-/// The owner id that FUSE locks carry for one who holds no lock: those of lock-owners are
-/// counted up, and do not reach it
-const NO_OWNER: u64 = u64::MAX;
 
 /// A lock-owner's locks on the file of an open, which its lock stateid stands for
 #[derive(Debug)]
@@ -159,91 +123,13 @@ pub(super) struct LockTarget {
     owner: u64,
 }
 
-/// A lock in the table kept here
-#[derive(Debug, Clone, Copy)]
-struct HeldLock {
-    owner: u64,
-    range: ByteRange,
-    write: bool,
-}
-
-/// The locks kept here, by node, for filesystems without getlk and setlk
-#[derive(Debug, Default)]
-pub(super) struct LockTable(HashMap<u64, Vec<HeldLock>>);
-
-impl LockTable {
-    /// The lock of another owner that a read or write lock on `range` would conflict with
-    fn conflict(&self, node: u64, owner: u64, range: ByteRange, write: bool) -> Option<HeldLock> {
-        self.0
-            .get(&node)?
-            .iter()
-            .find(|held| {
-                held.owner != owner && held.range.overlaps(&range) && (write || held.write)
-            })
-            .copied()
-    }
-
-    /// Takes a lock, in place of what the owner held of the range. Fails with the lock of
-    /// another owner that it conflicts with
-    fn lock(
-        &mut self,
-        node: u64,
-        owner: u64,
-        range: ByteRange,
-        write: bool,
-    ) -> std::result::Result<(), HeldLock> {
-        if let Some(held) = self.conflict(node, owner, range, write) {
-            return Err(held);
-        }
-        self.unlock(node, owner, range);
-        self.0.entry(node).or_default().push(HeldLock {
-            owner,
-            range,
-            write,
-        });
-        Ok(())
-    }
-
-    /// Drops the owner's locks on `range`, keeping what of them lies outside it
-    fn unlock(&mut self, node: u64, owner: u64, range: ByteRange) {
-        let Some(locks) = self.0.get_mut(&node) else {
-            return;
-        };
-        let mut remaining = Vec::with_capacity(locks.len());
-        for held in locks.drain(..) {
-            if held.owner != owner || !held.range.overlaps(&range) {
-                remaining.push(held);
-                continue;
-            }
-            let mut keep_part = |start, end| {
-                remaining.push(HeldLock {
-                    range: ByteRange { start, end },
-                    ..held
-                });
-            };
-            if held.range.start < range.start {
-                keep_part(held.range.start, range.start - 1);
-            }
-            if range.end < held.range.end {
-                keep_part(range.end + 1, held.range.end);
-            }
-        }
-        if remaining.is_empty() {
-            self.0.remove(&node);
-        } else {
-            *locks = remaining;
-        }
-    }
-
-    fn has_locks(&self, node: u64, owner: u64) -> bool {
-        self.0
-            .get(&node)
-            .is_some_and(|locks| locks.iter().any(|held| held.owner == owner))
-    }
-}
-
 /// NFS4ERR_DENIED with its LOCK4denied: the conflicting lock, whose owner is only an id
-fn lock_denied(range: ByteRange, write: bool, owner: u64) -> Error {
+fn lock_denied(held: HeldLock) -> Error {
+    let HeldLock {
+        owner,
+        range,
+        write,
+    } = held;
     let mut out = Vec::new();
     out.put_u64(range.start);
     out.put_u64(if range.end >= OFFSET_MAX {
@@ -256,6 +142,15 @@ fn lock_denied(range: ByteRange, write: bool, owner: u64) -> Error {
     out.put_u64(0);
     out.put_opaque(&owner.to_be_bytes());
     Error::Denied(out)
+}
+
+impl From<LockError> for Error {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Conflict(held) => lock_denied(held),
+            LockError::Errno(errno) => errno.into(),
+        }
+    }
 }
 
 impl Nfs4 {
@@ -272,7 +167,7 @@ impl Nfs4 {
         let offset = args.u64()?;
         let length = args.u64()?;
         let locker = Locker::decode(args, context)?;
-        let range = ByteRange::new(offset, length)?;
+        let range = byte_range(offset, length)?;
         let (id, is_new) = self.lock_stateid(locker, node)?;
         let locked = self
             .lock_target(id, node, lock_type)
@@ -307,49 +202,14 @@ impl Nfs4 {
             )
         };
         let fh = handle.as_ref().map(|handle| handle.file.fh);
-        let owner = known_owner.unwrap_or(NO_OWNER);
-        let range = ByteRange::new(offset, length)?;
-        if !self.local_locks.load(Ordering::Relaxed) {
-            let result = self.fuse.getlk(
-                node,
-                fh,
-                owner,
-                range.start,
-                range.end,
-                lock_type.to_fcntl(),
-            );
-            match result {
-                Ok(found) if found.typ == F_UNLCK => return Ok(()),
-                Ok(found) => {
-                    let range = ByteRange {
-                        start: found.start,
-                        end: found.end,
-                    };
-                    return Err(lock_denied(range, found.typ == F_WRLCK, 0));
-                }
-                // Locks are kept here only if setlk is missing too, which an unlock finds
-                // out: as one who holds no lock, so that none is dropped
-                Err(libc::ENOSYS) => {
-                    match self
-                        .fuse
-                        .setlk(node, 0, NO_OWNER, range.start, range.end, F_UNLCK)
-                    {
-                        Err(libc::ENOSYS) => self.local_locks.store(true, Ordering::Relaxed),
-                        _ => return Err(NFS4ERR_NOTSUPP.into()),
-                    }
-                }
-                Err(errno) => return Err(errno.into()),
-            }
-        }
+        // An id that no lock-owner's reaches
+        let owner = known_owner.unwrap_or(NO_LOCK_OWNER);
+        let range = byte_range(offset, length)?;
         let write = lock_type == LockType::Write;
-        match self
-            .state
-            .lock()
-            .lock_table
-            .conflict(node, owner, range, write)
-        {
-            Some(held) => Err(lock_denied(held.range, held.write, held.owner)),
-            None => Ok(()),
+        match self.fuse.test_lock(node, fh, owner, range, write) {
+            // A filesystem that takes locks, but does not tell of them
+            Err(LockError::Errno(libc::ENOSYS)) => Err(NFS4ERR_NOTSUPP.into()),
+            tested => Ok(tested?),
         }
     }
 
@@ -366,7 +226,7 @@ impl Nfs4 {
         let offset = args.u64()?;
         let length = args.u64()?;
         let target = self.lock_target(id, context.file()?, LockType::Unlock)?;
-        let range = ByteRange::new(offset, length)?;
+        let range = byte_range(offset, length)?;
         let seqid = self.change_lock(id, &target, range, LockType::Unlock)?;
         put_stateid(out, seqid, id);
         context.stateid = Some(id);
@@ -408,16 +268,18 @@ impl Nfs4 {
         };
         // The filesystem's locks cannot be seen to answer NFS4ERR_LOCKS_HELD: the lock-owner's
         // go with its stateid, rather than be left with no way to drop them
-        if !self.local_locks.load(Ordering::Relaxed) {
+        if !self.fuse.keeps_locks() {
             if let Some(target) = self.find_lock_target(id, LockType::Unlock) {
                 let _ = self.set_lock(&target, ByteRange::WHOLE_FILE, LockType::Unlock);
             }
         }
         let mut state = self.state.lock();
-        // Those kept here can be seen: the stateid goes only once it holds none
+        // Those that `Fuse` keeps can be seen: the stateid goes only once it holds none. Asked
+        // with the state locked: a LOCK that takes one after this finds its stateid gone, and
+        // drops it again (see `change_lock`)
         let has_locks = state.locks.get(&id).is_some_and(|lock| {
             let node = state.opens.get(&lock.open).map_or(0, |open| open.node);
-            state.lock_table.has_locks(node, lock.owner)
+            self.fuse.holds_kept_locks(node, lock.owner)
         });
         if has_locks {
             return Err(NFS4ERR_LOCKS_HELD.into());
@@ -506,47 +368,13 @@ impl Nfs4 {
         })
     }
 
-    /// Takes or drops a lock, through the filesystem, or in the table here if it has no setlk
+    /// Takes or drops a lock
     fn set_lock(&self, target: &LockTarget, range: ByteRange, lock_type: LockType) -> Result {
         let (node, fh, owner) = (target.node, target.handle.file.fh, target.owner);
-        if !self.local_locks.load(Ordering::Relaxed) {
-            let fcntl_type = lock_type.to_fcntl();
-            match self
-                .fuse
-                .setlk(node, fh, owner, range.start, range.end, fcntl_type)
-            {
-                Ok(()) => return Ok(()),
-                // A lock that another holds is in the way, as fcntl says it with either: but
-                // of nothing dropped, and EACCES may as well be the filesystem's refusal
-                Err(errno @ (libc::EAGAIN | libc::EACCES)) if lock_type != LockType::Unlock => {
-                    // Who holds it, if the filesystem says
-                    let conflict =
-                        self.fuse
-                            .getlk(node, Some(fh), owner, range.start, range.end, fcntl_type);
-                    return Err(match conflict {
-                        Ok(found) if found.typ != F_UNLCK => {
-                            let range = ByteRange {
-                                start: found.start,
-                                end: found.end,
-                            };
-                            lock_denied(range, found.typ == F_WRLCK, 0)
-                        }
-                        _ if errno == libc::EACCES => errno.into(),
-                        // Else the range asked for
-                        _ => lock_denied(range, true, 0),
-                    });
-                }
-                Err(libc::ENOSYS) => self.local_locks.store(true, Ordering::Relaxed),
-                Err(errno) => return Err(errno.into()),
-            }
-        }
-        let mut state = self.state.lock();
-        let lock_table = &mut state.lock_table;
         match lock_type {
-            LockType::Unlock => lock_table.unlock(node, owner, range),
-            LockType::Read | LockType::Write => lock_table
-                .lock(node, owner, range, lock_type == LockType::Write)
-                .map_err(|held| lock_denied(held.range, held.write, held.owner))?,
+            LockType::Unlock => self.fuse.drop_lock(node, fh, owner, range)?,
+            LockType::Read => self.fuse.set_lock(node, fh, owner, range, false)?,
+            LockType::Write => self.fuse.set_lock(node, fh, owner, range, true)?,
         }
         Ok(())
     }
@@ -583,40 +411,11 @@ mod test {
     #[test]
     fn ranges_are_inclusive_and_end_where_fuse_offsets_do() {
         let range =
-            |offset, length| ByteRange::new(offset, length).map(|range| (range.start, range.end));
+            |offset, length| byte_range(offset, length).map(|range| (range.start, range.end));
         assert_eq!(range(10, 5).unwrap(), (10, 14));
         assert_eq!(range(10, u64::MAX).unwrap(), (10, OFFSET_MAX));
         assert_eq!(range(10, u64::MAX - 20).unwrap(), (10, OFFSET_MAX));
         assert!(range(10, 0).is_err());
         assert!(range(OFFSET_MAX + 1, 1).is_err());
-    }
-
-    #[test]
-    fn the_lock_table_splits_and_conflicts() {
-        let range = |start, end| ByteRange { start, end };
-        let mut locks = LockTable::default();
-        locks.lock(7, 1, range(0, 99), true).unwrap();
-        // Another owner conflicts where the ranges overlap, and its own node only
-        assert!(locks.conflict(7, 2, range(50, 60), false).is_some());
-        assert!(locks.conflict(7, 1, range(50, 60), true).is_none());
-        assert!(locks.conflict(7, 2, range(100, 200), true).is_none());
-        assert!(locks.conflict(8, 2, range(50, 60), true).is_none());
-        assert_eq!(locks.lock(7, 2, range(99, 99), false).unwrap_err().owner, 1);
-        // Unlocking the middle leaves both ends
-        locks.unlock(7, 1, range(40, 59));
-        let remaining: Vec<_> = locks.0[&7].iter().map(|held| held.range).collect();
-        assert_eq!(remaining, [range(0, 39), range(60, 99)]);
-        assert!(locks.conflict(7, 2, range(40, 59), true).is_none());
-        // Read locks share
-        locks.lock(7, 2, range(40, 59), false).unwrap();
-        locks.lock(7, 3, range(40, 59), false).unwrap();
-        assert!(locks.lock(7, 3, range(40, 59), true).is_err());
-        assert!(locks.has_locks(7, 3));
-        // The node is forgotten with its last lock
-        for owner in 1..=3 {
-            locks.unlock(7, owner, ByteRange::WHOLE_FILE);
-        }
-        assert!(!locks.has_locks(7, 3));
-        assert!(locks.0.is_empty());
     }
 }

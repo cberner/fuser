@@ -6,8 +6,8 @@
 //! the macOS client does not keep to the protocol's rules for slots, the server follows the
 //! client: see `slots::Slot`. Other state is kept in its simplest form: client ids never
 //! expire, and there are no delegations, callbacks or pNFS. OPEN and CLOSE map onto FUSE open
-//! and release. Byte-range locks go to the filesystem's getlk and setlk, or to a table kept
-//! here when it has none.
+//! and release. Byte-range locks go to the filesystem's getlk and setlk, or to a table that
+//! `Fuse` keeps when it has none.
 //!
 //! The server's root is a pseudo-filesystem whose one entry, the export, is the filesystem's
 //! root. The export is named after the filesystem, which the mount table then shows.
@@ -39,7 +39,6 @@ mod state;
 mod test;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use log::debug;
@@ -237,8 +236,6 @@ pub(crate) struct Nfs4 {
     verifier: [u8; 8],
     /// The export's name under the pseudo-root
     export: Vec<u8>,
-    /// The filesystem answered getlk or setlk with ENOSYS, so locks are kept here
-    local_locks: AtomicBool,
     state: Mutex<State>,
     /// Told when a slot's request is answered, or given up on for another
     slot_changed: Condvar,
@@ -312,7 +309,6 @@ impl Nfs4 {
             read_only,
             verifier: random(),
             export: export.as_bytes().to_vec(),
-            local_locks: AtomicBool::new(false),
             state: Mutex::default(),
             slot_changed: Condvar::new(),
         }

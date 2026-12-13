@@ -1,11 +1,10 @@
-//! Opening and closing files, and reading, writing and locking through an open file
+//! Opening and closing files, and reading and writing through an open file
 
 use std::sync::atomic::Ordering;
 
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
-use super::F_UNLCK;
 use super::Fuse;
 use super::FuseResult;
 use super::MAX_READ;
@@ -15,14 +14,11 @@ use super::S_IFREG;
 use super::check_entry;
 use super::decode;
 use super::flush_in;
-use super::lk_in;
 use super::nodes::Answer;
 use super::release_in;
 use crate::ll::fuse_abi::fuse_create_in;
 use crate::ll::fuse_abi::fuse_entry_out;
-use crate::ll::fuse_abi::fuse_file_lock;
 use crate::ll::fuse_abi::fuse_fsync_in;
-use crate::ll::fuse_abi::fuse_lk_out;
 use crate::ll::fuse_abi::fuse_opcode;
 use crate::ll::fuse_abi::fuse_open_in;
 use crate::ll::fuse_abi::fuse_open_out;
@@ -244,54 +240,5 @@ impl Fuse {
             }
             Err(errno) => Err(errno),
         }
-    }
-
-    /// Takes or drops (`lock_type` F_UNLCK) a POSIX lock on `start..=end`, without waiting. A
-    /// lock is dropped whole: see `call_whole`
-    pub(crate) fn setlk(
-        &self,
-        nodeid: u64,
-        fh: u64,
-        owner: u64,
-        start: u64,
-        end: u64,
-        lock_type: i32,
-    ) -> FuseResult<()> {
-        let arg = lk_in(fh, owner, start, end, lock_type);
-        let args = [arg.as_bytes()];
-        if lock_type == F_UNLCK {
-            self.call_whole(fuse_opcode::FUSE_SETLK, nodeid, &args)
-        } else {
-            self.call(fuse_opcode::FUSE_SETLK, nodeid, &args)
-        }
-        .map(drop)
-    }
-
-    /// The lock that would conflict with `lock_type` on `start..=end`; its type is F_UNLCK if none.
-    /// Asked through `fh`, or without one through a cached handle
-    pub(crate) fn getlk(
-        &self,
-        nodeid: u64,
-        fh: Option<u64>,
-        owner: u64,
-        start: u64,
-        end: u64,
-        lock_type: i32,
-    ) -> FuseResult<fuse_file_lock> {
-        let cached = match fh {
-            Some(_) => None,
-            // Whichever the caller may open: testing a lock takes neither permission
-            None => Some(
-                self.acquire(nodeid, false)
-                    .or_else(|_| self.acquire(nodeid, true))?,
-            ),
-        };
-        let fh = fh
-            .or(cached.as_ref().map(|cached| cached.file.fh))
-            .unwrap_or(0);
-        let arg = lk_in(fh, owner, start, end, lock_type);
-        let out: fuse_lk_out =
-            decode(&self.call(fuse_opcode::FUSE_GETLK, nodeid, &[arg.as_bytes()])?)?;
-        Ok(out.lk)
     }
 }

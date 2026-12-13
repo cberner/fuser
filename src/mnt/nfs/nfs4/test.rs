@@ -28,8 +28,8 @@ use super::super::xdr::Writer;
 use super::Error;
 use super::NOBODY;
 use super::Nfs4;
-use super::lock::ByteRange;
 use super::lock::LockType;
+use super::lock::byte_range;
 use super::session::MAX_CLIENTS;
 use super::session::MAX_SESSIONS;
 use crate::Errno;
@@ -3992,7 +3992,7 @@ fn a_lock_taken_as_its_open_closes_is_dropped() {
         ]);
         let unlocks = harness.counters.unlocked.lock().len();
         // The lock it then takes has nothing left to drop it by: it is dropped again
-        let range = ByteRange::new(50, 1).unwrap();
+        let range = byte_range(50, 1).unwrap();
         let taken = harness.nfs.change_lock(id, &target, range, LockType::Write);
         assert!(matches!(taken, Err(Error::Status(status)) if status.0 == BAD_STATEID));
         drop(target);

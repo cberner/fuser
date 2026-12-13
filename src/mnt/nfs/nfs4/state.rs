@@ -9,7 +9,6 @@ use super::Context;
 use super::Error;
 use super::Result;
 use super::lock::LockState;
-use super::lock::LockTable;
 use super::open::Open;
 use super::session::Client;
 use super::session::OPAQUE_LIMIT;
@@ -50,8 +49,6 @@ pub(super) struct State {
     pub(super) locks: HashMap<u64, LockState>,
     /// The ids FUSE locks carry for lock-owners
     pub(super) lock_owners: HashMap<Owner, u64>,
-    /// The locks kept here, for filesystems without getlk and setlk
-    pub(super) lock_table: LockTable,
     /// The files opened so that what clients cached of their data no longer holds, each with
     /// the number of the open that last did: see `drop_cached_data`
     cache_drops: HashMap<u64, u64>,
