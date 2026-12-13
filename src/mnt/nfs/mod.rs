@@ -53,6 +53,8 @@ mod exit_watcher;
 pub(crate) mod fuse;
 #[cfg(fuser_mount_impl = "nfs")]
 mod mount;
+#[cfg(any(fuser_mount_impl = "nfs", test))]
+mod mount_helper;
 pub(crate) mod nfs4;
 mod options;
 pub(crate) mod rpc;
