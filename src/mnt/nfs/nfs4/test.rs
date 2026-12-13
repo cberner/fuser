@@ -3583,10 +3583,34 @@ fn what_a_client_left_open_is_closed_before_the_filesystem_is_destroyed() {
     assert_eq!(counters.open.load(Ordering::SeqCst), 2);
     let flushes = counters.flushes.load(Ordering::SeqCst);
 
+    // A COMMIT may still hold a reference after the open table is drained.
+    let handles = harness.nfs.writable_handles(node_of(&file));
+    assert_eq!(handles.len(), 1);
     harness.nfs.shutdown();
+    drop(handles);
     // Every file handle was released by the time the filesystem was destroyed
     harness.finish();
     assert_eq!(counters.flushes.load(Ordering::SeqCst), flushes + 1);
+}
+
+#[test]
+fn shutdown_releases_the_handle_of_a_commit_waiting_for_fsync() {
+    let mut harness = start(false);
+    let client = harness.start_session();
+    let file = harness.make_file("file", 0o600);
+    harness.opened(&file, open_args(client, b"writer", 2, None, None));
+    harness.counters.hold(Held::Fsyncs);
+    let commit = vec![
+        harness.next_sequence(false),
+        putfh(&file),
+        (OP_COMMIT, commit_args()),
+    ];
+    let call = harness.send_from_thread(&commit);
+    harness.counters.wait_for_held(Held::Fsyncs, 1);
+    harness.nfs.shutdown();
+    harness.counters.answer_held(Held::Fsyncs);
+    call.join().unwrap();
+    harness.finish();
 }
 
 #[test]

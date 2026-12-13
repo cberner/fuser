@@ -52,7 +52,7 @@ impl DevFuse {
         }
         #[cfg(any(fuser_mount_impl = "nfs", test))]
         if let Some(transport) = &self.transport {
-            transport.close();
+            transport.readers_gone();
         }
     }
 

@@ -462,11 +462,6 @@ impl Fuse {
         self.0.transport.take_invalidated()
     }
 
-    /// Queues a request whose reply does not matter
-    fn send_no_reply(&self, opcode: fuse_opcode, nodeid: u64, args: &[&[u8]]) {
-        let _ = self.0.transport.submit(opcode, nodeid, self.caller(), args);
-    }
-
     /// Releases every cached file handle, and every directory handle but one that the
     /// filesystem is opening or reading through right now (see `close_listings`), as closing
     /// every descriptor would, and closes the connection. No `FUSE_DESTROY` is sent: the session
@@ -485,8 +480,7 @@ impl Fuse {
 
     /// Releases the handles of listings, and keeps none from then on, as `shutdown` does before
     /// it closes the connection: all but one that the filesystem is opening or reading through
-    /// right now, which its READDIR releases once done, too late should the connection have
-    /// closed by then (see `ListingCache::close`)
+    /// right now, which its READDIR releases once done (see `ListingCache::close`)
     pub(crate) fn close_listings(&self) {
         self.0.listings.close(self.release_listed());
     }

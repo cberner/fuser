@@ -490,6 +490,7 @@ impl Nfs4 {
     pub(crate) fn shutdown(&self) {
         let left_open: Vec<Open> = {
             let mut state = self.state.lock();
+            state.shutting_down = true;
             state.locks.clear();
             state.lock_owners.clear();
             state.opens.drain().map(|(_, open)| open).collect()
@@ -629,7 +630,7 @@ impl Nfs4 {
         let granted = loop {
             let mut state = self.state.lock();
             // Or its client gone, with the opens it had: one made now would be held by none
-            if !state.clients.contains_key(&owner.clientid) {
+            if state.shutting_down || !state.clients.contains_key(&owner.clientid) {
                 return Err(NFS4ERR_STALE_CLIENTID.into());
             }
             let flags_needed = match try_grant_open(&mut state, node, owner, flags, &mut new_handle)

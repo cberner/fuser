@@ -141,9 +141,9 @@ impl Fuse {
         }
         let flush = flush_in(file);
         let release = release_in(file);
-        let _ = self.0.transport.submit_in_turn(
+        let _ = self.0.transport.submit_release(
             self.caller(),
-            (fuse_opcode::FUSE_FLUSH, nodeid, flush.as_bytes()),
+            Some((fuse_opcode::FUSE_FLUSH, nodeid, flush.as_bytes())),
             (fuse_opcode::FUSE_RELEASE, nodeid, release.as_bytes()),
         );
     }
@@ -151,7 +151,10 @@ impl Fuse {
     /// Posts the release of a file's handle, or with `FUSE_RELEASEDIR` a directory's
     pub(super) fn release(&self, opcode: fuse_opcode, nodeid: u64, file: OpenFile) {
         let arg = release_in(file);
-        self.send_no_reply(opcode, nodeid, &[arg.as_bytes()]);
+        let _ =
+            self.0
+                .transport
+                .submit_release(self.caller(), None, (opcode, nodeid, arg.as_bytes()));
     }
 }
 

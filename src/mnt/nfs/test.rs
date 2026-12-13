@@ -2946,6 +2946,22 @@ fn listings_are_released_at_shutdown_but_not_under_their_reads() {
 }
 
 #[test]
+fn shutdown_drains_an_opendir_answered_after_close() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    counters.hold(Held::Opendirs);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let opening = scope.spawn(|| fuse.listing(ROOT, 0).map(drop));
+        counters.wait_for_held(Held::Opendirs, 1);
+        fuse.shutdown();
+        counters.answer_held(Held::Opendirs);
+        assert_eq!(opening.join().unwrap(), Err(libc::ENOTCONN));
+    });
+    mounted.finish();
+}
+
+#[test]
 fn answers_the_kernel_would_not_take_are_errors() {
     let mounted = mount();
     let fuse = &mounted.fuse;

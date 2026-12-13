@@ -237,8 +237,7 @@ impl ListingCache {
     /// Closes the cache: hands `release` the handles it kept, and those that READDIRs are not
     /// reading through right now, and keeps no more. A READDIR whose handle was released reads
     /// nothing more through it: `reading` fails with ENOTCONN. One reading through its handle
-    /// meanwhile releases it once done, which comes too late should the connection have closed
-    /// by then
+    /// meanwhile releases it once done
     pub(super) fn close(&self, mut release: impl FnMut(EvictedHandle)) {
         let mut table = self.table.lock();
         table.closed = true;

@@ -46,6 +46,8 @@ pub(super) struct State {
     pub(super) sessions: HashMap<[u8; 16], Session>,
     /// Opens, and lock-owners' locks through them, each by the id its stateid carries
     pub(super) opens: HashMap<u64, Open>,
+    /// No new handles may be installed after shutdown drains the opens.
+    pub(super) shutting_down: bool,
     pub(super) locks: HashMap<u64, LockState>,
     /// The ids FUSE locks carry for lock-owners
     pub(super) lock_owners: HashMap<Owner, u64>,
