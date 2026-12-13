@@ -39,6 +39,7 @@ mod state;
 mod test;
 
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use log::debug;
@@ -239,6 +240,9 @@ pub(crate) struct Nfs4 {
     state: Mutex<State>,
     /// Told when a slot's request is answered, or given up on for another
     slot_changed: Condvar,
+    /// `READDIR_BUDGET` and `READDIR_LIMIT`, but in tests, which set their own
+    readdir_budget: Duration,
+    readdir_limit: Duration,
 }
 
 impl Program for Nfs4 {
@@ -311,6 +315,8 @@ impl Nfs4 {
             export: export.as_bytes().to_vec(),
             state: Mutex::default(),
             slot_changed: Condvar::new(),
+            readdir_budget: names::READDIR_BUDGET,
+            readdir_limit: names::READDIR_LIMIT,
         }
     }
 

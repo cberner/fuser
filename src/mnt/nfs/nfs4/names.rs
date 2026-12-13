@@ -39,13 +39,12 @@ const NAME_MAX: usize = 255;
 
 /// How long a listing may spend looking its entries up before it answers with those it has:
 /// its caller waits, and clients take a server that is seconds over a call for one that is not
-/// responding. Tests count on one READDIR reading all that fits in its reply, however slowly
-/// they run
-const READDIR_BUDGET: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 100 });
+/// responding
+pub(super) const READDIR_BUDGET: Duration = Duration::from_millis(100);
 
 /// How long a listing may go on finding nothing to answer with, where the filesystem lists
 /// what cannot be looked up, before it fails: there may be no end to such entries
-const READDIR_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+pub(super) const READDIR_LIMIT: Duration = Duration::from_secs(5);
 
 /// What a name in a request is for, which decides what "." and ".." get
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +324,7 @@ impl Nfs4 {
                     break 'listing false;
                 }
                 // Looking each entry up may take long: the client asks again for the rest
-                if listed > 0 && started.elapsed() > READDIR_BUDGET {
+                if listed > 0 && started.elapsed() > self.readdir_budget {
                     break 'listing false;
                 }
                 // Past the last FUSE offsets that leave room for the reserved cookies, the
@@ -371,7 +370,7 @@ impl Nfs4 {
             if is_call_given_up() {
                 break 'listing false;
             }
-            if started.elapsed() > READDIR_LIMIT {
+            if started.elapsed() > self.readdir_limit {
                 warn!("NFSv4 READDIR: the filesystem lists no entry that can be looked up");
                 return Err(NFS4ERR_IO.into());
             }
