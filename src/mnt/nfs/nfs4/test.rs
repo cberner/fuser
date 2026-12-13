@@ -16,6 +16,7 @@ use super::super::fuse::ROOT;
 use super::super::rpc;
 use super::super::socket_dir::SocketDir;
 use super::super::test::Counters;
+use super::super::test::Held;
 use super::super::test::NAME_MAX;
 use super::super::test::TestMount;
 use super::super::test::await_releases;
@@ -36,6 +37,7 @@ use crate::Errno;
 use crate::FileType;
 use crate::INodeNo;
 use crate::InitFlags;
+use crate::ReplyDirectory;
 use crate::SessionACL;
 
 const NFS: u32 = 100003;
@@ -2563,7 +2565,7 @@ fn held_readdir(
     cookie: u64,
     verifier: u64,
 ) -> JoinHandle<Vec<u8>> {
-    *harness.counters.held_name.lock() = Some("c".into());
+    harness.counters.hold_lookup("c");
     let readdir = listing_args(cookie, verifier, 200, &[FATTR4_TYPE]);
     let ops = [
         harness.next_sequence(false),
@@ -2571,7 +2573,7 @@ fn held_readdir(
         (OP_READDIR, readdir),
     ];
     let reading = harness.send_from_thread(&ops);
-    harness.counters.wait_for_held_lookup();
+    harness.counters.wait_for_held(Held::Lookup, 1);
     reading
 }
 
@@ -2592,7 +2594,7 @@ fn a_listing_begun_for_a_readdir_given_up_on_is_not_kept() {
     assert_eq!(second.verifier, first.verifier);
     assert_eq!((second.names(), opened()), (vec!["c"], 2));
     harness.ok(&remove_ops(&handle_of(dir), b"c"));
-    counters.answer_held_lookup();
+    counters.answer_held(Held::Lookup);
     reading.join().unwrap();
     await_releases(&harness.fuse);
     let (_, cookie_c) = second.entries[0];
@@ -2621,12 +2623,12 @@ fn a_readdir_sent_again_reads_on_through_the_handle_of_the_one_given_up() {
     let (dir, first) = listed_in_part(&mut harness);
     let counters = harness.counters.clone();
     counters.takes_interrupts.store(true, Ordering::SeqCst);
-    counters.hold_readdirs.store(true, Ordering::SeqCst);
+    counters.hold(Held::Readdirs);
     let (_, cookie_b) = first.entries[0];
     let attrs = [FATTR4_TYPE, FATTR4_RDATTR_ERROR];
     let ops = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
     let reading = harness.send_from_thread(&ops);
-    counters.wait_for_held_readdirs(1);
+    counters.wait_for_held(Held::Readdirs, 1);
     let retry = readdir_ops(&mut harness, dir, cookie_b, first.verifier, &attrs);
     // Read as the connection reads it, which gives the other up
     let (call, arrival) = harness.read_now(&retry);
@@ -2636,8 +2638,8 @@ fn a_readdir_sent_again_reads_on_through_the_handle_of_the_one_given_up() {
     wait_until("the retry waits for the handle", || {
         harness.fuse.listing_waiters() == 1
     });
-    counters.hold_readdirs.store(false, Ordering::SeqCst);
-    for reply in std::mem::take(&mut *counters.held_readdirs.lock()) {
+    counters.hold_no_more(Held::Readdirs);
+    for reply in counters.take_held::<ReplyDirectory>(Held::Readdirs) {
         reply.error(Errno::EINTR);
     }
     reading.join().unwrap();
@@ -2671,7 +2673,7 @@ fn a_readdir_given_up_on_as_it_waits_for_a_listings_handle_stops_waiting() {
         std::thread::yield_now();
     }
     let stopped = retrying.is_finished();
-    counters.answer_held_lookup();
+    counters.answer_held(Held::Lookup);
     reading.join().unwrap();
     assert!(stopped, "it waited on once given up on");
     assert_eq!(compound_result(&retry, &retrying.join().unwrap()).0, IO);
@@ -2699,24 +2701,24 @@ fn a_readdir_given_up_on_looks_no_more_entries_up() {
             (OP_READDIR, readdir),
         ]
     };
-    *counters.held_name.lock() = Some("c".into());
+    counters.hold_lookup("c");
     let ops = readdir(&mut harness);
     let reading = harness.send_from_thread(&ops);
-    counters.wait_for_held_lookup();
+    counters.wait_for_held(Held::Lookup, 1);
     // Its process is interrupted, and reads on at once: the same READDIR, which gives it up
     let retry = readdir(&mut harness);
     let (call, arrival) = harness.read_now(&retry);
     let nfs = harness.nfs.clone();
     let retrying = std::thread::spawn(move || answer_read(&nfs, &call, arrival));
-    *counters.held_name.lock() = Some("d".into());
-    counters.answer_held_lookup();
+    counters.hold_lookup("d");
+    counters.answer_held(Held::Lookup);
     wait_until("the READDIR given up on ends, without looking d up", || {
         reading.is_finished()
     });
     reading.join().unwrap();
     // As the retry looks it up
-    counters.wait_for_held_lookup();
-    counters.answer_held_lookup();
+    counters.wait_for_held(Held::Lookup, 1);
+    counters.answer_held(Held::Lookup);
     let (status, body) = compound_result(&retry, &retrying.join().unwrap());
     assert_eq!(status, 0);
     let page = Page::decode(&body);
@@ -2764,10 +2766,10 @@ fn a_request_given_up_on_does_not_hold_its_slot() {
         ]
     };
     // A read that the filesystem takes its time over
-    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    harness.counters.hold(Held::Reads);
     let slow = read_large_file(&mut harness, &large);
     let reading = harness.send_from_thread(&slow);
-    harness.counters.wait_for_held_reads(1);
+    harness.counters.wait_for_held(Held::Reads, 1);
     // Interrupted, the macOS client goes on to the slot's next request, which is answered
     // though the read has yet to be
     let next = size_of(&mut harness, &large);
@@ -2790,8 +2792,8 @@ fn a_request_given_up_on_does_not_hold_its_slot() {
     assert_eq!(harness.compound_raw(1, &reused), answer);
     // The read is answered at last, to no one: the slot is no longer its own, and still has
     // the reply of the request that is
-    harness.counters.hold_reads.store(false, Ordering::SeqCst);
-    harness.counters.answer_held_reads();
+    harness.counters.hold_no_more(Held::Reads);
+    harness.counters.answer_held(Held::Reads);
     assert_eq!(compound_result(&slow, &reading.join().unwrap()).0, 0);
     assert_eq!(harness.compound_raw(1, &reused), answer);
     harness.finish();
@@ -2804,11 +2806,11 @@ fn a_request_given_up_on_is_interrupted_and_goes_no_further() {
     let large = large_file(&mut harness);
     let getattrs = |harness: &Harness| harness.counters.getattr_uids.lock().len();
     // A read that the filesystem takes its time over, and an operation after it
-    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    harness.counters.hold(Held::Reads);
     let mut slow = read_large_file(&mut harness, &large);
     slow.push((OP_GETATTR, bitmap_of(&[FATTR4_SIZE])));
     let reading = harness.send_from_thread(&slow);
-    harness.counters.wait_for_held_reads(1);
+    harness.counters.wait_for_held(Held::Reads, 1);
     // The client gives up on it for the slot's next request: the read is interrupted, as the
     // kernel interrupts the request of a process that was
     let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
@@ -2816,8 +2818,8 @@ fn a_request_given_up_on_is_interrupted_and_goes_no_further() {
     assert_eq!(harness.mounted.transport().interrupts_sent(), 1);
     // Answered at last, it goes no further: the operation after it does not begin
     let before = getattrs(&harness);
-    harness.counters.hold_reads.store(false, Ordering::SeqCst);
-    harness.counters.answer_held_reads();
+    harness.counters.hold_no_more(Held::Reads);
+    harness.counters.answer_held(Held::Reads);
     let (status, _) = compound_result(&slow, &reading.join().unwrap());
     assert_ne!(status, 0);
     assert_eq!(getattrs(&harness), before);
@@ -2834,7 +2836,7 @@ fn an_open_given_up_on_is_closed() {
     let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
     assert_eq!(open_handles(&harness), 0);
     // An OPEN whose lookup the filesystem takes its time over
-    *harness.counters.held_name.lock() = Some("file".into());
+    harness.counters.hold_lookup("file");
     let open = vec![
         harness.next_sequence(false),
         (OP_PUTFH, opaque_args(&root)),
@@ -2844,14 +2846,14 @@ fn an_open_given_up_on_is_closed() {
         ),
     ];
     let opening = harness.send_from_thread(&open);
-    harness.counters.wait_for_held_lookup();
+    harness.counters.wait_for_held(Held::Lookup, 1);
     // The client gives up on it for the slot's next request, and so never learns of the open
     // it is answered with
     let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
     assert_eq!(compound_result(&next, &harness.compound_raw(1, &next)).0, 0);
     // The filesystem answers the lookup all the same, and then opens the file: the open is
     // made, and ended, which closes its handle
-    harness.counters.answer_held_lookup();
+    harness.counters.answer_held(Held::Lookup);
     assert_eq!(compound_result(&open, &opening.join().unwrap()).0, 0);
     await_releases(&harness.fuse);
     assert_eq!(open_handles(&harness), 0);
@@ -2874,7 +2876,7 @@ fn an_open_whose_client_went_meanwhile_is_not_made() {
     harness.attrs(&file, &[FATTR4_TYPE]);
     let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
     // An OPEN whose lookup the filesystem takes its time over
-    *harness.counters.held_name.lock() = Some("file".into());
+    harness.counters.hold_lookup("file");
     let open = vec![
         harness.next_sequence(false),
         (OP_PUTFH, opaque_args(&root)),
@@ -2884,7 +2886,7 @@ fn an_open_whose_client_went_meanwhile_is_not_made() {
         ),
     ];
     let opening = harness.send_from_thread(&open);
-    harness.counters.wait_for_held_lookup();
+    harness.counters.wait_for_held(Held::Lookup, 1);
     // Meanwhile its client starts over, which ends what it was
     let restarted = [(OP_EXCHANGE_ID, exchange_id_args(b"test client", [2; 8]))];
     let (status, body) = compound_result(&restarted, &harness.compound_raw(1, &restarted));
@@ -2894,7 +2896,7 @@ fn an_open_whose_client_went_meanwhile_is_not_made() {
     assert_eq!(harness.sessionless(OP_CREATE_SESSION, create).0, 0);
     // The OPEN goes on once the filesystem answers, and fails: no one is left to close what
     // it would have opened
-    harness.counters.answer_held_lookup();
+    harness.counters.answer_held(Held::Lookup);
     let opened = opening.join().unwrap();
     assert_eq!(compound_result(&open, &opened).0, STALE_CLIENTID);
     await_releases(&harness.fuse);
@@ -3002,7 +3004,7 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     let reads = |harness: &Harness| harness.counters.reads.load(Ordering::SeqCst);
     // A read that the filesystem has yet to answer when it is sent again, as it is to a
     // connection made anew
-    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    harness.counters.hold(Held::Reads);
     let ids = Some((test_user().uid, test_user().gid));
     let slow = read_large_file(&mut harness, &large);
     let call = harness.compound_call(1, &slow, ids);
@@ -3011,13 +3013,13 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
         std::thread::spawn(move || send_compound(&nfs, &call))
     };
     let first = send(&harness, &call);
-    harness.counters.wait_for_held_reads(1);
+    harness.counters.wait_for_held(Held::Reads, 1);
     let second = send(&harness, &call);
     while !harness.nfs.has_waiting_retransmission(&session) {
         std::thread::yield_now();
     }
-    harness.counters.hold_reads.store(false, Ordering::SeqCst);
-    harness.counters.answer_held_reads();
+    harness.counters.hold_no_more(Held::Reads);
+    harness.counters.answer_held(Held::Reads);
     // Read once, and answered to both: with a reply that would not have been kept unasked
     let reply = first.join().unwrap();
     let (status, body) = compound_result(&slow, &reply);
@@ -3036,11 +3038,11 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     // One that the filesystem takes long over waits for as long, and is never told to ask
     // again, which the macOS client would not do. Its wait ends once the client has given up
     // on the request for the slot's next one, which is answered
-    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    harness.counters.hold(Held::Reads);
     let slow = read_large_file(&mut harness, &large);
     let call = harness.compound_call(1, &slow, ids);
     let reading = send(&harness, &call);
-    harness.counters.wait_for_held_reads(1);
+    harness.counters.wait_for_held(Held::Reads, 1);
     let retransmitted = send(&harness, &call);
     while !harness.nfs.has_waiting_retransmission(&session) {
         std::thread::yield_now();
@@ -3051,8 +3053,8 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     assert_eq!(compound_result(&next, &harness.compound_raw(1, &next)).0, 0);
     let refused = retransmitted.join().unwrap();
     assert_eq!(compound_result(&slow, &refused).0, SEQ_MISORDERED);
-    harness.counters.hold_reads.store(false, Ordering::SeqCst);
-    harness.counters.answer_held_reads();
+    harness.counters.hold_no_more(Held::Reads);
+    harness.counters.answer_held(Held::Reads);
     reading.join().unwrap();
     assert_eq!(reads(&harness), 3);
     harness.finish();
@@ -3065,7 +3067,7 @@ fn a_retransmission_waiting_in_a_session_that_went_is_answered() {
     let session = harness.session.unwrap();
     let large = large_file(&mut harness);
     // A read that the filesystem has yet to answer, sent again
-    harness.counters.hold_reads.store(true, Ordering::SeqCst);
+    harness.counters.hold(Held::Reads);
     let ids = Some((test_user().uid, test_user().gid));
     let slow = read_large_file(&mut harness, &large);
     let call = harness.compound_call(1, &slow, ids);
@@ -3074,7 +3076,7 @@ fn a_retransmission_waiting_in_a_session_that_went_is_answered() {
         std::thread::spawn(move || send_compound(&nfs, &call))
     };
     let reading = send(&harness);
-    harness.counters.wait_for_held_reads(1);
+    harness.counters.wait_for_held(Held::Reads, 1);
     let retransmitted = send(&harness);
     while !harness.nfs.has_waiting_retransmission(&session) {
         std::thread::yield_now();
@@ -3092,8 +3094,8 @@ fn a_retransmission_waiting_in_a_session_that_went_is_answered() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let told = retransmitted.is_finished();
-    harness.counters.hold_reads.store(false, Ordering::SeqCst);
-    harness.counters.answer_held_reads();
+    harness.counters.hold_no_more(Held::Reads);
+    harness.counters.answer_held(Held::Reads);
     assert!(told, "the retransmission waited on for the read");
     let refused = retransmitted.join().unwrap();
     assert_eq!(compound_result(&slow, &refused).0, BADSESSION);
@@ -3210,7 +3212,7 @@ fn an_open_given_up_on_is_closed_though_answered_while_its_slot_is_its_own() {
     let file = harness.make_file("file", 0o644);
     harness.attrs(&file, &[FATTR4_TYPE]);
     let open_handles = |harness: &Harness| harness.counters.open.load(Ordering::SeqCst);
-    *harness.counters.held_name.lock() = Some("file".into());
+    harness.counters.hold_lookup("file");
     let open = vec![
         harness.next_sequence(false),
         (OP_PUTFH, opaque_args(&root)),
@@ -3220,10 +3222,10 @@ fn an_open_given_up_on_is_closed_though_answered_while_its_slot_is_its_own() {
         ),
     ];
     let opening = harness.send_from_thread(&open);
-    harness.counters.wait_for_held_lookup();
+    harness.counters.wait_for_held(Held::Lookup, 1);
     let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
     let (call, arrival) = harness.read_now(&next);
-    harness.counters.answer_held_lookup();
+    harness.counters.answer_held(Held::Lookup);
     assert_eq!(compound_result(&open, &opening.join().unwrap()).0, 0);
     await_releases(&harness.fuse);
     assert_eq!(open_handles(&harness), 0);
@@ -3246,7 +3248,7 @@ fn a_request_sent_once_its_call_was_told_is_interrupted_from_the_start() {
     let counters = harness.counters.clone();
     counters.takes_interrupts.store(true, Ordering::SeqCst);
     counters.interruptible_fsyncs.store(true, Ordering::SeqCst);
-    counters.hold_writes.store(true, Ordering::SeqCst);
+    counters.hold(Held::Writes);
     let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
         // FILE_SYNC4
         out.put_u32(2);
@@ -3258,13 +3260,13 @@ fn a_request_sent_once_its_call_was_told_is_interrupted_from_the_start() {
         (OP_WRITE, write),
     ];
     let writing = harness.send_from_thread(&ops);
-    counters.wait_for_held_writes(1);
+    counters.wait_for_held(Held::Writes, 1);
     let next = vec![harness.next_sequence(false), (OP_PUTROOTFH, vec![])];
     let (call, arrival) = harness.read_now(&next);
     let when_read = interrupts(&harness);
     let reply = answer_read(&harness.nfs, &call, arrival);
-    counters.hold_writes.store(false, Ordering::SeqCst);
-    counters.answer_held_writes();
+    counters.hold_no_more(Held::Writes);
+    counters.answer_held(Held::Writes);
     // Its interrupt is queued as the session reads it, before it reaches the filesystem
     counters.wait_for_fsyncs(1);
     let when_synced = interrupts(&harness);
@@ -3315,7 +3317,7 @@ fn calls_given_up_on_while_they_wait_for_a_thread_leave_room() {
     let counters = harness.counters.clone();
     let writes = || counters.writes.load(Ordering::SeqCst);
     let writes_before = writes();
-    counters.hold_writes.store(true, Ordering::SeqCst);
+    counters.hold(Held::Writes);
     // Slot 0 is the harness's too: its sequence ids go on from the harness's
     let first = harness.sequence + 1;
     let sequence = |slot: u32, n: u32| if slot == 0 { first + n - 1 } else { n };
@@ -3325,7 +3327,7 @@ fn calls_given_up_on_while_they_wait_for_a_thread_leave_room() {
         let ops = write_on(&session, slot, sequence(slot, 1), &file, b"given up");
         written.push(send_over(&mut harness, &mut stream, &ops));
         if slot == 0 {
-            counters.wait_for_held_writes(1);
+            counters.wait_for_held(Held::Writes, 1);
         }
     }
     // Each taken up by a thread, so that none still waits in the queue, where the next request
@@ -3359,8 +3361,8 @@ fn calls_given_up_on_while_they_wait_for_a_thread_leave_room() {
     }
     let while_held = wanted.iter().all(|xid| statuses.get(xid) == Some(&0));
     let interrupts = harness.mounted.transport().interrupts_sent();
-    counters.hold_writes.store(false, Ordering::SeqCst);
-    counters.answer_held_writes();
+    counters.hold_no_more(Held::Writes);
+    counters.answer_held(Held::Writes);
     let held = written[0];
     while !statuses.contains_key(&held) {
         let Ok((xid, status)) = reply_over(&mut stream) else {

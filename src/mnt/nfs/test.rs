@@ -1,6 +1,7 @@
 //! A session over the in-process transport, with an in-memory filesystem behind it, for the
 //! tests here of what the FUSE side sends it, and those of the NFS server.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -112,12 +113,8 @@ pub(crate) struct Counters {
     pub(crate) missing_lookups: AtomicU64,
     /// The file handles synced
     pub(crate) synced: Mutex<Vec<u64>>,
-    /// Whether writes and syncs are left unanswered once done, as those of a filesystem that
-    /// takes its time are, until `answer_held_writes` and `answer_held_fsyncs`
-    pub(crate) hold_writes: AtomicBool,
-    pub(crate) held_writes: Mutex<Vec<(ReplyWrite, u32)>>,
-    pub(crate) hold_fsyncs: AtomicBool,
-    pub(crate) held_fsyncs: Mutex<Vec<ReplyEmpty>>,
+    /// What requests are left unanswered, and those so left: see `hold`
+    holds: Mutex<Holds>,
     /// Whether opens are answered two at a time, as two made at once may be: the first once
     /// the second has come, and with file handles that differ
     pub(crate) paired_opens: AtomicBool,
@@ -174,13 +171,6 @@ pub(crate) struct Counters {
     pub(crate) open_dirs: AtomicU64,
     /// How often a directory's entries were asked for
     pub(crate) readdirs: AtomicU64,
-    /// Whether directory listings are left unanswered once read, until `answer_held_readdirs`
-    pub(crate) hold_readdirs: AtomicBool,
-    pub(crate) held_readdirs: Mutex<Vec<ReplyDirectory>>,
-    /// Whether opens of directories are left unanswered once done, until
-    /// `answer_held_opendirs`, each with the handle it is to be answered with
-    pub(crate) hold_opendirs: AtomicBool,
-    pub(crate) held_opendirs: Mutex<Vec<(ReplyOpen, u64)>>,
     /// Whether files are answered to be larger than FUSE's offsets reach, as by such a one
     pub(crate) oversized: AtomicBool,
     /// Whether statfs panics, as a filesystem with a bug does
@@ -198,36 +188,14 @@ pub(crate) struct Counters {
     pub(crate) entry_node: Mutex<Option<u64>>,
     /// What getattr fails with, if not zero: any number, as such a filesystem might
     pub(crate) getattr_error: AtomicI32,
-    /// Whether reads are left unanswered, as those of a filesystem that takes its time are,
-    /// until `answer_held_reads`
-    pub(crate) hold_reads: AtomicBool,
-    /// The reads left unanswered, each with the data it is to be answered with
-    pub(crate) held_reads: Mutex<Vec<(ReplyData, Vec<u8>)>>,
-    /// The name whose next lookup is left unanswered likewise, until `answer_held_lookup`
-    pub(crate) held_name: Mutex<Option<OsString>>,
-    /// The lookup left unanswered, with what it is to be answered with
-    pub(crate) held_lookup: Mutex<Option<(ReplyEntry, Result<FileAttr, Errno>)>>,
-    /// The node whose next getattr is left unanswered likewise, until `answer_held_getattr`
-    pub(crate) held_getattr_node: Mutex<Option<u64>>,
-    /// The getattr left unanswered, with the attributes the node had when asked
-    pub(crate) held_getattr: Mutex<Option<(ReplyAttr, FileAttr)>>,
     /// The name whose next lookup waits in the filesystem, on the thread that took it, until
     /// `gate_open`, and is answered from what the filesystem holds then: as by a filesystem that
-    /// answers requests in any order, so that one sent before another is answered after it
+    /// answers requests in any order, so that one sent before another is answered after it.
+    /// One held, see `hold_lookup`, is answered with what the filesystem held when it came
     pub(crate) gated_name: Mutex<Option<OsString>>,
     /// Whether the lookup of `gated_name` waits
     pub(crate) gated: AtomicBool,
     pub(crate) gate_open: AtomicBool,
-    /// Whether flushes are left unanswered likewise, until `answer_held_flushes`
-    pub(crate) hold_flushes: AtomicBool,
-    pub(crate) held_flushes: Mutex<Vec<ReplyEmpty>>,
-    /// Whether removals of directories are left unanswered once done, until
-    /// `answer_held_rmdirs`
-    pub(crate) hold_rmdirs: AtomicBool,
-    pub(crate) held_rmdirs: Mutex<Vec<ReplyEmpty>>,
-    /// Whether directories made are left unanswered likewise, until `answer_held_mkdirs`
-    pub(crate) hold_mkdirs: AtomicBool,
-    pub(crate) held_mkdirs: Mutex<Vec<(ReplyEntry, FileAttr)>>,
     /// Whether a flush takes a while, as one with data to write out does
     pub(crate) slow_flushes: AtomicBool,
     /// Each file handle that a flush was done with, and with `true` each one released
@@ -254,145 +222,113 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
-    /// Waits for `count` reads to be held, failing should they not be within 10 seconds
-    pub(crate) fn wait_for_held_reads(&self, count: usize) {
-        wait_until("reads held", || self.held_reads.lock().len() >= count);
+    /// Has the filesystem leave the requests of `kind` unanswered once done, as one that takes
+    /// its time does, until `answer_held` or `let_held_go`
+    pub(crate) fn hold(&self, kind: Held) {
+        self.holds.lock().kinds.push(kind);
     }
 
-    /// Answers the reads held so far
-    pub(crate) fn answer_held_reads(&self) {
-        for (reply, data) in self.held_reads.lock().drain(..) {
-            reply.data(&data);
-        }
+    /// Has the filesystem leave the next lookup of `name` unanswered likewise
+    pub(crate) fn hold_lookup(&self, name: &str) {
+        self.holds.lock().name = Some(name.into());
     }
 
-    /// Waits for the lookup of `held_name` to be held, failing should none be within 10 seconds
-    pub(crate) fn wait_for_held_lookup(&self) {
-        wait_until("a lookup held", || self.held_lookup.lock().is_some());
+    /// Has the filesystem leave the next getattr of `node` unanswered likewise
+    pub(crate) fn hold_getattr(&self, node: u64) {
+        self.holds.lock().node = Some(node);
     }
 
-    /// Answers the lookup held
-    pub(crate) fn answer_held_lookup(&self) {
-        let (reply, found) = self.held_lookup.lock().take().expect("a lookup held");
-        answer_lookup(reply, found);
+    /// Has the filesystem answer the requests of `kind` that come from now on
+    pub(crate) fn hold_no_more(&self, kind: Held) {
+        self.holds.lock().kinds.retain(|held| *held != kind);
     }
 
-    /// Waits for the getattr of `held_getattr_node` to be held, failing should none be within 10
+    /// How many requests of `kind` are held
+    pub(crate) fn held(&self, kind: Held) -> usize {
+        let holds = self.holds.lock();
+        holds.held.iter().filter(|held| held.kind == kind).count()
+    }
+
+    /// Waits for `count` requests of `kind` to be held, failing should they not be within 10
     /// seconds
-    pub(crate) fn wait_for_held_getattr(&self) {
-        wait_until("a getattr held", || self.held_getattr.lock().is_some());
-    }
-
-    /// Answers the getattr held
-    pub(crate) fn answer_held_getattr(&self) {
-        let (reply, attr) = self.held_getattr.lock().take().expect("a getattr held");
-        reply.attr(&TTL, &attr);
-    }
-
-    /// Waits for `count` flushes to be held, failing should they not be within 10 seconds
-    pub(crate) fn wait_for_held_flushes(&self, count: usize) {
-        wait_until("flushes held", || self.held_flushes.lock().len() >= count);
-    }
-
-    /// Answers the flushes held so far
-    pub(crate) fn answer_held_flushes(&self) {
-        let held = std::mem::take(&mut *self.held_flushes.lock());
-        for reply in held {
-            reply.ok();
-        }
-    }
-
-    /// Waits for `count` removals of directories to be held, failing should they not be within
-    /// 10 seconds
-    pub(crate) fn wait_for_held_rmdirs(&self, count: usize) {
-        wait_until("removals of directories held", || {
-            self.held_rmdirs.lock().len() >= count
+    pub(crate) fn wait_for_held(&self, kind: Held, count: usize) {
+        wait_until(&format!("{count} of {kind:?} held"), || {
+            self.held(kind) >= count
         });
     }
 
-    /// Answers the removals of directories held so far
-    pub(crate) fn answer_held_rmdirs(&self) {
-        let held = std::mem::take(&mut *self.held_rmdirs.lock());
-        for reply in held {
-            reply.ok();
+    /// Answers the requests of `kind` held so far, in the order they came
+    pub(crate) fn answer_held(&self, kind: Held) {
+        let held = self.holds.lock().take(kind);
+        for held in held {
+            (held.answer)(held.reply);
         }
     }
 
-    /// Waits for `count` directories made to be held, failing should they not be within 10
-    /// seconds
-    pub(crate) fn wait_for_held_mkdirs(&self, count: usize) {
-        wait_until("directories made held", || {
-            self.held_mkdirs.lock().len() >= count
-        });
-    }
-
-    /// Answers the directories made that are held so far
-    pub(crate) fn answer_held_mkdirs(&self) {
-        let held = std::mem::take(&mut *self.held_mkdirs.lock());
-        for (reply, attr) in held {
-            reply.entry(&TTL, &attr, Generation(0));
-        }
+    /// Takes the replies, of the type `R`, to the requests of `kind` held so far, for the test to
+    /// answer them itself
+    pub(crate) fn take_held<R: 'static>(&self, kind: Held) -> Vec<R> {
+        let held = self.holds.lock().take(kind);
+        let reply = |held: HeldRequest| *held.reply.downcast().expect("a reply of its kind");
+        held.into_iter().map(reply).collect()
     }
 
     /// Holds nothing more, lets the gated lookup on, and answers what is held: as a test that
     /// holds requests ends, however it does, so that the threads that wait for them end too.
-    /// What is to be held is cleared before what is held is answered, and the filesystem reads
-    /// the one and holds a request in the other under a lock that this takes too, so none is
-    /// held once this is done
+    /// What is to be held is cleared, and what is held taken, under the lock that the filesystem
+    /// reads the one and keeps a request in the other under, so none is held once this is done
     pub(crate) fn let_held_go(&self) {
-        *self.held_name.lock() = None;
-        *self.held_getattr_node.lock() = None;
         self.gate_open.store(true, Ordering::SeqCst);
-        self.hold_reads.store(false, Ordering::SeqCst);
-        self.hold_flushes.store(false, Ordering::SeqCst);
-        self.hold_writes.store(false, Ordering::SeqCst);
-        self.hold_fsyncs.store(false, Ordering::SeqCst);
-        self.hold_readdirs.store(false, Ordering::SeqCst);
-        self.hold_rmdirs.store(false, Ordering::SeqCst);
-        self.hold_mkdirs.store(false, Ordering::SeqCst);
-        self.hold_opendirs.store(false, Ordering::SeqCst);
-        let lookup = self.held_lookup.lock().take();
-        if let Some((reply, found)) = lookup {
-            answer_lookup(reply, found);
-        }
-        let getattr = self.held_getattr.lock().take();
-        if let Some((reply, attr)) = getattr {
-            reply.attr(&TTL, &attr);
-        }
-        self.answer_held_reads();
-        self.answer_held_flushes();
-        self.answer_held_writes();
-        self.answer_held_fsyncs();
-        self.answer_held_readdirs();
-        self.answer_held_rmdirs();
-        self.answer_held_mkdirs();
-        self.answer_held_opendirs();
-    }
-
-    /// Waits for `count` writes to be held, failing should they not be within 10 seconds
-    pub(crate) fn wait_for_held_writes(&self, count: usize) {
-        wait_until("writes held", || self.held_writes.lock().len() >= count);
-    }
-
-    /// Answers the writes held so far
-    pub(crate) fn answer_held_writes(&self) {
-        let held = std::mem::take(&mut *self.held_writes.lock());
-        for (reply, size) in held {
-            reply.written(size);
+        let held = std::mem::take(&mut *self.holds.lock()).held;
+        for held in held {
+            (held.answer)(held.reply);
         }
     }
 
-    /// Waits for `count` syncs to be held, failing should they not be within 10 seconds
-    pub(crate) fn wait_for_held_fsyncs(&self, count: usize) {
-        wait_until("syncs held", || self.held_fsyncs.lock().len() >= count);
+    /// Keeps `reply`, for the test to have answered by `answer`, if `held` says that its
+    /// request, of `kind`, is to be held: else hands both back
+    fn keep<R: Send + 'static, A: FnOnce(R) + Send + 'static>(
+        &self,
+        kind: Held,
+        held: impl FnOnce(&mut Holds) -> bool,
+        reply: R,
+        answer: A,
+    ) -> Option<(R, A)> {
+        let mut holds = self.holds.lock();
+        if !held(&mut holds) {
+            return Some((reply, answer));
+        }
+        let answer = |reply: Box<dyn Any + Send>| answer(*reply.downcast().expect("its reply"));
+        holds.held.push(HeldRequest {
+            kind,
+            reply: Box::new(reply),
+            answer: Box::new(answer),
+        });
+        None
     }
 
-    /// Answers the syncs held so far
-    pub(crate) fn answer_held_fsyncs(&self) {
-        let held = std::mem::take(&mut *self.held_fsyncs.lock());
-        for reply in held {
-            reply.ok();
+    /// Answers a request of `kind` by `answer`: at once, unless `held` says that it is to be
+    /// held, and then once the test has it answered
+    fn answer_unless<R: Send + 'static>(
+        &self,
+        kind: Held,
+        held: impl FnOnce(&mut Holds) -> bool,
+        reply: R,
+        answer: impl FnOnce(R) + Send + 'static,
+    ) {
+        if let Some((reply, answer)) = self.keep(kind, held, reply, answer) {
+            answer(reply);
         }
+    }
+
+    /// Answers a request of `kind` by `answer`: at once, unless those of its kind are held
+    fn answer<R: Send + 'static>(
+        &self,
+        kind: Held,
+        reply: R,
+        answer: impl FnOnce(R) + Send + 'static,
+    ) {
+        self.answer_unless(kind, |holds| holds.holds(kind), reply, answer);
     }
 
     /// Waits for `count` syncs to have reached the filesystem, whether or not they were answered
@@ -402,36 +338,69 @@ impl Counters {
             self.fsyncs.load(Ordering::SeqCst) >= count
         });
     }
-    /// Waits for `count` directory listings to be held, failing should they not be within 10
-    /// seconds
-    pub(crate) fn wait_for_held_readdirs(&self, count: usize) {
-        wait_until("directory listings held", || {
-            self.held_readdirs.lock().len() >= count
-        });
+}
+
+/// A kind of request that a test has the filesystem leave unanswered: see `Counters::hold`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    Reads,
+    Writes,
+    Fsyncs,
+    /// Answered as done, and not counted among the `closes`
+    Flushes,
+    Readdirs,
+    Opendirs,
+    Rmdirs,
+    Mkdirs,
+    /// The lookup of the name given to `Counters::hold_lookup`
+    Lookup,
+    /// The getattr of the node given to `Counters::hold_getattr`
+    Getattr,
+}
+
+/// What the filesystem leaves unanswered, and the requests it has left so
+#[derive(Default)]
+struct Holds {
+    /// The kinds of request held as they come
+    kinds: Vec<Held>,
+    /// The name whose next lookup is held
+    name: Option<OsString>,
+    /// The node whose next getattr is held
+    node: Option<u64>,
+    /// The requests held, in the order they came
+    held: Vec<HeldRequest>,
+}
+
+/// A request left unanswered
+struct HeldRequest {
+    kind: Held,
+    /// Its reply, of the type that requests of its kind have
+    reply: Box<dyn Any + Send>,
+    /// Answers it by its reply, as the filesystem would have
+    answer: Box<dyn FnOnce(Box<dyn Any + Send>) + Send>,
+}
+
+impl Holds {
+    fn holds(&self, kind: Held) -> bool {
+        self.kinds.contains(&kind)
     }
 
-    /// Answers the directory listings held so far
-    pub(crate) fn answer_held_readdirs(&self) {
-        let held = std::mem::take(&mut *self.held_readdirs.lock());
-        for reply in held {
-            reply.ok();
-        }
+    /// Takes out the requests of `kind` held so far
+    fn take(&mut self, kind: Held) -> Vec<HeldRequest> {
+        let held = std::mem::take(&mut self.held);
+        let (taken, left) = held.into_iter().partition(|held| held.kind == kind);
+        self.held = left;
+        taken
     }
+}
 
-    /// Waits for `count` opens of directories to be held, failing should they not be within 10
-    /// seconds
-    pub(crate) fn wait_for_held_opendirs(&self, count: usize) {
-        wait_until("opens of directories held", || {
-            self.held_opendirs.lock().len() >= count
-        });
-    }
-
-    /// Answers the opens of directories held so far
-    pub(crate) fn answer_held_opendirs(&self) {
-        let held = std::mem::take(&mut *self.held_opendirs.lock());
-        for (reply, fh) in held {
-            reply.opened(FileHandle(fh), FopenFlags::empty());
-        }
+impl std::fmt::Debug for Holds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let held = Vec::from_iter(self.held.iter().map(|held| held.kind));
+        let Self {
+            kinds, name, node, ..
+        } = self;
+        write!(f, "Holds({kinds:?}, {name:?}, {node:?}, {held:?})")
     }
 }
 
@@ -671,13 +640,10 @@ impl Filesystem for MemFs {
             Some(attr) if !missed => Ok(self.entry_attr(attr)),
             _ => Err(Errno::ENOENT),
         };
-        let mut held_name = self.counters.held_name.lock();
-        if held_name.as_deref() == Some(name) {
-            *held_name = None;
-            *self.counters.held_lookup.lock() = Some((reply, found));
-        } else {
-            answer_lookup(reply, found);
-        }
+        let held = |holds: &mut Holds| holds.name.take_if(|held| *held == name).is_some();
+        let answer = |(reply, found)| answer_lookup(reply, found);
+        let counters = &self.counters;
+        counters.answer_unless(Held::Lookup, held, (reply, found), answer);
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -690,13 +656,10 @@ impl Filesystem for MemFs {
             Some(node) => {
                 self.retype(node);
                 let attr = self.checked_size(node.attr);
-                let mut held_node = self.counters.held_getattr_node.lock();
-                if *held_node == Some(ino.0) {
-                    *held_node = None;
-                    *self.counters.held_getattr.lock() = Some((reply, attr));
-                } else {
-                    reply.attr(&TTL, &attr);
-                }
+                let held = |holds: &mut Holds| holds.node.take_if(|held| *held == ino.0).is_some();
+                let answer = move |reply: ReplyAttr| reply.attr(&TTL, &attr);
+                let counters = &self.counters;
+                counters.answer_unless(Held::Getattr, held, reply, answer);
             }
             None => reply.error(Errno::ENOENT),
         }
@@ -791,13 +754,8 @@ impl Filesystem for MemFs {
         match self.add(parent.0, name, FileType::Directory, (mode & 0o7777) as u16) {
             Ok(attr) => {
                 let attr = self.entry_attr(attr);
-                // Read with those held locked, for `Counters::let_held_go`
-                let mut held = self.counters.held_mkdirs.lock();
-                if self.counters.hold_mkdirs.load(Ordering::SeqCst) {
-                    return held.push((reply, attr));
-                }
-                drop(held);
-                reply.entry(&TTL, &attr, Generation(0));
+                let answer = move |reply: ReplyEntry| reply.entry(&TTL, &attr, Generation(0));
+                self.counters.answer(Held::Mkdirs, reply, answer);
             }
             Err(errno) => reply.error(errno),
         }
@@ -815,13 +773,7 @@ impl Filesystem for MemFs {
         self.counters.name_changes.fetch_add(1, Ordering::SeqCst);
         match self.remove(parent.0, name, true) {
             Ok(()) => {
-                // Read with those held locked, for `Counters::let_held_go`
-                let mut held = self.counters.held_rmdirs.lock();
-                if self.counters.hold_rmdirs.load(Ordering::SeqCst) {
-                    return held.push(reply);
-                }
-                drop(held);
-                reply.ok();
+                self.counters.answer(Held::Rmdirs, reply, ReplyEmpty::ok);
             }
             Err(errno) => reply.error(errno),
         }
@@ -944,13 +896,9 @@ impl Filesystem for MemFs {
         };
         let start = (offset as usize).min(data.len());
         let end = (start + size).min(data.len());
-        // Read with those held locked, for `Counters::let_held_go`
-        let mut held = self.counters.held_reads.lock();
-        if self.counters.hold_reads.load(Ordering::SeqCst) {
-            return held.push((reply, data[start..end].to_vec()));
-        }
-        drop(held);
-        reply.data(&data[start..end]);
+        let data = data[start..end].to_vec();
+        let answer = move |reply: ReplyData| reply.data(&data);
+        self.counters.answer(Held::Reads, reply, answer);
     }
 
     fn write(
@@ -979,13 +927,8 @@ impl Filesystem for MemFs {
         node.data[offset as usize..end].copy_from_slice(data);
         node.attr.size = node.data.len() as u64;
         let written = data.len() as u32;
-        // Read with those held locked, for `Counters::let_held_go`
-        let mut held = self.counters.held_writes.lock();
-        if self.counters.hold_writes.load(Ordering::SeqCst) {
-            return held.push((reply, written));
-        }
-        drop(held);
-        reply.written(written);
+        let answer = move |reply: ReplyWrite| reply.written(written);
+        self.counters.answer(Held::Writes, reply, answer);
     }
 
     fn fsync(
@@ -1009,13 +952,7 @@ impl Filesystem for MemFs {
             let held = (req.unique(), reply);
             self.counters.fsyncs_until_interrupted.lock().push(held);
         } else {
-            // Read with those held locked, for `Counters::let_held_go`
-            let mut held = self.counters.held_fsyncs.lock();
-            if self.counters.hold_fsyncs.load(Ordering::SeqCst) {
-                return held.push(reply);
-            }
-            drop(held);
-            reply.ok();
+            self.counters.answer(Held::Fsyncs, reply, ReplyEmpty::ok);
         }
     }
 
@@ -1059,12 +996,13 @@ impl Filesystem for MemFs {
         if self.counters.no_flush.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
         }
-        // Read with those held locked, for `Counters::let_held_go`
-        let mut held = self.counters.held_flushes.lock();
-        if self.counters.hold_flushes.load(Ordering::SeqCst) {
-            return held.push(reply);
-        }
-        drop(held);
+        let held = |holds: &mut Holds| holds.holds(Held::Flushes);
+        let kept = self
+            .counters
+            .keep(Held::Flushes, held, reply, ReplyEmpty::ok);
+        let Some((reply, _)) = kept else {
+            return;
+        };
         if self.counters.slow_flushes.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -1105,13 +1043,8 @@ impl Filesystem for MemFs {
         if self.counters.snapshot_listings.load(Ordering::SeqCst) {
             self.snapshots.lock().insert(fh, self.entries(ino.0));
         }
-        // Read with those held locked, for `Counters::let_held_go`
-        let mut held = self.counters.held_opendirs.lock();
-        if self.counters.hold_opendirs.load(Ordering::SeqCst) {
-            return held.push((reply, fh));
-        }
-        drop(held);
-        reply.opened(FileHandle(fh), FopenFlags::empty());
+        let answer = move |reply: ReplyOpen| reply.opened(FileHandle(fh), FopenFlags::empty());
+        self.counters.answer(Held::Opendirs, reply, answer);
     }
 
     fn releasedir(
@@ -1147,13 +1080,8 @@ impl Filesystem for MemFs {
                 break;
             }
         }
-        // Read with those held locked, for `Counters::let_held_go`
-        let mut held = self.counters.held_readdirs.lock();
-        if self.counters.hold_readdirs.load(Ordering::SeqCst) {
-            return held.push(reply);
-        }
-        drop(held);
-        reply.ok();
+        self.counters
+            .answer(Held::Readdirs, reply, ReplyDirectory::ok);
     }
 
     fn create(
@@ -1642,8 +1570,8 @@ fn answered_late<T: Send>(
     let (fuse, counters) = (&mounted.fuse, &mounted.counters);
     let node = fuse.lookup(dir, name.as_bytes()).unwrap().nodeid;
     match asked {
-        Asked::Lookup => *counters.held_name.lock() = Some(name.into()),
-        Asked::Getattr => *counters.held_getattr_node.lock() = Some(node),
+        Asked::Lookup => counters.hold_lookup(name),
+        Asked::Getattr => counters.hold_getattr(node),
     }
     std::thread::scope(|scope| {
         let asking = scope.spawn(|| match asked {
@@ -1651,15 +1579,15 @@ fn answered_late<T: Send>(
             Asked::Getattr => fuse.getattr(node),
         });
         match asked {
-            Asked::Lookup => counters.wait_for_held_lookup(),
-            Asked::Getattr => counters.wait_for_held_getattr(),
+            Asked::Lookup => counters.wait_for_held(Held::Lookup, 1),
+            Asked::Getattr => counters.wait_for_held(Held::Getattr, 1),
         }
         let done = meanwhile();
         // Sent last, as one is on a busy mount: an answer is not taken for being noted later
         fuse.getattr(ROOT).unwrap();
         match asked {
-            Asked::Lookup => counters.answer_held_lookup(),
-            Asked::Getattr => counters.answer_held_getattr(),
+            Asked::Lookup => counters.answer_held(Held::Lookup),
+            Asked::Getattr => counters.answer_held(Held::Getattr),
         }
         assert_eq!(asking.join().unwrap().unwrap().ino, node);
         done.unwrap()
@@ -1722,11 +1650,11 @@ fn a_link_that_waits_does_not_link_a_directory_given_the_id() {
         // A removal in "a", whose lookup the filesystem takes its time over: the LINK into "a"
         // waits for it
         let counters = &mounted.counters;
-        *counters.held_name.lock() = Some("held".into());
+        counters.hold_lookup("held");
         let (made, linked) = std::thread::scope(|scope| {
             let _answer = OnDrop(|| counters.let_held_go());
             let removing = scope.spawn(|| fuse.remove(a, b"held"));
-            counters.wait_for_held_lookup();
+            counters.wait_for_held(Held::Lookup, 1);
             let linking = scope.spawn(|| fuse.link(file.nodeid, a, b"link"));
             wait_until("the LINK waiting for the lock of its directory", || {
                 fuse.lock_waiters() == 1
@@ -1735,7 +1663,7 @@ fn a_link_that_waits_does_not_link_a_directory_given_the_id() {
                 S_IFDIR => fuse.mkdir(b, b"made", 0o755),
                 _ => fuse.mknod(b, b"made", file_type | 0o644, 0),
             });
-            counters.answer_held_lookup();
+            counters.answer_held(Held::Lookup);
             removing.join().unwrap().unwrap();
             (made, linking.join().unwrap())
         });
@@ -1765,16 +1693,16 @@ fn overlap<First: Send, Second: Send>(
     second: impl FnOnce() -> Second + Send,
 ) -> (First, Second) {
     let counters = &mounted.counters;
-    *counters.held_name.lock() = Some(held_name.into());
+    counters.hold_lookup(held_name);
     std::thread::scope(|scope| {
         let first = scope.spawn(first);
-        counters.wait_for_held_lookup();
+        counters.wait_for_held(Held::Lookup, 1);
         let second = scope.spawn(second);
         let started = Instant::now();
         while !second.is_finished() && started.elapsed() < OVERLAP {
             std::thread::yield_now();
         }
-        counters.answer_held_lookup();
+        counters.answer_held(Held::Lookup);
         (first.join().unwrap(), second.join().unwrap())
     })
 }
@@ -1872,11 +1800,11 @@ fn a_directory_is_removed_once_the_request_changing_its_entries_is_done() {
         let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
         fuse.mknod(dir, b"entry", S_IFREG | 0o644, 0).unwrap();
         fuse.mkdir(ROOT, b"empty", 0o755).unwrap();
-        *counters.held_name.lock() = Some("entry".into());
+        counters.hold_lookup("entry");
         std::thread::scope(|scope| {
             let _answer = OnDrop(|| counters.let_held_go());
             let emptied = scope.spawn(|| fuse.remove(dir, b"entry"));
-            counters.wait_for_held_lookup();
+            counters.wait_for_held(Held::Lookup, 1);
             let removed = scope.spawn(move || {
                 if rename {
                     fuse.rename(ROOT, b"empty", ROOT, b"dir")
@@ -1892,7 +1820,7 @@ fn a_directory_is_removed_once_the_request_changing_its_entries_is_done() {
                 made.is_finished()
             });
             assert!(!removed.is_finished(), "{rename}");
-            counters.answer_held_lookup();
+            counters.answer_held(Held::Lookup);
             assert_eq!(emptied.join().unwrap(), Ok(()));
             assert_eq!(removed.join().unwrap(), Ok(()));
             made.join().unwrap().unwrap();
@@ -1911,18 +1839,18 @@ fn a_removed_directory_is_asked_nothing_more_of_its_entries() {
     let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
     // And a listing begun before, as by a READDIR that opened the directory just then
     let listing = fuse.listing(dir, 0).unwrap();
-    counters.hold_rmdirs.store(true, Ordering::SeqCst);
+    counters.hold(Held::Rmdirs);
     let (made, listed) = std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let removed = scope.spawn(|| fuse.remove(ROOT, b"dir"));
-        counters.wait_for_held_rmdirs(1);
+        counters.wait_for_held(Held::Rmdirs, 1);
         let made = scope.spawn(|| fuse.mkdir(dir, b"lost", 0o755));
         let listed = scope.spawn(move || listing.read(0, |_| true).map(drop));
         wait_until("the MKDIR and the listing waiting for its lock", || {
             fuse.lock_waiters() == 2
         });
-        counters.hold_rmdirs.store(false, Ordering::SeqCst);
-        counters.answer_held_rmdirs();
+        counters.hold_no_more(Held::Rmdirs);
+        counters.answer_held(Held::Rmdirs);
         assert_eq!(removed.join().unwrap(), Ok(()));
         (made.join().unwrap(), listed.join().unwrap())
     });
@@ -1949,19 +1877,19 @@ fn a_moved_directory_removed_is_noted_removed_despite_a_late_lookup() {
     let a = fuse.mkdir(ROOT, b"a", 0o755).unwrap().nodeid;
     let b = fuse.mkdir(ROOT, b"b", 0o755).unwrap().nodeid;
     let x = fuse.mkdir(a, b"x", 0o755).unwrap().nodeid;
-    *counters.held_name.lock() = Some("x".into());
+    counters.hold_lookup("x");
     std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let found = scope.spawn(|| fuse.lookup(a, b"x"));
-        counters.wait_for_held_lookup();
+        counters.wait_for_held(Held::Lookup, 1);
         fuse.rename(a, b"x", b, b"x").unwrap();
-        counters.hold_rmdirs.store(true, Ordering::SeqCst);
+        counters.hold(Held::Rmdirs);
         let removed = scope.spawn(|| fuse.remove(b, b"x"));
-        counters.wait_for_held_rmdirs(1);
-        counters.answer_held_lookup();
+        counters.wait_for_held(Held::Rmdirs, 1);
+        counters.answer_held(Held::Lookup);
         assert_eq!(found.join().unwrap().unwrap().nodeid, x);
-        counters.hold_rmdirs.store(false, Ordering::SeqCst);
-        counters.answer_held_rmdirs();
+        counters.hold_no_more(Held::Rmdirs);
+        counters.answer_held(Held::Rmdirs);
         assert_eq!(removed.join().unwrap(), Ok(()));
     });
     assert_eq!(fuse.parent(x), Ok(b));
@@ -1985,11 +1913,11 @@ fn a_files_writes_size_changes_and_syncs_reach_the_filesystem_one_at_a_time() {
     // A write that the filesystem takes its time over: another, a change of size and a sync,
     // which the macOS client sends without waiting for it, wait for it, as for the kernel's lock
     // of the file's inode
-    counters.hold_writes.store(true, Ordering::SeqCst);
+    counters.hold(Held::Writes);
     std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let first = scope.spawn(|| fuse.write_with(node, file, 0, b"first"));
-        counters.wait_for_held_writes(1);
+        counters.wait_for_held(Held::Writes, 1);
         let later = [
             scope.spawn(|| fuse.write_with(node, file, 100, b"second")),
             scope.spawn(move || fuse.setattr(node, size).map(drop)),
@@ -2022,11 +1950,11 @@ fn a_file_is_renamed_linked_or_removed_once_its_write_is_done() {
         // A write that the filesystem takes its time over: a rename, link or removal of the
         // file, which the macOS client may send meanwhile, waits for it, as for the kernel's
         // lock of the file's inode
-        counters.hold_writes.store(true, Ordering::SeqCst);
+        counters.hold(Held::Writes);
         std::thread::scope(|scope| {
             let _answer = OnDrop(|| counters.let_held_go());
             let writing = scope.spawn(|| fuse.write_with(node, file, 0, b"x"));
-            counters.wait_for_held_writes(1);
+            counters.wait_for_held(Held::Writes, 1);
             let changing = scope.spawn(|| match change {
                 "rename of it" => fuse.rename(ROOT, b"file", ROOT, b"moved"),
                 "rename over it" => fuse.rename(ROOT, b"other", ROOT, b"file"),
@@ -2055,11 +1983,11 @@ fn a_call_given_up_on_as_the_node_it_waits_for_is_unlocked_stops_waiting() {
     let (node, file) = (entry.nodeid, opened.unwrap());
     // A write that the filesystem takes its time over, and another of the file's, which waits
     // for it
-    counters.hold_writes.store(true, Ordering::SeqCst);
+    counters.hold(Held::Writes);
     std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let first = scope.spawn(|| fuse.write_with(node, file, 0, b"first"));
-        counters.wait_for_held_writes(1);
+        counters.wait_for_held(Held::Writes, 1);
         let call = Arc::new(PendingCall::default());
         let waiting = call.clone();
         let second =
@@ -2070,8 +1998,8 @@ fn a_call_given_up_on_as_the_node_it_waits_for_is_unlocked_stops_waiting() {
         // Its client gives up on it just as the first is done, whose unlocking of the file
         // wakes it before it is told: it does not go on to lock the file
         call.note_given_up();
-        counters.hold_writes.store(false, Ordering::SeqCst);
-        counters.answer_held_writes();
+        counters.hold_no_more(Held::Writes);
+        counters.answer_held(Held::Writes);
         assert_eq!(first.join().unwrap(), Ok(()));
         assert_eq!(second.join().unwrap(), Err(libc::EINTR));
     });
@@ -2092,11 +2020,11 @@ fn a_call_given_up_on_stops_waiting_for_its_turn_to_move_an_entry() {
     fuse.mknod(c, b"second", S_IFREG | 0o644, 0).unwrap();
     // A rename from one directory to another, whose lookup the filesystem takes its time over,
     // and one between two others, which waits for it: such renames are made one at a time
-    *counters.held_name.lock() = Some("first".into());
+    counters.hold_lookup("first");
     std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let first = scope.spawn(|| fuse.rename(a, b"first", b, b"first"));
-        counters.wait_for_held_lookup();
+        counters.wait_for_held(Held::Lookup, 1);
         let call = Arc::new(PendingCall::default());
         let (answer, answered) = std::sync::mpsc::channel();
         let waiting = call.clone();
@@ -2111,7 +2039,7 @@ fn a_call_given_up_on_stops_waiting_for_its_turn_to_move_an_entry() {
         fuse.give_up(&call);
         let second = answered.recv_timeout(Duration::from_secs(10));
         let renames = counters.name_changes.load(Ordering::SeqCst);
-        counters.answer_held_lookup();
+        counters.answer_held(Held::Lookup);
         assert_eq!((second, renames), (Ok(Err(libc::EINTR)), 0));
         assert_eq!(first.join().unwrap(), Ok(()));
     });
@@ -2130,19 +2058,19 @@ fn a_filesystem_that_orders_a_nodes_requests_has_them_as_they_come() {
     let (node, file) = (entry.nodeid, opened.unwrap());
     // Two writes of the file, the first of which the filesystem takes its time over: the
     // second does not wait for it
-    counters.hold_writes.store(true, Ordering::SeqCst);
+    counters.hold(Held::Writes);
     std::thread::scope(|scope| {
         for offset in [0, 1] {
             scope.spawn(move || fuse.write_with(node, file, offset, b"x").unwrap());
         }
-        let held = || counters.held_writes.lock().len();
+        let held = || counters.held(Held::Writes);
         let started = Instant::now();
         while held() < 2 && started.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
         }
         let both_held = held() == 2;
-        counters.hold_writes.store(false, Ordering::SeqCst);
-        counters.answer_held_writes();
+        counters.hold_no_more(Held::Writes);
+        counters.answer_held(Held::Writes);
         assert!(both_held);
     });
     fuse.close_file(node, file).unwrap();
@@ -2338,14 +2266,13 @@ fn a_file_closed_without_waiting_is_released_once_its_flush_is_answered() {
     let mounted = mount();
     let fuse = &mounted.fuse;
     let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
-    let hold_flushes = &mounted.counters.hold_flushes;
-    hold_flushes.store(true, Ordering::SeqCst);
+    mounted.counters.hold(Held::Flushes);
     fuse.close_file_no_wait(entry.nodeid, opened.unwrap());
-    mounted.counters.wait_for_held_flushes(1);
+    mounted.counters.wait_for_held(Held::Flushes, 1);
     await_releases(fuse);
     assert_eq!(mounted.open_handles(), 1);
-    hold_flushes.store(false, Ordering::SeqCst);
-    mounted.counters.answer_held_flushes();
+    mounted.counters.hold_no_more(Held::Flushes);
+    mounted.counters.answer_held(Held::Flushes);
     await_releases(fuse);
     assert_eq!(mounted.open_handles(), 0);
     mounted.finish();
@@ -2360,12 +2287,12 @@ fn a_session_ends_once_the_files_left_open_are_flushed_and_released() {
     fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
     // Through a handle that is kept, to be closed as the connection is
     fuse.write(entry.nodeid, 0, b"hello").unwrap();
-    mounted.counters.hold_flushes.store(true, Ordering::SeqCst);
+    mounted.counters.hold(Held::Flushes);
     fuse.shutdown();
-    mounted.counters.wait_for_held_flushes(1);
+    mounted.counters.wait_for_held(Held::Flushes, 1);
     assert_eq!(mounted.open_handles(), 1);
     assert!(!mounted.counters.destroyed.load(Ordering::SeqCst));
-    mounted.counters.answer_held_flushes();
+    mounted.counters.answer_held(Held::Flushes);
     mounted.finish();
 }
 
@@ -2454,11 +2381,11 @@ fn a_handle_being_synced_before_its_release_is_still_found() {
     // The handle kept for a write goes idle, and is synced before it is released, which the
     // filesystem takes its time over
     fuse.write(entry.nodeid, 0, b"hello").unwrap();
-    counters.hold_fsyncs.store(true, Ordering::SeqCst);
+    counters.hold(Held::Fsyncs);
     std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let sweep = scope.spawn(|| fuse.release_idle(Duration::ZERO));
-        counters.wait_for_held_fsyncs(1);
+        counters.wait_for_held(Held::Fsyncs, 1);
         // A COMMIT that comes meanwhile finds the handle, which is where the filesystem may
         // hold what was written: it is answered only once the filesystem has synced through
         // it, after the first sync, as the file is locked meanwhile
@@ -2466,8 +2393,8 @@ fn a_handle_being_synced_before_its_release_is_still_found() {
         wait_until("the COMMIT waiting for the file's lock", || {
             fuse.lock_waiters() == 1 || commit.is_finished()
         });
-        counters.hold_fsyncs.store(false, Ordering::SeqCst);
-        counters.answer_held_fsyncs();
+        counters.hold_no_more(Held::Fsyncs);
+        counters.answer_held(Held::Fsyncs);
         assert_eq!(commit.join().unwrap(), Ok(true));
         assert_eq!(fsyncs(), 2);
         sweep.join().unwrap();
@@ -2494,10 +2421,10 @@ fn a_handle_whose_file_is_locked_is_released_in_a_later_round() {
     fuse.read(other.nodeid, 0, 1).unwrap();
     assert_eq!(mounted.open_handles(), 3);
     // A write through the open that the filesystem takes its time over, with the file locked
-    counters.hold_writes.store(true, Ordering::SeqCst);
+    counters.hold(Held::Writes);
     std::thread::scope(|scope| {
         let writing = scope.spawn(|| fuse.write_with(node, file, 5, b"world"));
-        counters.wait_for_held_writes(1);
+        counters.wait_for_held(Held::Writes, 1);
         // The handles going idle meanwhile are let go without waiting for it: but for the
         // file's, which is left to be synced
         let sweep = scope.spawn(|| fuse.release_idle(Duration::ZERO));
@@ -2506,8 +2433,8 @@ fn a_handle_whose_file_is_locked_is_released_in_a_later_round() {
             std::thread::yield_now();
         }
         let swept = (sweep.is_finished(), fsyncs());
-        counters.hold_writes.store(false, Ordering::SeqCst);
-        counters.answer_held_writes();
+        counters.hold_no_more(Held::Writes);
+        counters.answer_held(Held::Writes);
         assert_eq!(swept, (true, 0));
         assert_eq!(writing.join().unwrap(), Ok(()));
     });
@@ -2622,7 +2549,7 @@ fn a_listing_opened_as_its_directory_is_removed_is_not_kept() {
         counters.reuse_ids.store(true, Ordering::SeqCst);
         let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
         let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
-        counters.hold_opendirs.store(true, Ordering::SeqCst);
+        counters.hold(Held::Opendirs);
         let id = std::thread::scope(|scope| {
             let _answer = OnDrop(|| counters.let_held_go());
             let listed = scope.spawn(|| {
@@ -2631,21 +2558,23 @@ fn a_listing_opened_as_its_directory_is_removed_is_not_kept() {
                 listing.keep();
                 Ok(())
             });
-            counters.wait_for_held_opendirs(1);
-            counters.hold_opendirs.store(false, Ordering::SeqCst);
-            counters.hold_rmdirs.store(made_first, Ordering::SeqCst);
+            counters.wait_for_held(Held::Opendirs, 1);
+            counters.hold_no_more(Held::Opendirs);
+            if made_first {
+                counters.hold(Held::Rmdirs);
+            }
             let removed = scope.spawn(|| fuse.remove(ROOT, b"dir"));
             if made_first {
-                counters.wait_for_held_rmdirs(1);
-                counters.hold_rmdirs.store(false, Ordering::SeqCst);
+                counters.wait_for_held(Held::Rmdirs, 1);
+                counters.hold_no_more(Held::Rmdirs);
             } else {
                 wait_until("the removal answered", || removed.is_finished());
             }
             assert_eq!(fuse.mkdir(other, b"made", 0o755).unwrap().nodeid, dir);
             let mut new = fuse.listing(dir, 0).unwrap();
-            counters.answer_held_rmdirs();
+            counters.answer_held(Held::Rmdirs);
             assert_eq!(removed.join().unwrap(), Ok(()));
-            counters.answer_held_opendirs();
+            counters.answer_held(Held::Opendirs);
             assert_eq!(listed.join().unwrap(), Err(libc::ESTALE), "{made_first}");
             let read = new.read(0, |_| true).map(|(entries, _)| entries.len());
             assert_eq!(read, Ok(2), "{made_first}");
@@ -2665,15 +2594,15 @@ fn a_listing_opened_as_its_directory_is_removed_is_not_kept() {
 fn a_directory_found_before_its_making_is_answered_is_the_one_made() {
     let mounted = mount();
     let (fuse, counters) = (&mounted.fuse, &mounted.counters);
-    counters.hold_mkdirs.store(true, Ordering::SeqCst);
+    counters.hold(Held::Mkdirs);
     let (dir, id) = std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let making = scope.spawn(|| fuse.mkdir(ROOT, b"dir", 0o755));
-        counters.wait_for_held_mkdirs(1);
-        counters.hold_mkdirs.store(false, Ordering::SeqCst);
+        counters.wait_for_held(Held::Mkdirs, 1);
+        counters.hold_no_more(Held::Mkdirs);
         let dir = fuse.lookup(ROOT, b"dir").unwrap().nodeid;
         let mut listing = fuse.listing(dir, 0).unwrap();
-        counters.answer_held_mkdirs();
+        counters.answer_held(Held::Mkdirs);
         assert_eq!(making.join().unwrap().unwrap().nodeid, dir);
         let read = listing.read(0, |_| true).map(|(entries, _)| entries.len());
         assert_eq!(read, Ok(2));
@@ -2700,23 +2629,23 @@ fn a_directory_found_as_it_is_made_with_the_id_of_one_being_removed_is_not_remov
         let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
         let id = std::thread::scope(|scope| {
             let _answer = OnDrop(|| counters.let_held_go());
-            counters.hold_rmdirs.store(true, Ordering::SeqCst);
+            counters.hold(Held::Rmdirs);
             let removing = scope.spawn(|| fuse.remove(ROOT, b"dir"));
-            counters.wait_for_held_rmdirs(1);
-            counters.hold_rmdirs.store(false, Ordering::SeqCst);
-            counters.hold_mkdirs.store(true, Ordering::SeqCst);
+            counters.wait_for_held(Held::Rmdirs, 1);
+            counters.hold_no_more(Held::Rmdirs);
+            counters.hold(Held::Mkdirs);
             let making = scope.spawn(|| fuse.mkdir(other, b"made", 0o755));
-            counters.wait_for_held_mkdirs(1);
-            counters.hold_mkdirs.store(false, Ordering::SeqCst);
+            counters.wait_for_held(Held::Mkdirs, 1);
+            counters.hold_no_more(Held::Mkdirs);
             assert_eq!(fuse.lookup(other, b"made").unwrap().nodeid, dir);
             let mut listing = fuse.listing(dir, 0).unwrap();
             if made_first {
-                counters.answer_held_mkdirs();
+                counters.answer_held(Held::Mkdirs);
                 wait_until("the making answered", || making.is_finished());
             }
-            counters.answer_held_rmdirs();
+            counters.answer_held(Held::Rmdirs);
             assert_eq!(removing.join().unwrap(), Ok(()));
-            counters.answer_held_mkdirs();
+            counters.answer_held(Held::Mkdirs);
             assert_eq!(making.join().unwrap().unwrap().nodeid, dir);
             let read = listing.read(0, |_| true).map(|(entries, _)| entries.len());
             assert_eq!(read, Ok(2), "{made_first}");
@@ -2757,18 +2686,18 @@ fn a_directory_made_unseen_with_the_id_of_one_being_removed_is_found_by_the_next
             wait_until("the lookup waiting", || {
                 counters.gated.load(Ordering::SeqCst)
             });
-            counters.hold_rmdirs.store(true, Ordering::SeqCst);
+            counters.hold(Held::Rmdirs);
             let removing = scope.spawn(|| fuse.remove(ROOT, b"dir"));
-            counters.wait_for_held_rmdirs(1);
-            counters.hold_rmdirs.store(false, Ordering::SeqCst);
+            counters.wait_for_held(Held::Rmdirs, 1);
+            counters.hold_no_more(Held::Rmdirs);
             assert_eq!(mounted.make_unseen(other, b"made"), dir);
             if noted_first {
                 counters.gate_open.store(true, Ordering::SeqCst);
                 assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
-                counters.answer_held_rmdirs();
+                counters.answer_held(Held::Rmdirs);
                 assert_eq!(removing.join().unwrap(), Ok(()));
             } else {
-                counters.answer_held_rmdirs();
+                counters.answer_held(Held::Rmdirs);
                 assert_eq!(removing.join().unwrap(), Ok(()));
                 counters.gate_open.store(true, Ordering::SeqCst);
                 assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
@@ -2821,22 +2750,22 @@ fn a_directory_found_where_it_is_being_removed_from_stays_removed() {
                 counters.gated.load(Ordering::SeqCst)
             });
             assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
-            *counters.held_name.lock() = Some("dir".into());
+            counters.hold_lookup("dir");
             let finding = scope.spawn(|| fuse.lookup(b, b"dir"));
-            counters.wait_for_held_lookup();
-            counters.hold_rmdirs.store(true, Ordering::SeqCst);
+            counters.wait_for_held(Held::Lookup, 1);
+            counters.hold(Held::Rmdirs);
             counters.gate_open.store(true, Ordering::SeqCst);
-            counters.wait_for_held_rmdirs(1);
-            counters.hold_rmdirs.store(false, Ordering::SeqCst);
+            counters.wait_for_held(Held::Rmdirs, 1);
+            counters.hold_no_more(Held::Rmdirs);
             if noted_first {
-                counters.answer_held_lookup();
+                counters.answer_held(Held::Lookup);
                 assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
-                counters.answer_held_rmdirs();
+                counters.answer_held(Held::Rmdirs);
                 assert_eq!(removing.join().unwrap(), Ok(()));
             } else {
-                counters.answer_held_rmdirs();
+                counters.answer_held(Held::Rmdirs);
                 assert_eq!(removing.join().unwrap(), Ok(()));
-                counters.answer_held_lookup();
+                counters.answer_held(Held::Lookup);
                 assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
             }
         });
@@ -2858,13 +2787,13 @@ fn a_directory_found_where_one_was_removed_with_its_id_is_new_whatever_is_noted_
     let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
     fuse.remove(ROOT, b"dir").unwrap();
     assert_eq!(mounted.make_unseen(ROOT, b"dir"), dir);
-    *counters.held_name.lock() = Some("dir".into());
+    counters.hold_lookup("dir");
     std::thread::scope(|scope| {
         let _answer = OnDrop(|| counters.let_held_go());
         let found = scope.spawn(|| fuse.lookup(ROOT, b"dir"));
-        counters.wait_for_held_lookup();
+        counters.wait_for_held(Held::Lookup, 1);
         assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
-        counters.answer_held_lookup();
+        counters.answer_held(Held::Lookup);
         assert_eq!(found.join().unwrap().unwrap().nodeid, dir);
     });
     fuse.mkdir(dir, b"x", 0o755).unwrap();
@@ -2895,9 +2824,9 @@ fn a_removed_directorys_id_is_where_it_was_found_last_whatever_is_noted_first() 
         assert_eq!(mounted.make_unseen(a, b"new"), dir, "{case}");
         std::thread::scope(|scope| {
             let _answer = OnDrop(|| counters.let_held_go());
-            *counters.held_name.lock() = Some("new".into());
+            counters.hold_lookup("new");
             let before = scope.spawn(|| fuse.lookup(a, b"new"));
-            counters.wait_for_held_lookup();
+            counters.wait_for_held(Held::Lookup, 1);
             mounted.rename_unseen(a, b"new", b);
             *counters.gated_name.lock() = Some("new".into());
             let after = scope.spawn(|| fuse.lookup(b, b"new"));
@@ -2905,14 +2834,14 @@ fn a_removed_directorys_id_is_where_it_was_found_last_whatever_is_noted_first() 
                 counters.gated.load(Ordering::SeqCst)
             });
             if before_first {
-                counters.answer_held_lookup();
+                counters.answer_held(Held::Lookup);
                 assert_eq!(before.join().unwrap().unwrap().nodeid, dir, "{case}");
                 counters.gate_open.store(true, Ordering::SeqCst);
                 assert_eq!(after.join().unwrap().unwrap().nodeid, dir, "{case}");
             } else {
                 counters.gate_open.store(true, Ordering::SeqCst);
                 assert_eq!(after.join().unwrap().unwrap().nodeid, dir, "{case}");
-                counters.answer_held_lookup();
+                counters.answer_held(Held::Lookup);
                 assert_eq!(before.join().unwrap().unwrap().nodeid, dir, "{case}");
             }
         });
@@ -2994,11 +2923,11 @@ fn listings_are_released_at_shutdown_but_not_under_their_reads() {
     let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
     let mut listing = fuse.listing(dir, 0).unwrap();
     listing.read(0, |_| true).unwrap();
-    counters.hold_readdirs.store(true, Ordering::SeqCst);
+    counters.hold(Held::Readdirs);
     std::thread::scope(|scope| {
         let _let_go = OnDrop(|| counters.let_held_go());
         let reading = scope.spawn(|| fuse.listing(ROOT, 0)?.read(0, |_| true).map(drop));
-        counters.wait_for_held_readdirs(1);
+        counters.wait_for_held(Held::Readdirs, 1);
         fuse.close_listings();
         await_releases(fuse);
         assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 1);
