@@ -247,7 +247,8 @@ one already begun finishes.
 
 No more than 16 requests run at once, those that wait for another among them. Should the filesystem
 hold up that many, or one that the others wait for, the mount stalls until it answers, or until the
-client gives up on those waiting.
+client gives up on those waiting. A request that the client sends again while the filesystem holds
+it takes one more of the 16 until it is answered, however often it is sent.
 
 The client can still renew its lease meanwhile, which is answered apart, so that it does not take
 the server for gone. But the client may have 32 requests outstanding, and can renew only while it

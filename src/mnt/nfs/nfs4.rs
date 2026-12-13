@@ -238,7 +238,8 @@ pub(crate) struct Nfs4 {
     /// The export's name under the pseudo-root
     export: Vec<u8>,
     state: Mutex<State>,
-    /// Told when a slot's request is answered, or given up on for another
+    /// Told when a slot's request is answered, or given up on for another, and when another
+    /// is read for a slot whose request a retransmission waits for
     slot_changed: Condvar,
     /// `READDIR_BUDGET` and `READDIR_LIMIT`, but in tests, which set their own
     readdir_budget: Duration,

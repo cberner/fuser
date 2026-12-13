@@ -72,7 +72,10 @@ const OUT_OF_ORDER: u64 = u64::MAX;
 ///   told then (see `Fuse::give_up`), rather than once a thread takes that one up, as every
 ///   thread may be held up meanwhile.
 /// - Under the same sequence id, a request may be a retransmission, which only SEQUENCE knows:
-///   one that is not tells the request it replaces once a thread takes it up.
+///   one that is not tells the request it replaces once a thread takes it up. One that is waits
+///   for that request to be answered, until another is read for the slot in its turn: it is
+///   then refused like any read before the last, so that a request sent again and again holds
+///   one thread besides its own, and not one each time.
 ///
 /// This gives up three things the protocol promises, none of which that client counts on:
 /// - A request given up on may still be running when the next one runs, and its reply is not
@@ -129,6 +132,11 @@ impl Slot {
         };
         let is_latest = place == self.reads || sequence == self.read_sequence;
         (place != OUT_OF_ORDER && place > self.place && is_latest).then_some(place)
+    }
+
+    /// Whether a request was read for the slot after the one placed at `place`
+    fn read_since(&self, place: u64) -> bool {
+        place != UNPLACED && self.reads > place
     }
 }
 
@@ -297,7 +305,9 @@ impl Nfs4 {
     /// A retransmission waits for as long as the request it repeats takes, rather than be
     /// told to ask again with NFS4ERR_DELAY, as the protocol would have it: the macOS client
     /// does not ask again in a session, but fails the call with EBADRPC. The wait ends with
-    /// the request, which the connection's end fails, or once another takes the slot
+    /// the request, which the connection's end fails, or once another request is read for the
+    /// slot, which is what its client then waits for: so a request that is sent again and
+    /// again does not keep a thread, and the connection it came over, for each time
     pub(super) fn sequence(
         &self,
         args: &mut Reader<'_>,
@@ -333,8 +343,11 @@ impl Nfs4 {
             let is_last = sequence == slot.sequence && slot.used;
             if is_last && digest == slot.digest {
                 // A retransmission, which waits for the request to be answered: its reply
-                // is then kept for it
+                // is then kept for it. Not once its client has sent another for the slot
                 if slot.busy {
+                    if slot.read_since(context.place) {
+                        return Err(NFS4ERR_SEQ_MISORDERED.into());
+                    }
                     slot.retransmitted = true;
                     self.slot_changed.wait(&mut state);
                     waited = true;
@@ -399,8 +412,9 @@ impl Nfs4 {
     /// connection drops should they still wait for a thread in the queue it joins (see
     /// `MAX_SLOTS`). It runs on the thread reading the connection, so it hashes nothing, and
     /// holds `state` as briefly as others do. The request the slot is busy with, should the
-    /// client have given it up for this one, is told so here: no thread may be free to take
-    /// this one up, which is read all the same
+    /// client have given it up for this one, is told so here, and so is a retransmission that
+    /// waits for that request: no thread may be free to take this one up, which is read all
+    /// the same
     pub(super) fn place_request(&self, request: &[u8]) -> (u64, Option<CallKey>) {
         // The tag, the minor version and the number of operations, the first of which is to
         // be SEQUENCE
@@ -434,6 +448,9 @@ impl Nfs4 {
             if let Some(call) = &slot.call {
                 self.fuse.give_up(call);
             }
+        }
+        if slot.busy && slot.retransmitted {
+            self.slot_changed.notify_all();
         }
         (place, Some((args.session, args.slot)))
     }
