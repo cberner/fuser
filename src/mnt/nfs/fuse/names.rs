@@ -7,6 +7,7 @@ use super::FuseResult;
 use super::S_IFDIR;
 use super::S_IFLNK;
 use super::S_IFMT;
+use super::S_ISVTX;
 use super::check_entry;
 use super::decode;
 use super::nodes::Answer;
@@ -41,7 +42,7 @@ impl Fuse {
             Some(_) => Answer::Made { dir },
         };
         self.note_node(entry.nodeid, &entry.attr, answer);
-        self.track_attr(entry.nodeid, &entry.attr);
+        self.track_attr(entry.nodeid, &entry.attr, sent);
         Ok(entry)
     }
 
@@ -71,16 +72,21 @@ impl Fuse {
     /// Whether the caller may remove or rename the entry of `dir` whose attributes are
     /// `entry`. In a directory with the sticky bit only root may, the directory's owner and
     /// the entry's. The kernel checks so before it asks the filesystem, which may count on
-    /// it. The directory must be locked, for the entry to stay the one checked
+    /// it. The directory must be locked, for the entry to stay the one checked. Only a
+    /// directory seen with the bit is asked whether it has it, and whose it is: see
+    /// `track_attr`
     fn check_sticky(&self, dir: u64, entry: &fuse_attr) -> FuseResult<()> {
-        let Some(dir_owner) = self.0.sticky.lock().get(&dir).copied() else {
-            return Ok(());
-        };
         let uid = self.caller().uid;
-        if uid == 0 || uid == dir_owner || uid == entry.uid {
-            Ok(())
-        } else {
+        if uid == 0 || uid == entry.uid || !self.0.special_modes.lock().contains_key(&dir) {
+            return Ok(());
+        }
+        // Asked anew, as what was seen may have changed since
+        let attr = self.getattr(dir)?;
+        let sticky = attr.mode & S_IFMT == S_IFDIR && attr.mode & S_ISVTX != 0;
+        if sticky && uid != attr.uid {
             Err(libc::EPERM)
+        } else {
+            Ok(())
         }
     }
 
