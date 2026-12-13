@@ -225,6 +225,9 @@ pub(crate) struct Counters {
     /// `answer_held_rmdirs`
     pub(crate) hold_rmdirs: AtomicBool,
     pub(crate) held_rmdirs: Mutex<Vec<ReplyEmpty>>,
+    /// Whether directories made are left unanswered likewise, until `answer_held_mkdirs`
+    pub(crate) hold_mkdirs: AtomicBool,
+    pub(crate) held_mkdirs: Mutex<Vec<(ReplyEntry, FileAttr)>>,
     /// Whether a flush takes a while, as one with data to write out does
     pub(crate) slow_flushes: AtomicBool,
     /// Each file handle that a flush was done with, and with `true` each one released
@@ -315,6 +318,22 @@ impl Counters {
         }
     }
 
+    /// Waits for `count` directories made to be held, failing should they not be within 10
+    /// seconds
+    pub(crate) fn wait_for_held_mkdirs(&self, count: usize) {
+        wait_until("directories made held", || {
+            self.held_mkdirs.lock().len() >= count
+        });
+    }
+
+    /// Answers the directories made that are held so far
+    pub(crate) fn answer_held_mkdirs(&self) {
+        let held = std::mem::take(&mut *self.held_mkdirs.lock());
+        for (reply, attr) in held {
+            reply.entry(&TTL, &attr, Generation(0));
+        }
+    }
+
     /// Holds nothing more, lets the gated lookup on, and answers what is held: as a test that
     /// holds requests ends, however it does, so that the threads that wait for them end too.
     /// What is to be held is cleared before what is held is answered, and the filesystem reads
@@ -330,6 +349,7 @@ impl Counters {
         self.hold_fsyncs.store(false, Ordering::SeqCst);
         self.hold_readdirs.store(false, Ordering::SeqCst);
         self.hold_rmdirs.store(false, Ordering::SeqCst);
+        self.hold_mkdirs.store(false, Ordering::SeqCst);
         self.hold_opendirs.store(false, Ordering::SeqCst);
         let lookup = self.held_lookup.lock().take();
         if let Some((reply, found)) = lookup {
@@ -345,6 +365,7 @@ impl Counters {
         self.answer_held_fsyncs();
         self.answer_held_readdirs();
         self.answer_held_rmdirs();
+        self.answer_held_mkdirs();
         self.answer_held_opendirs();
     }
 
@@ -768,7 +789,16 @@ impl Filesystem for MemFs {
         reply: ReplyEntry,
     ) {
         match self.add(parent.0, name, FileType::Directory, (mode & 0o7777) as u16) {
-            Ok(attr) => reply.entry(&TTL, &self.entry_attr(attr), Generation(0)),
+            Ok(attr) => {
+                let attr = self.entry_attr(attr);
+                // Read with those held locked, for `Counters::let_held_go`
+                let mut held = self.counters.held_mkdirs.lock();
+                if self.counters.hold_mkdirs.load(Ordering::SeqCst) {
+                    return held.push((reply, attr));
+                }
+                drop(held);
+                reply.entry(&TTL, &attr, Generation(0));
+            }
             Err(errno) => reply.error(errno),
         }
     }
@@ -2629,13 +2659,86 @@ fn a_listing_opened_as_its_directory_is_removed_is_not_kept() {
     }
 }
 
-/// A LOOKUP sent before an RMDIR, once the directory's parent was locked for it, that the
-/// filesystem answers after it, with the id given to a new directory elsewhere, finds the new one,
-/// whether noted before the removal is or after, whatever was answered of the removed one
-/// meanwhile: the LOOKUP waits in the filesystem
+/// A directory that a LOOKUP finds before the MKDIR that made it is answered is the one made: a
+/// listing of it opened meanwhile reads on once the MKDIR is answered, and is kept
+#[test]
+fn a_directory_found_before_its_making_is_answered_is_the_one_made() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    counters.hold_mkdirs.store(true, Ordering::SeqCst);
+    let (dir, id) = std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let making = scope.spawn(|| fuse.mkdir(ROOT, b"dir", 0o755));
+        counters.wait_for_held_mkdirs(1);
+        counters.hold_mkdirs.store(false, Ordering::SeqCst);
+        let dir = fuse.lookup(ROOT, b"dir").unwrap().nodeid;
+        let mut listing = fuse.listing(dir, 0).unwrap();
+        counters.answer_held_mkdirs();
+        assert_eq!(making.join().unwrap().unwrap().nodeid, dir);
+        let read = listing.read(0, |_| true).map(|(entries, _)| entries.len());
+        assert_eq!(read, Ok(2));
+        listing.keep();
+        (dir, listing.id)
+    });
+    assert_eq!(fuse.listing(dir, id).unwrap().id, id);
+    assert_eq!(fuse.parent(dir), Ok(ROOT));
+    await_releases(fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    mounted.finish();
+}
+
+/// A directory made with the id of one being removed, and found by a LOOKUP before either
+/// request is answered, is not the one removed, whichever is answered first: a listing of it
+/// opened meanwhile reads on, and is kept
+#[test]
+fn a_directory_found_as_it_is_made_with_the_id_of_one_being_removed_is_not_removed() {
+    for made_first in [true, false] {
+        let mounted = mount();
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        counters.reuse_ids.store(true, Ordering::SeqCst);
+        let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
+        let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+        let id = std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            counters.hold_rmdirs.store(true, Ordering::SeqCst);
+            let removing = scope.spawn(|| fuse.remove(ROOT, b"dir"));
+            counters.wait_for_held_rmdirs(1);
+            counters.hold_rmdirs.store(false, Ordering::SeqCst);
+            counters.hold_mkdirs.store(true, Ordering::SeqCst);
+            let making = scope.spawn(|| fuse.mkdir(other, b"made", 0o755));
+            counters.wait_for_held_mkdirs(1);
+            counters.hold_mkdirs.store(false, Ordering::SeqCst);
+            assert_eq!(fuse.lookup(other, b"made").unwrap().nodeid, dir);
+            let mut listing = fuse.listing(dir, 0).unwrap();
+            if made_first {
+                counters.answer_held_mkdirs();
+                wait_until("the making answered", || making.is_finished());
+            }
+            counters.answer_held_rmdirs();
+            assert_eq!(removing.join().unwrap(), Ok(()));
+            counters.answer_held_mkdirs();
+            assert_eq!(making.join().unwrap().unwrap().nodeid, dir);
+            let read = listing.read(0, |_| true).map(|(entries, _)| entries.len());
+            assert_eq!(read, Ok(2), "{made_first}");
+            listing.keep();
+            listing.id
+        });
+        assert_eq!(fuse.listing(dir, id).unwrap().id, id, "{made_first}");
+        assert_eq!(fuse.parent(dir), Ok(other), "{made_first}");
+        await_releases(fuse);
+        assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0, "{made_first}");
+        mounted.finish();
+    }
+}
+
+/// A directory that the filesystem makes itself, with the id of one being removed, and that only a
+/// LOOKUP sent before the removal was answered finds, is taken for the removed one, whether that
+/// answer is noted before the removal is or after: until a LOOKUP sent since finds it. One that a
+/// request makes is new whatever the order: see
+/// `a_listing_opened_as_its_directory_is_removed_is_not_kept`
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn a_node_found_elsewhere_by_a_lookup_sent_before_a_removal_with_its_id_is_the_new_one() {
+fn a_directory_made_unseen_with_the_id_of_one_being_removed_is_found_by_the_next_lookup() {
     for noted_first in [true, false] {
         // One thread waits with the LOOKUP while the other answers the rest
         let config = Config {
@@ -2649,19 +2752,13 @@ fn a_node_found_elsewhere_by_a_lookup_sent_before_a_removal_with_its_id_is_the_n
         let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
         std::thread::scope(|scope| {
             let _answer = OnDrop(|| counters.let_held_go());
-            // The removal's own lookup is held, so that the LOOKUP is sent after it
-            *counters.held_name.lock() = Some("dir".into());
-            let removing = scope.spawn(|| fuse.remove(ROOT, b"dir"));
-            counters.wait_for_held_lookup();
             *counters.gated_name.lock() = Some("made".into());
             let finding = scope.spawn(|| fuse.lookup(other, b"made"));
             wait_until("the lookup waiting", || {
                 counters.gated.load(Ordering::SeqCst)
             });
-            // Noted before the removal's own lookup, which is then not taken
-            assert_eq!(fuse.getattr(dir).unwrap().mode & S_IFMT, S_IFDIR);
             counters.hold_rmdirs.store(true, Ordering::SeqCst);
-            counters.answer_held_lookup();
+            let removing = scope.spawn(|| fuse.remove(ROOT, b"dir"));
             counters.wait_for_held_rmdirs(1);
             counters.hold_rmdirs.store(false, Ordering::SeqCst);
             assert_eq!(mounted.make_unseen(other, b"made"), dir);
@@ -2677,10 +2774,14 @@ fn a_node_found_elsewhere_by_a_lookup_sent_before_a_removal_with_its_id_is_the_n
                 assert_eq!(finding.join().unwrap().unwrap().nodeid, dir);
             }
         });
-        let listed = fuse
-            .read_dir(dir, 0, |_| true)
-            .map(|(entries, _)| entries.len());
-        assert_eq!(listed, Ok(2), "{noted_first}");
+        let listed = || {
+            let listed = fuse.read_dir(dir, 0, |_| true);
+            listed.map(|(entries, _)| entries.len())
+        };
+        assert_eq!(listed(), Err(libc::ESTALE), "{noted_first}");
+        assert_eq!(fuse.parent(dir), Ok(ROOT), "{noted_first}");
+        assert_eq!(fuse.lookup(other, b"made").unwrap().nodeid, dir);
+        assert_eq!(listed(), Ok(2), "{noted_first}");
         let looked = fuse.lookup(dir, b"nothing").map(drop);
         assert_eq!(looked, Err(libc::ENOENT), "{noted_first}");
         assert_eq!(fuse.parent(dir), Ok(other), "{noted_first}");
