@@ -188,9 +188,10 @@ impl Session {
 pub(super) struct TakenSlot {
     session: [u8; 16],
     slot: u32,
-    /// The request's, which tell whether the slot is still its own once it is answered
-    sequence: u32,
-    digest: u64,
+    /// The request's place among those read for the slot, which tells whether the slot is
+    /// still its own once it is answered. Its sequence id and what it carries would not: a
+    /// client may send the same request anew, once another had the slot
+    place: u64,
     /// The client asked for the reply to be kept
     cache_reply: bool,
     max_response: usize,
@@ -325,15 +326,7 @@ impl Nfs4 {
             let highest_slot = session.slots.len() as u32 - 1;
             // Whoever names a session is its client, whatever comes of the request
             context.clientid = Some(session.clientid);
-            let taken = TakenSlot {
-                session: id,
-                slot: slotid,
-                sequence,
-                digest,
-                cache_reply,
-                max_response: session.max_response,
-                max_cached: session.max_cached,
-            };
+            let (max_response, max_cached) = (session.max_response, session.max_cached);
             // A SEQUENCE that fails leaves its slot as it was: so before the slot is touched,
             // the session is known to take the request
             let slot = session.slot(&args, count, context.reply_overhead)?;
@@ -374,7 +367,14 @@ impl Nfs4 {
                     reads: slot.reads,
                     read_sequence: slot.read_sequence,
                 };
-                context.slot = Some(taken);
+                context.slot = Some(TakenSlot {
+                    session: id,
+                    slot: slotid,
+                    place,
+                    cache_reply,
+                    max_response,
+                    max_cached,
+                });
                 self.slot_changed.notify_all();
             } else {
                 return Err(NFS4ERR_SEQ_MISORDERED.into());
@@ -449,7 +449,7 @@ impl Nfs4 {
             .get_mut(&taken.session)
             .and_then(|session| session.slots.get_mut(taken.slot as usize));
         let given_up = match slot {
-            Some(slot) if slot.sequence == taken.sequence && slot.digest == taken.digest => {
+            Some(slot) if slot.place == taken.place => {
                 let should_cache = |reply: &&[u8]| {
                     let cacheable = taken.cache_reply || reply.len() <= SMALL_REPLY;
                     slot.retransmitted || (cacheable && reply.len() <= taken.max_cached)
