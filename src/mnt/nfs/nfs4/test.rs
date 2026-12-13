@@ -169,10 +169,18 @@ fn start_with_acl(read_only: bool, acl: SessionACL) -> Harness {
     start_with(InitFlags::empty(), read_only, acl)
 }
 
+/// A server for the filesystem mounted, whose READDIRs read all that fits in their reply,
+/// however slowly the tests run
+fn server(mounted: &TestMount, read_only: bool) -> Nfs4 {
+    let mut nfs = Nfs4::new(mounted.fuse.clone(), read_only, "export");
+    nfs.readdir_budget = Duration::from_secs(10);
+    nfs
+}
+
 /// A server for a session whose filesystem asks INIT for `capabilities`
 fn start_with(capabilities: InitFlags, read_only: bool, acl: SessionACL) -> Harness {
     let mounted = mount_with(capabilities, acl);
-    let nfs = Arc::new(Nfs4::new(mounted.fuse.clone(), read_only, "export"));
+    let nfs = Arc::new(server(&mounted, read_only));
     Harness {
         fuse: mounted.fuse.clone(),
         counters: mounted.counters.clone(),
@@ -2339,6 +2347,9 @@ fn a_node_is_made_though_an_attribute_asked_for_cannot_be_set() {
 #[test]
 fn a_listing_without_end_of_what_is_not_listed_fails() {
     let mut harness = start(false);
+    // Not for the seconds that a server gives such a listing
+    let nfs = Arc::get_mut(&mut harness.nfs).expect("the server not shared yet");
+    nfs.readdir_limit = Duration::from_millis(10);
     harness.start_session();
     // A filesystem gone wrong: every entry is ".", at offsets that go on and on
     harness
@@ -3099,7 +3110,7 @@ fn a_request_given_up_on_before_it_ran_is_not_run() {
 /// own, priority ones apart. Returns where the socket is, what stops the server, and its thread
 fn serve(harness: &mut Harness) -> (SocketDir, rpc::StopHandle, JoinHandle<()>) {
     let socket_dir = SocketDir::create().unwrap();
-    let nfs = Nfs4::new(harness.fuse.clone(), false, "export");
+    let nfs = server(&harness.mounted, false);
     let server = rpc::Server::bind(nfs, socket_dir.socket()).unwrap();
     harness.nfs = server.program();
     let stop = server.stop_handle();
