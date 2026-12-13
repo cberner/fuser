@@ -2837,6 +2837,25 @@ fn an_open_whose_client_went_meanwhile_is_not_made() {
 }
 
 #[test]
+fn an_invalidation_survives_rollover_before_the_next_getattr() {
+    let mut harness = start(false);
+    harness.start_session();
+    let file = harness.make_file("file", 0o600);
+    let before = harness.attrs(&file, &[FATTR4_CHANGE]);
+    {
+        let mut state = harness.nfs.state.lock();
+        for id in 100..100 + super::state::CACHE_DROPS_MAX as u64 - 1 {
+            state.drop_cached_data(id);
+        }
+    }
+    let notifier = harness.mounted.background.notifier();
+    notifier.inval_inode(INodeNo(node_of(&file)), 0, -1).unwrap();
+    notifier.inval_inode(INodeNo(100_000), 0, -1).unwrap();
+    assert_ne!(harness.attrs(&file, &[FATTR4_CHANGE]), before);
+    harness.finish();
+}
+
+#[test]
 fn notifications_have_clients_drop_what_they_invalidate() {
     let mut harness = start(false);
     harness.start_session();
