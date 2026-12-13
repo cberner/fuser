@@ -31,17 +31,16 @@ impl Fuse {
         args: &[&[u8]],
     ) -> FuseResult<fuse_entry_out> {
         let links = matches!(opcode, fuse_opcode::FUSE_LINK);
-        let _observation = self.observe();
-        let (sent, reply) = self.call_numbered(opcode, dir, args)?;
+        let (observation, reply) = self.observe(opcode, dir, args)?;
         let entry: fuse_entry_out = decode(&reply)?;
         check_entry(&entry, made.is_none())?;
         let answer = match made {
-            None => Answer::Found { dir, sent },
+            None => Answer::Found { dir },
             Some(file_type) if entry.attr.mode & S_IFMT != file_type => return Err(libc::EIO),
-            Some(_) if links => Answer::Found { dir, sent },
-            Some(_) => Answer::Made { dir, sent },
+            Some(_) if links => Answer::Found { dir },
+            Some(_) => Answer::Made { dir },
         };
-        self.note_node(entry.nodeid, &entry.attr, answer);
+        observation.record(entry.nodeid, &entry.attr, answer);
         Ok(entry)
     }
 
@@ -246,8 +245,7 @@ impl Fuse {
                 self.call(fuse_opcode::FUSE_RENAME, from_dir, &args)
             })?;
             if let Some(moved_dir) = moved_dir {
-                let moved = Answer::Moved { dir: to_dir };
-                self.note_node(moved_dir, &source.attr, moved);
+                self.note_moved(moved_dir, to_dir);
             }
             return Ok(());
         }

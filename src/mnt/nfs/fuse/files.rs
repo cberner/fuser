@@ -76,8 +76,7 @@ impl Fuse {
         // `mknod`, which may follow, locks the directory itself
         let created = self.lock_dir(dir).and_then(|_lock| {
             let args = [arg.as_bytes(), name, b"\0"];
-            let _observation = self.observe();
-            let (sent, reply) = self.call_numbered(fuse_opcode::FUSE_CREATE, dir, &args)?;
+            let (observation, reply) = self.observe(fuse_opcode::FUSE_CREATE, dir, &args)?;
             let entry: fuse_entry_out = decode(&reply)?;
             let open: fuse_open_out =
                 decode(reply.get(size_of::<fuse_entry_out>()..).unwrap_or_default())?;
@@ -89,7 +88,7 @@ impl Fuse {
                 self.release_file(entry.nodeid, opened);
                 return Err(libc::EIO);
             }
-            self.note_node(entry.nodeid, &entry.attr, Answer::Made { dir, sent });
+            observation.record(entry.nodeid, &entry.attr, Answer::Made { dir });
             Ok((entry, Some(opened)))
         });
         match created {

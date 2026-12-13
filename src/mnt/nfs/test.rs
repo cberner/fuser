@@ -350,6 +350,8 @@ pub(crate) enum Held {
     Opendirs,
     Rmdirs,
     Mkdirs,
+    Creates,
+    Setattrs,
     /// The lookup of the name given to `Counters::hold_lookup`
     Lookup,
     /// The getattr of the node given to `Counters::hold_getattr`
@@ -729,7 +731,9 @@ impl Filesystem for MemFs {
         if let Some(mtime) = mtime {
             node.attr.mtime = time(mtime);
         }
-        reply.attr(&TTL, &node.attr);
+        let attr = node.attr;
+        self.counters
+            .answer(Held::Setattrs, reply, move |reply| reply.attr(&TTL, &attr));
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -1102,16 +1106,14 @@ impl Filesystem for MemFs {
         match self.add(parent.0, name, FileType::RegularFile, perm) {
             Ok(attr) => {
                 self.counters.open.fetch_add(1, Ordering::SeqCst);
-                reply.created(
-                    &TTL,
-                    &self.entry_attr(attr),
-                    Generation(0),
-                    FileHandle(attr.ino.0),
-                    open_flags(
-                        name.as_bytes().starts_with(b"direct"),
-                        name.as_bytes().starts_with(b"cached"),
-                    ),
+                let entry = self.entry_attr(attr);
+                let flags = open_flags(
+                    name.as_bytes().starts_with(b"direct"),
+                    name.as_bytes().starts_with(b"cached"),
                 );
+                self.counters.answer(Held::Creates, reply, move |reply| {
+                    reply.created(&TTL, &entry, Generation(0), FileHandle(attr.ino.0), flags);
+                });
             }
             Err(errno) => reply.error(errno),
         }
@@ -1611,6 +1613,69 @@ fn stale_attributes_cannot_clear_the_sticky_bit() {
     };
     assert_eq!(fuse.as_caller(other).remove(dir, b"file"), Err(libc::EPERM));
     mounted.finish();
+}
+
+/// A LOOKUP finds a new node before the request that created it replies.
+/// A subsequent chmod may finish on either side of that reply.
+#[test]
+fn a_change_of_mode_survives_an_overlapping_creation() {
+    for (directory, made_first) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mounted = mount_with(InitFlags::empty(), SessionACL::All);
+        let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+        let kind = if directory {
+            Held::Mkdirs
+        } else {
+            Held::Creates
+        };
+        let (node, file) = std::thread::scope(|scope| {
+            let _answer = OnDrop(|| counters.let_held_go());
+            counters.hold(kind);
+            let making = scope.spawn(|| {
+                if directory {
+                    fuse.mkdir(ROOT, b"new", 0o777).map(|entry| (entry, None))
+                } else {
+                    fuse.create_open(ROOT, b"new", 0o755, true)
+                }
+            });
+            counters.wait_for_held(kind, 1);
+            let node = fuse.lookup(ROOT, b"new").unwrap().nodeid;
+            let mut arg = fuse_setattr_in::new_zeroed();
+            arg.valid = FattrFlags::FATTR_MODE.bits();
+            arg.mode = if directory { 0o1777 } else { 0o6755 };
+            counters.hold(Held::Setattrs);
+            let setting = scope.spawn(move || fuse.setattr(node, arg));
+            counters.wait_for_held(Held::Setattrs, 1);
+            if !made_first {
+                counters.answer_held(Held::Setattrs);
+                wait_until("chmod answered", || setting.is_finished());
+            }
+            counters.answer_held(kind);
+            let (entry, file) = making.join().unwrap().unwrap();
+            assert_eq!(entry.nodeid, node);
+            counters.answer_held(Held::Setattrs);
+            setting.join().unwrap().unwrap();
+            (node, file)
+        });
+        if directory {
+            fuse.mknod(node, b"entry", S_IFREG | 0o644, 0).unwrap();
+            let other = Caller {
+                uid: if test_user().uid == 1234 { 1235 } else { 1234 },
+                gid: test_user().gid,
+            };
+            assert_eq!(
+                fuse.as_caller(other).remove(node, b"entry"),
+                Err(libc::EPERM)
+            );
+        } else {
+            let file = file.unwrap();
+            fuse.as_caller(non_root_user())
+                .write_with(node, file, 0, b"x")
+                .unwrap();
+            assert_eq!(fuse.getattr(node).unwrap().mode & 0o7777, 0o755);
+            fuse.close_file(node, file).unwrap();
+        }
+        mounted.finish();
+    }
 }
 
 #[test]

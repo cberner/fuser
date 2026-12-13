@@ -13,6 +13,7 @@ use super::S_ISGID;
 use super::S_ISUID;
 use super::S_ISVTX;
 use crate::ll::fuse_abi::fuse_attr;
+use crate::ll::fuse_abi::fuse_opcode;
 
 #[derive(Debug, Default)]
 pub(super) struct Nodes {
@@ -28,13 +29,21 @@ pub(super) struct Nodes {
 struct KnownNode {
     file_type: u32,
     dir: Option<u64>,
-    /// The request up to which observations are superseded.
-    sent: u64,
-    privileged: bool,
-    sticky_owner: Option<u32>,
+    /// Requests through this number cannot change the node's identity or parent.
+    identity_sent: u64,
+    permissions: Permissions,
     lifetime: Lifetime,
     /// A listing belongs to this generation even if its node ID is reused.
     removals: u64,
+}
+
+/// A namespace mutation can supersede a lookup without superseding a chmod.
+/// Use the request that actually supplied the mode, including for the root.
+#[derive(Debug, Clone, Copy)]
+struct Permissions {
+    sent: u64,
+    privileged: bool,
+    sticky_owner: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,13 +65,32 @@ impl KnownNode {
     }
 
     fn temporary(self) -> bool {
-        self.file_type == S_IFREG && !self.privileged && self.removals == 0
+        self.file_type == S_IFREG && !self.permissions.privileged && self.removals == 0
+    }
+}
+
+impl Nodes {
+    /// Called with the observation still registered. With only that request
+    /// outstanding, no late answer can undo the default plain-file state.
+    fn record(&mut self, id: u64, node: KnownNode) {
+        if let Some(old) = self.known.get(&id).filter(|old| old.temporary()) {
+            self.temporary.remove(&(old.identity_sent, id));
+        }
+        if node.temporary() {
+            if self.observing.len() == 1 {
+                self.known.remove(&id);
+                return;
+            }
+            self.temporary.insert((node.identity_sent, id));
+        }
+        self.known.insert(id, node);
     }
 }
 
 pub(super) struct Observation<'a> {
     fuse: &'a Fuse,
     before: u64,
+    sent: u64,
 }
 
 impl Drop for Observation<'_> {
@@ -74,6 +102,8 @@ impl Drop for Observation<'_> {
             .position(|&id| id == self.before)
             .unwrap();
         nodes.observing.swap_remove(index);
+        // Each remaining observation was registered before submission, so
+        // none can still deliver a reply numbered at or before this point.
         let oldest = nodes.observing.iter().copied().min().unwrap_or(u64::MAX);
         while let Some(&(sent, id)) = nodes.temporary.first() {
             if sent > oldest {
@@ -87,30 +117,41 @@ impl Drop for Observation<'_> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Answer {
-    Attributes {
-        sent: u64,
-    },
-    Found {
-        dir: u64,
-        sent: u64,
-    },
-    Made {
-        dir: u64,
-        sent: u64,
-    },
-    /// RENAME returns no attributes. Its source was looked up before the move.
-    Moved {
-        dir: u64,
-    },
+    Attributes,
+    Found { dir: u64 },
+    Made { dir: u64 },
+}
+
+impl Observation<'_> {
+    pub(super) fn record(self, nodeid: u64, attr: &fuse_attr, answer: Answer) {
+        self.fuse.note_node(nodeid, attr, answer, self.sent);
+    }
 }
 
 impl Fuse {
     /// Register before submission, including for LOOKUP where the ID is unknown.
-    pub(super) fn observe(&self) -> Observation<'_> {
-        let mut nodes = self.0.nodes.lock();
-        let before = self.0.transport.last_unique();
-        nodes.observing.push(before);
-        Observation { fuse: self, before }
+    /// Only the returned guard can record the reply, including on a busy mount
+    /// where another thread may already have recorded a later observation.
+    pub(super) fn observe(
+        &self,
+        opcode: fuse_opcode,
+        nodeid: u64,
+        args: &[&[u8]],
+    ) -> FuseResult<(Observation<'_>, Vec<u8>)> {
+        let before = {
+            let mut nodes = self.0.nodes.lock();
+            let before = self.0.transport.last_unique();
+            nodes.observing.push(before);
+            before
+        };
+        let mut observation = Observation {
+            fuse: self,
+            before,
+            sent: 0,
+        };
+        let (sent, reply) = self.call_numbered(opcode, nodeid, args)?;
+        observation.sent = sent;
+        Ok((observation, reply))
     }
 
     pub(super) fn privileged(&self, id: u64) -> bool {
@@ -119,25 +160,39 @@ impl Fuse {
             .lock()
             .known
             .get(&id)
-            .is_some_and(|node| node.privileged)
+            .is_some_and(|node| node.permissions.privileged)
     }
 
     pub(super) fn sticky_owner(&self, id: u64) -> Option<u32> {
-        self.0.nodes.lock().known.get(&id)?.sticky_owner
+        self.0.nodes.lock().known.get(&id)?.permissions.sticky_owner
     }
 
-    /// Apply type and permission changes under one ordering check. A namespace
-    /// mutation also supersedes lookups sent while its parent was locked.
-    pub(super) fn note_node(&self, nodeid: u64, attr: &fuse_attr, answer: Answer) {
+    /// RENAME holds both parents locked. Supersede any lookup sent before
+    /// its completion, which might still name the old parent. RENAME itself
+    /// supplies no attributes and must not advance the permissions timestamp.
+    pub(super) fn note_moved(&self, id: u64, parent: u64) {
+        let mut nodes = self.0.nodes.lock();
+        if let Some(node) = nodes.known.get_mut(&id) {
+            if node.file_type == S_IFDIR && !node.removed() {
+                node.dir = Some(parent);
+                node.identity_sent = self.0.transport.last_unique();
+            }
+        }
+    }
+
+    /// Order identity and permissions independently, under the same lock.
+    fn note_node(&self, nodeid: u64, attr: &fuse_attr, answer: Answer, sent: u64) {
         let mut nodes = self.0.nodes.lock();
         let known = nodes.known.get(&nodeid).copied();
-        let (dir, sent) = match answer {
-            Answer::Attributes { sent } => (None, sent),
-            Answer::Found { dir, sent } | Answer::Made { dir, sent } => (Some(dir), sent),
-            Answer::Moved { dir } => (Some(dir), 0),
+        let dir = match answer {
+            Answer::Attributes => None,
+            Answer::Found { dir } | Answer::Made { dir } => Some(dir),
         };
         let file_type = attr.mode & S_IFMT;
-        let mutation = matches!(answer, Answer::Made { .. } | Answer::Moved { .. });
+        let made = matches!(answer, Answer::Made { .. });
+        // Removal locks the parent before looking up the child, and locks
+        // both through completion. The old directory cannot move elsewhere
+        // in that interval, so a later lookup there proves ID reuse.
         let reuse = known.is_some_and(|old| {
             let locked = match old.lifetime {
                 Lifetime::Live => return false,
@@ -145,7 +200,17 @@ impl Fuse {
             };
             sent > locked && (old.file_type != file_type || (dir.is_some() && dir != old.dir))
         });
-        if !mutation && !reuse && known.is_some_and(|old| sent <= old.sent) {
+        let permissions = Permissions {
+            sent,
+            privileged: file_type == S_IFREG && attr.mode & (S_ISUID | S_ISGID) != 0,
+            sticky_owner: (file_type == S_IFDIR && attr.mode & S_ISVTX != 0).then_some(attr.uid),
+        };
+        if let Some(old) = known.filter(|old| !made && !reuse && sent <= old.identity_sent) {
+            // A later chmod can arrive after the creation or rename reply.
+            // It can update permissions only on the same live node type.
+            if !old.removed() && old.file_type == file_type && sent > old.permissions.sent {
+                nodes.record(nodeid, KnownNode { permissions, ..old });
+            }
             return;
         }
 
@@ -157,45 +222,33 @@ impl Fuse {
         // A LOOKUP may have identified the new directory before MKDIR replied.
         // Retire the old generation once, at the first proof of replacement.
         let replaced = known.is_some_and(|old| {
-            let made_elsewhere = matches!(answer, Answer::Made { .. }) && dir != old.dir;
             old.file_type == S_IFDIR
                 && !old.removed()
-                && (reuse || made_elsewhere || file_type != S_IFDIR)
+                && (reuse || (made && dir != old.dir) || file_type != S_IFDIR)
         });
+        // A creation or a confirmed replacement must supersede outstanding
+        // observations of the old node, even if they were submitted later.
+        let identity_sent = if made || (reuse && replaced) {
+            self.0.transport.last_unique()
+        } else {
+            known.map_or(sent, |old| sent.max(old.identity_sent))
+        };
         let mut node = KnownNode {
             file_type,
             dir,
-            sent,
-            privileged: file_type == S_IFREG && attr.mode & (S_ISUID | S_ISGID) != 0,
-            sticky_owner: (file_type == S_IFDIR && attr.mode & S_ISVTX != 0).then_some(attr.uid),
+            identity_sent,
+            permissions,
             lifetime: Lifetime::Live,
             removals: known.map_or(0, |old| old.removals) + u64::from(replaced),
         };
         if let Some(old) = same_type.filter(|old| !replaced && !old.removed()) {
             node.dir = dir.or(old.dir);
             node.lifetime = old.lifetime;
-            if mutation && sent <= old.sent {
-                node.privileged = old.privileged;
-                node.sticky_owner = old.sticky_owner;
+            if old.permissions.sent > sent {
+                node.permissions = old.permissions;
             }
         }
-        if mutation || (reuse && replaced) {
-            node.sent = self.0.transport.last_unique();
-        } else if let Some(old) = known {
-            node.sent = sent.max(old.sent);
-        }
-        if let Some(old) = known.filter(|old| old.temporary()) {
-            nodes.temporary.remove(&(old.sent, nodeid));
-        }
-        if node.temporary() {
-            if nodes.observing.len() == 1 {
-                // No other reply can arrive late. The default is a plain file.
-                nodes.known.remove(&nodeid);
-                return;
-            }
-            nodes.temporary.insert((node.sent, nodeid));
-        }
-        nodes.known.insert(nodeid, node);
+        nodes.record(nodeid, node);
         if replaced {
             self.release_listings(nodeid);
         }
@@ -227,7 +280,9 @@ impl Fuse {
         if result.is_ok() {
             old.lifetime = Lifetime::Removed { locked };
             old.removals += 1;
-            old.sent = self.0.transport.last_unique();
+            // A lookup sent before the removal completed can still name the
+            // removed directory unless it proves reuse in another parent.
+            old.identity_sent = self.0.transport.last_unique();
             self.release_listings(node);
         } else {
             old.lifetime = Lifetime::Live;

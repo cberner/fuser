@@ -30,12 +30,11 @@ use crate::ll::fuse_abi::fuse_statfs_out;
 impl Fuse {
     pub(crate) fn getattr(&self, nodeid: u64) -> FuseResult<fuse_attr> {
         let arg = fuse_getattr_in::new_zeroed();
-        let _observation = self.observe();
-        let (sent, reply) =
-            self.call_numbered(fuse_opcode::FUSE_GETATTR, nodeid, &[arg.as_bytes()])?;
+        let (observation, reply) =
+            self.observe(fuse_opcode::FUSE_GETATTR, nodeid, &[arg.as_bytes()])?;
         let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
-        self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
+        observation.record(nodeid, &out.attr, Answer::Attributes);
         Ok(out.attr)
     }
 
@@ -58,12 +57,11 @@ impl Fuse {
     }
 
     fn send_setattr(&self, nodeid: u64, arg: &fuse_setattr_in) -> FuseResult<fuse_attr> {
-        let _observation = self.observe();
-        let (sent, reply) =
-            self.call_numbered(fuse_opcode::FUSE_SETATTR, nodeid, &[arg.as_bytes()])?;
+        let (observation, reply) =
+            self.observe(fuse_opcode::FUSE_SETATTR, nodeid, &[arg.as_bytes()])?;
         let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
-        self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
+        observation.record(nodeid, &out.attr, Answer::Attributes);
         Ok(out.attr)
     }
 
