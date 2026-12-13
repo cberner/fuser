@@ -53,8 +53,6 @@ use super::fuse::PendingCall;
 use super::fuse::S_IFDIR;
 use super::fuse::S_IFLNK;
 use super::fuse::S_IFREG;
-use super::fuse::as_caller;
-use super::fuse::within_call;
 use super::random;
 use super::rpc::AuthSys;
 use super::rpc::CallError;
@@ -229,17 +227,17 @@ impl Context {
 }
 
 /// Answers NFSv4.1 calls for one FUSE session
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Nfs4 {
     fuse: Fuse,
     read_only: bool,
     /// What the write verifier starts as, which tells this server from one that ran before it
     verifier: [u8; 8],
     /// The export's name under the pseudo-root
-    export: Vec<u8>,
-    state: Mutex<State>,
+    export: Arc<[u8]>,
+    state: Arc<Mutex<State>>,
     /// Told when a slot's request is answered, or given up on for another
-    slot_changed: Condvar,
+    slot_changed: Arc<Condvar>,
     /// `READDIR_BUDGET` and `READDIR_LIMIT`, but in tests, which set their own
     readdir_budget: Duration,
     readdir_limit: Duration,
@@ -264,16 +262,20 @@ impl Program for Nfs4 {
             uid: known_id(credentials.uid, NOBODY.uid),
             gid: known_id(credentials.gid, NOBODY.gid),
         });
-        let call = Arc::new(PendingCall::default());
-        as_caller(caller, || {
-            within_call(call.clone(), || match procedure {
-                0 => Ok(Vec::new()),
-                1 => self
+        match procedure {
+            0 => Ok(Vec::new()),
+            1 => {
+                let call = Arc::new(PendingCall::default());
+                let request = Self {
+                    fuse: self.fuse.for_call(caller, call.clone()),
+                    ..self.clone()
+                };
+                request
                     .compound(args, caller, call, place)
-                    .map_err(|_| CallError::GarbageArgs),
-                _ => Err(CallError::NoProcedure),
-            })
-        })
+                    .map_err(|_| CallError::GarbageArgs)
+            }
+            _ => Err(CallError::NoProcedure),
+        }
     }
 
     /// A COMPOUND is placed among the requests read for the slot it names: see
@@ -312,9 +314,9 @@ impl Nfs4 {
             fuse,
             read_only,
             verifier: random(),
-            export: export.as_bytes().to_vec(),
-            state: Mutex::default(),
-            slot_changed: Condvar::new(),
+            export: export.as_bytes().into(),
+            state: Arc::default(),
+            slot_changed: Arc::default(),
             readdir_budget: names::READDIR_BUDGET,
             readdir_limit: names::READDIR_LIMIT,
         }

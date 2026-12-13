@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 use parking_lot::MutexGuard;
 
-use super::CALL;
 use super::Fuse;
 use super::FuseResult;
 
@@ -169,10 +168,8 @@ impl Fuse {
         locks: &mut MutexGuard<'_, Locks>,
         busy: impl Fn(&Locks) -> bool,
     ) -> FuseResult<()> {
-        let call = CALL.with_borrow(Clone::clone);
-        let given_up = || call.as_ref().is_some_and(|call| call.is_given_up());
         while busy(locks) {
-            if given_up() {
+            if self.is_call_given_up() {
                 return Err(libc::EINTR);
             }
             #[cfg(test)]
@@ -184,7 +181,7 @@ impl Fuse {
             {
                 locks.waiting -= 1;
             }
-            if given_up() {
+            if self.is_call_given_up() {
                 return Err(libc::EINTR);
             }
         }

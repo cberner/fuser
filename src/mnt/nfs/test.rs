@@ -34,8 +34,6 @@ use super::fuse::S_IFIFO;
 use super::fuse::S_IFLNK;
 use super::fuse::S_IFMT;
 use super::fuse::S_IFREG;
-use super::fuse::as_caller;
-use super::fuse::within_call;
 use super::transport::Caller;
 use super::transport::Transport;
 use crate::AccessFlags;
@@ -1243,6 +1241,12 @@ pub(crate) fn test_user() -> Caller {
     }
 }
 
+impl Fuse {
+    fn as_caller(&self, caller: Caller) -> Self {
+        self.for_call(caller, Arc::default())
+    }
+}
+
 pub(crate) fn mount() -> TestMount {
     // Owner: the requests carry the mounting user's ids, which this checks
     mount_with(InitFlags::empty(), SessionACL::Owner)
@@ -1407,9 +1411,8 @@ fn a_call_given_up_on_still_sends_what_it_has_to() {
     let call = Arc::new(PendingCall::default());
     mounted.fuse.give_up(&call);
     // Such as the undoing of a lock it took: the COMPOUND begins nothing more instead
-    within_call(call, || {
-        assert_eq!(mounted.fuse.getattr(ROOT).unwrap().ino, ROOT);
-    });
+    let fuse = mounted.fuse.for_call(test_user(), call);
+    assert_eq!(fuse.getattr(ROOT).unwrap().ino, ROOT);
     mounted.finish();
 }
 
@@ -1431,18 +1434,14 @@ fn a_call_given_up_on_drops_a_lock_and_flushes_a_file_uninterrupted() {
     let (node, file) = (entry.nodeid, opened.unwrap());
     let call = Arc::new(PendingCall::default());
     mounted.fuse.give_up(&call);
-    within_call(call.clone(), || {
-        mounted
-            .fuse
-            .setlk(node, file.fh, 1, 0, 10, F_UNLCK)
-            .unwrap();
-        mounted.fuse.flush_file(node, file).unwrap();
-    });
+    let fuse = mounted.fuse.for_call(test_user(), call);
+    fuse.setlk(node, file.fh, 1, 0, 10, F_UNLCK).unwrap();
+    fuse.flush_file(node, file).unwrap();
     assert_eq!(*mounted.counters.setlks.lock(), [(file.fh, F_UNLCK)]);
     assert_eq!(mounted.counters.flushes.load(Ordering::SeqCst), 1);
     assert_eq!(mounted.transport().interrupts_sent(), 0);
     // While what else it sends is interrupted
-    within_call(call, || mounted.fuse.getattr(node)).unwrap();
+    fuse.getattr(node).unwrap();
     assert_eq!(mounted.transport().interrupts_sent(), 1);
     mounted.fuse.release_file(node, file);
     mounted.finish();
@@ -1610,10 +1609,7 @@ fn stale_attributes_cannot_clear_the_sticky_bit() {
         uid: if test_user().uid == 1234 { 1235 } else { 1234 },
         gid: test_user().gid,
     };
-    assert_eq!(
-        as_caller(other, || fuse.remove(dir, b"file")),
-        Err(libc::EPERM)
-    );
+    assert_eq!(fuse.as_caller(other).remove(dir, b"file"), Err(libc::EPERM));
     mounted.finish();
 }
 
@@ -1794,8 +1790,11 @@ fn a_directory_is_locked_while_a_request_changes_its_entries() {
     let (removed, replaced) = overlap(
         &mounted,
         "entry",
-        || as_caller(entry_owner, || fuse.remove(sticky, b"entry")),
-        || as_caller(dir_owner, || fuse.rename(ROOT, b"file", sticky, b"entry")),
+        || fuse.as_caller(entry_owner).remove(sticky, b"entry"),
+        || {
+            fuse.as_caller(dir_owner)
+                .rename(ROOT, b"file", sticky, b"entry")
+        },
     );
     assert_eq!((removed, replaced), (Ok(()), Ok(())));
     let entry = fuse.lookup(sticky, b"entry").unwrap();
@@ -1809,14 +1808,12 @@ fn a_directory_is_locked_while_a_request_changes_its_entries() {
         &mounted,
         "target",
         || {
-            as_caller(entry_owner, || {
-                fuse.rename(sticky, b"source", sticky, b"target")
-            })
+            fuse.as_caller(entry_owner)
+                .rename(sticky, b"source", sticky, b"target")
         },
         || {
-            as_caller(stranger, || {
-                fuse.mknod(sticky, b"target", S_IFREG | 0o644, 0)
-            })
+            fuse.as_caller(stranger)
+                .mknod(sticky, b"target", S_IFREG | 0o644, 0)
         },
     );
     assert_eq!(renamed, Ok(()));
@@ -2043,9 +2040,8 @@ fn a_call_given_up_on_as_the_node_it_waits_for_is_unlocked_stops_waiting() {
         let first = scope.spawn(|| fuse.write_with(node, file, 0, b"first"));
         counters.wait_for_held(Held::Writes, 1);
         let call = Arc::new(PendingCall::default());
-        let waiting = call.clone();
-        let second =
-            scope.spawn(move || within_call(waiting, || fuse.write_with(node, file, 5, b"second")));
+        let waiting = fuse.for_call(test_user(), call.clone());
+        let second = scope.spawn(move || waiting.write_with(node, file, 5, b"second"));
         wait_until("the second write waiting for the file's lock", || {
             fuse.lock_waiters() == 1
         });
@@ -2081,9 +2077,9 @@ fn a_call_given_up_on_stops_waiting_for_its_turn_to_move_an_entry() {
         counters.wait_for_held(Held::Lookup, 1);
         let call = Arc::new(PendingCall::default());
         let (answer, answered) = std::sync::mpsc::channel();
-        let waiting = call.clone();
+        let waiting = fuse.for_call(test_user(), call.clone());
         scope.spawn(move || {
-            let renamed = within_call(waiting, || fuse.rename(c, b"second", d, b"second"));
+            let renamed = waiting.rename(c, b"second", d, b"second");
             answer.send(renamed).unwrap();
         });
         wait_until("the second rename waiting for its turn", || {
@@ -2176,7 +2172,11 @@ impl SetidFile {
         arg.valid = valid.bits();
         arg.mode = mode;
         arg.uid = test_user().uid;
-        as_caller(caller, || self.mounted.fuse.setattr(self.node, arg)).unwrap();
+        self.mounted
+            .fuse
+            .as_caller(caller)
+            .setattr(self.node, arg)
+            .unwrap();
     }
 
     fn chmod(&self, mode: u32) {
@@ -2185,7 +2185,9 @@ impl SetidFile {
 
     fn write(&self, caller: Caller) {
         let fuse = &self.mounted.fuse;
-        as_caller(caller, || fuse.write_with(self.node, self.file, 0, b"data")).unwrap();
+        fuse.as_caller(caller)
+            .write_with(self.node, self.file, 0, b"data")
+            .unwrap();
     }
 
     /// Changes of nothing but the mode so far
@@ -3151,7 +3153,7 @@ fn a_filesystem_without_access_grants_what_its_session_answers() {
     ] {
         let mounted = mount_with(InitFlags::empty(), acl);
         mounted.counters.no_access.store(true, Ordering::SeqCst);
-        let granted = |caller: Caller| as_caller(caller, || mounted.fuse.access(ROOT, libc::R_OK));
+        let granted = |caller: Caller| mounted.fuse.as_caller(caller).access(ROOT, libc::R_OK);
         // One whom the session does not answer is refused by it, before the filesystem is
         // asked
         assert_eq!(granted(other), Ok(answers_other), "{acl:?}");
@@ -3179,10 +3181,10 @@ fn requests_carry_the_caller() {
         gid: test_user().gid,
     };
     assert_eq!(
-        as_caller(other, || mounted.fuse.getattr(ROOT)).unwrap_err(),
+        mounted.fuse.as_caller(other).getattr(ROOT).unwrap_err(),
         libc::EACCES
     );
-    assert!(as_caller(test_user(), || mounted.fuse.getattr(ROOT)).is_ok());
+    assert!(mounted.fuse.as_caller(test_user()).getattr(ROOT).is_ok());
     // A filesystem without locks: ENOSYS, which the server then keeps locks for
     assert_eq!(
         mounted

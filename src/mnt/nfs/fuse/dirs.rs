@@ -6,7 +6,6 @@ use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
-use super::CALL;
 use super::DIRENT_NAME_MAX;
 use super::DirEntry;
 use super::Fuse;
@@ -94,7 +93,7 @@ impl Fuse {
         let removals = self.removals(dir);
         let caller = self.caller();
         let owner = (caller.uid, caller.gid);
-        let call = CALL.with_borrow(Clone::clone);
+        let call = self.1.call.clone();
         let listings = &self.0.listings;
         let kept = match verifier {
             0 => None,

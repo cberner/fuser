@@ -33,8 +33,6 @@ mod names;
 mod nodes;
 mod posix_locks;
 
-use std::cell::Cell;
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -106,13 +104,6 @@ const S_IXGRP: u32 = 0o0010;
 /// A FUSE error: the errno the filesystem replied with
 pub(crate) type FuseResult<T> = Result<T, i32>;
 
-thread_local! {
-    /// Whom the NFS call being answered on this thread was made by
-    static CALLER: Cell<Option<Caller>> = const { Cell::new(None) };
-    /// The NFS call being answered on this thread, which its client may give up on
-    static CALL: RefCell<Option<Arc<PendingCall>>> = const { RefCell::new(None) };
-}
-
 /// An NFS call being answered, which its client may give up on: see `Fuse::give_up`
 #[derive(Debug, Default)]
 pub(crate) struct PendingCall(Mutex<CallProgress>);
@@ -138,28 +129,6 @@ struct CallProgress {
     waiting_for: Option<u64>,
     /// The request last interrupted, which is not interrupted again
     interrupted: Option<u64>,
-}
-
-/// Runs `answer` with the FUSE requests it makes counted as those of `call`
-pub(crate) fn within_call<T>(call: Arc<PendingCall>, answer: impl FnOnce() -> T) -> T {
-    let previous = CALL.replace(Some(call));
-    let result = answer();
-    CALL.set(previous);
-    result
-}
-
-/// Whether the client gave up on the NFS call being answered on this thread
-pub(crate) fn is_call_given_up() -> bool {
-    CALL.with_borrow(|call| call.as_ref().is_some_and(|call| call.is_given_up()))
-}
-
-/// Runs `answer` with the FUSE requests it makes carrying `caller`: whom the NFS call being
-/// answered was made by. Requests made outside any call carry the mounting user
-pub(crate) fn as_caller<T>(caller: Caller, answer: impl FnOnce() -> T) -> T {
-    let previous = CALLER.replace(Some(caller));
-    let result = answer();
-    CALLER.set(previous);
-    result
 }
 
 /// A file handle the filesystem opened
@@ -261,32 +230,67 @@ pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_SETXATTR_EXT;
 
 /// The FUSE "kernel" side of a session
 #[derive(Debug, Clone)]
-pub(crate) struct Fuse(Arc<Inner>);
+pub(crate) struct Fuse(Arc<Inner>, RequestContext);
+
+/// Local to a single COMPOUND. The service and idle sweeper use the mounter.
+#[derive(Debug, Clone)]
+struct RequestContext {
+    caller: Caller,
+    call: Option<Arc<PendingCall>>,
+}
 
 /// The connection: INIT, requests and their replies, and the end
 impl Fuse {
     /// The kernel's side of a session whose requests are `caller`'s unless an NFS call names
     /// another, and which answers those that `acl` admits
     pub(crate) fn new(transport: Arc<Transport>, caller: Caller, acl: SessionACL) -> Self {
-        Self(Arc::new(Inner {
-            transport,
-            caller,
-            acl,
-            init_settings: Mutex::new(None),
-            initialized: Condvar::new(),
-            handles: HandleCache::default(),
-            listings: ListingCache::default(),
-            nodes: Mutex::default(),
-            locks: Mutex::default(),
-            unlocked: Condvar::new(),
-            writes_lost: AtomicU64::new(0),
-            no_fsync: AtomicBool::new(false),
-            no_access: AtomicBool::new(false),
-            no_flush: AtomicBool::new(false),
-            no_create: AtomicBool::new(false),
-            no_setlk: AtomicBool::new(false),
-            posix_locks: Mutex::default(),
-        }))
+        Self(
+            Arc::new(Inner {
+                transport,
+                caller,
+                acl,
+                init_settings: Mutex::new(None),
+                initialized: Condvar::new(),
+                handles: HandleCache::default(),
+                listings: ListingCache::default(),
+                nodes: Mutex::default(),
+                locks: Mutex::default(),
+                unlocked: Condvar::new(),
+                writes_lost: AtomicU64::new(0),
+                no_fsync: AtomicBool::new(false),
+                no_access: AtomicBool::new(false),
+                no_flush: AtomicBool::new(false),
+                no_create: AtomicBool::new(false),
+                no_setlk: AtomicBool::new(false),
+                posix_locks: Mutex::default(),
+            }),
+            RequestContext { caller, call: None },
+        )
+    }
+
+    pub(crate) fn for_call(&self, caller: Caller, call: Arc<PendingCall>) -> Self {
+        Self(
+            self.0.clone(),
+            RequestContext {
+                caller,
+                call: Some(call),
+            },
+        )
+    }
+
+    /// Cleanup keeps the caller's credentials without retaining its cancellation state.
+    pub(crate) fn detached(&self) -> Self {
+        Self(
+            self.0.clone(),
+            RequestContext {
+                caller: self.caller(),
+                call: None,
+            },
+        )
+    }
+
+    pub(crate) fn is_call_given_up(&self) -> bool {
+        self.1.call.as_ref().is_some_and(|call| call.is_given_up())
     }
 
     /// Queues `FUSE_INIT`, which must be the first request. `finish_init` takes the reply
@@ -358,7 +362,7 @@ impl Fuse {
 
     /// Whom requests are made as: the caller of the NFS call being answered, if any
     fn caller(&self) -> Caller {
-        CALLER.get().unwrap_or(self.0.caller)
+        self.1.caller
     }
 
     /// Sends one request and waits for its reply, returning what follows `fuse_out_header`.
@@ -376,10 +380,7 @@ impl Fuse {
     /// acts on interrupts leaves no lock behind, nor a file unflushed. Nor is a release, which
     /// no call waits for
     fn call_whole(&self, opcode: fuse_opcode, nodeid: u64, args: &[&[u8]]) -> FuseResult<Vec<u8>> {
-        let call = CALL.take();
-        let reply = self.call(opcode, nodeid, args);
-        CALL.set(call);
-        reply
+        self.detached().call(opcode, nodeid, args)
     }
 
     /// `call`, returning also the request's `unique`: the session reads requests in the order
@@ -398,8 +399,8 @@ impl Fuse {
         };
         // Sent though the call was given up on, as an operation begun finishes: COMPOUND
         // begins no more operations
-        let call = CALL.with_borrow(Clone::clone);
-        let (unique, receiver) = match &call {
+        let call = self.1.call.as_deref();
+        let (unique, receiver) = match call {
             Some(call) => {
                 let mut progress = call.0.lock();
                 // Interrupted from the start should the call have been given up on already,
@@ -416,7 +417,7 @@ impl Fuse {
         };
         // Dropped without a reply once the connection has closed
         let reply = receiver.recv().map_err(|_| libc::EIO);
-        if let Some(call) = &call {
+        if let Some(call) = call {
             call.0.lock().waiting_for = None;
         }
         parse_reply(&reply?).map(|reply| (unique, reply.to_vec()))

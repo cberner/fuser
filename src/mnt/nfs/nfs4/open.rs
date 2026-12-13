@@ -82,7 +82,7 @@ pub(super) struct Handle {
 impl Handle {
     fn new(fuse: &Fuse, node: u64, file: OpenFile) -> Arc<Self> {
         Arc::new(Self {
-            fuse: fuse.clone(),
+            fuse: fuse.detached(),
             node,
             file,
             flushed: AtomicBool::new(false),
@@ -91,9 +91,9 @@ impl Handle {
 
     /// Flushes the file, as close(2) does, which is when a filesystem reports a write it
     /// could not complete
-    fn flush(&self) -> FuseResult<()> {
+    fn flush(&self, fuse: &Fuse) -> FuseResult<()> {
         self.flushed.store(true, Ordering::Relaxed);
-        self.fuse.flush_file(self.node, self.file)
+        fuse.flush_file(self.node, self.file)
     }
 }
 
@@ -423,7 +423,7 @@ impl Nfs4 {
         // it. Every handle is released once the COMPOUND is done, or once a call still using
         // it is done
         for handle in open.handles() {
-            if let Err(errno) = handle.flush() {
+            if let Err(errno) = handle.flush(&self.fuse) {
                 warn!("NFSv4 CLOSE: flushing node {node}: errno {errno}");
             }
         }

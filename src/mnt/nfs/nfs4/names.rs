@@ -13,7 +13,6 @@ use super::super::fuse::S_IFCHR;
 use super::super::fuse::S_IFIFO;
 use super::super::fuse::S_IFLNK;
 use super::super::fuse::S_IFSOCK;
-use super::super::fuse::is_call_given_up;
 use super::super::xdr::Reader;
 use super::super::xdr::Writer;
 use super::Context;
@@ -104,7 +103,7 @@ impl Nfs4 {
     pub(super) fn lookup(&self, args: &mut Reader<'_>, context: &mut Context) -> Result {
         let name = checked_name(args.opaque()?, NameUse::Lookup)?;
         let found = match context.current()? {
-            PSEUDO_ROOT if name == self.export => ROOT,
+            PSEUDO_ROOT if name == self.export.as_ref() => ROOT,
             PSEUDO_ROOT => return Err(NFS4ERR_NOENT.into()),
             dir => self.fuse.lookup(dir, name)?.nodeid,
         };
@@ -320,7 +319,7 @@ impl Nfs4 {
                 }
                 // Nothing more of it reaches a client that gave it up, which may wait to read on
                 // through the listing's handle
-                if is_call_given_up() {
+                if self.fuse.is_call_given_up() {
                     break 'listing false;
                 }
                 // Looking each entry up may take long: the client asks again for the rest
@@ -367,7 +366,7 @@ impl Nfs4 {
                 Some(next) if listed == 0 && !eof => offset = next,
                 _ => break eof || listed == 0,
             }
-            if is_call_given_up() {
+            if self.fuse.is_call_given_up() {
                 break 'listing false;
             }
             if started.elapsed() > self.readdir_limit {
