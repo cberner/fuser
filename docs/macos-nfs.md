@@ -85,6 +85,9 @@ it.
 ### Opening and closing files
 
 - An open and its close reach the filesystem as `open` and `release`.
+- During shutdown the bridge drains outstanding file and directory releases before ending the
+  session. If an open or flush goes unanswered, the bridge stops waiting after ten seconds
+  without progress. A handle returned after that point cannot be released through the session.
 - macOS's client sends the opens of a file by one user's processes as one NFS open, which ends once
   the last of them is closed. So the filesystem may see fewer opens than there were calls to
   open(2). The file is opened again only for access that none of the open's handles has, and then
@@ -149,8 +152,11 @@ a removed node's id to a new node, as one that frees ids as it removes nodes doe
 
 - The id is taken for a node of the type that the filesystem answered to the request sent last, as
   the kernel takes it.
-- A removed directory's id is taken for a new directory once an entry of it is answered to a request
-  sent since.
+- A new directory can reuse a removed directory's id. The bridge discards listings of the old
+  directory as soon as it recognizes the replacement. A lookup in a different parent can establish
+  reuse while removal is in progress if the bridge already locked the original parent before
+  sending the lookup. An earlier lookup may still describe the old directory. In that case a
+  client may see `ESTALE` until it looks up the new directory again.
 - A file handle is only a node id, without its generation. A client that still holds the removed
   node's handle reaches the new node.
 
@@ -186,6 +192,8 @@ The client is an NFS client, which caches by its own rules.
 - A notification that invalidates a file, or an entry of a directory, has the client drop what it
   cached of the file or directory once it next asks for attributes: within a second, rather than at
   once. Data stored with `Notifier::store` is not cached: the file is invalidated instead.
+  When the per-file invalidation table fills, the bridge invalidates all files to preserve any
+  changes the client has yet to observe.
 
 ## Waiting, signals and interrupts
 
