@@ -2993,6 +2993,45 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     harness.finish();
 }
 
+/// A request sent again and again while the filesystem holds it. Only the copy read last
+/// waits for the answer: each one before it is refused as the next is read, and so keeps no
+/// thread
+#[test]
+fn only_the_last_retransmission_waits_for_the_request_it_repeats() {
+    let mut harness = start(false);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let large = large_file(&mut harness);
+    harness.counters.hold(Held::Reads);
+    let ids = Some((test_user().uid, test_user().gid));
+    let slow = read_large_file(&mut harness, &large);
+    let call = harness.compound_call(1, &slow, ids);
+    let send = |harness: &Harness| {
+        let (nfs, call) = (harness.nfs.clone(), call.clone());
+        std::thread::spawn(move || send_compound(&nfs, &call))
+    };
+    let reading = send(&harness);
+    harness.counters.wait_for_held(Held::Reads, 1);
+    let mut waiting = send(&harness);
+    wait_until("the retransmission waiting", || {
+        harness.nfs.has_waiting_retransmission(&session)
+    });
+    for _ in 0..3 {
+        let refused = std::mem::replace(&mut waiting, send(&harness));
+        wait_until("the copy read before refused", || refused.is_finished());
+        let refused = refused.join().unwrap();
+        assert_eq!(compound_result(&slow, &refused).0, SEQ_MISORDERED);
+    }
+    harness.counters.hold_no_more(Held::Reads);
+    harness.counters.answer_held(Held::Reads);
+    // Read once, and answered to the first and to the last
+    let reply = reading.join().unwrap();
+    assert_eq!(compound_result(&slow, &reply).0, 0);
+    assert_eq!(waiting.join().unwrap(), reply);
+    assert_eq!(harness.counters.reads.load(Ordering::SeqCst), 1);
+    harness.finish();
+}
+
 /// A request given up on is answered while the same request, sent anew once another had the
 /// slot, is being answered. To the byte the two are one, and the slot is the second one's:
 /// the first does not free it, and a retransmission waits for the second
