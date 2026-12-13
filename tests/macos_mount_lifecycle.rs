@@ -194,6 +194,24 @@ fn dropping_the_session_unmounts() {
     });
 }
 
+/// A session unmounted before it runs, while its mount is still being made, ends without an
+/// error: `mount_nfs` is stopped for it, which is no failure of the mount
+#[test]
+#[cfg(feature = "experimental-macos-nfs")]
+fn a_session_unmounted_while_mounting_ends_without_an_error() {
+    let _alone = one_at_a_time();
+    let (ended, mounted) = within(|| {
+        let (_dir, mountpoint) = mountpoint();
+        // The mount completes only once the session runs
+        let mut session = Session::new(OneFileFs, &mountpoint, &Config::default()).unwrap();
+        session.unmount().unwrap();
+        let ended = session.run().map_err(|err| err.to_string());
+        (ended, is_mounted(&mountpoint))
+    });
+    assert_eq!(ended, Ok(()));
+    assert!(!mounted);
+}
+
 /// A mount point named relative to the current directory is that directory's, and still is
 /// once the process has gone elsewhere
 #[test]

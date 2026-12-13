@@ -8,8 +8,6 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
@@ -46,6 +44,9 @@ const MOUNT_WAIT: Duration = Duration::from_secs(60);
 enum Phase {
     /// `mount_nfs` is running
     Mounting,
+    /// Given up by `umount_impl` while `mount_nfs` ran: a mount that it makes all the same is
+    /// undone
+    Cancelled,
     Mounted,
     /// Being unmounted by `umount_impl`
     Unmounting,
@@ -65,8 +66,6 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     service: Service,
-    /// Set by `umount_impl` while mounting, so that a mount which completes anyway is undone
-    cancelled: AtomicBool,
     mountpoint: CString,
     /// What is mounted, as the mount table names it: the server and its export
     source: String,
@@ -159,7 +158,6 @@ impl MountImpl {
             }),
             changed: Condvar::new(),
             service,
-            cancelled: AtomicBool::new(false),
             mountpoint,
             source,
             _exit_watcher: exit_watcher,
@@ -250,7 +248,7 @@ impl MountImpl {
         match state.phase {
             Phase::Mounting => {
                 // The kernel's calls fail once the session has gone, which fails mount_nfs
-                self.shared.cancelled.store(true, Ordering::SeqCst);
+                state.phase = Phase::Cancelled;
                 drop(state);
                 self.shared.service.stop();
             }
@@ -272,7 +270,7 @@ impl MountImpl {
                 shared.set_phase(Phase::Unmounted);
                 shared.service.stop();
             }
-            Phase::Unmounting | Phase::Failed | Phase::Unmounted => {
+            Phase::Cancelled | Phase::Unmounting | Phase::Failed | Phase::Unmounted => {
                 drop(state);
                 self.shared.service.stop();
             }
@@ -288,9 +286,21 @@ impl MountImpl {
 /// Runs `mount_nfs`, then watches for the filesystem to be unmounted by someone else
 fn mount_and_watch(shared: &Shared, mut command: Command) {
     debug!("Running {command:?}");
-    if let Err(failure) = run_mount_nfs(shared, &mut command) {
+    let ran = run_mount_nfs(shared, &mut command);
+    let mut state = shared.state.lock();
+    // Under the lock that `umount_impl` gives the mount up under, so that it either sees the
+    // mount, or has it undone here
+    let cancelled = state.phase == Phase::Cancelled;
+    // Stopped for a mount given up, `mount_nfs` did not fail it
+    let failure = ran.err().filter(|_| !cancelled);
+    if cancelled || failure.is_some() {
+        drop(state);
         // It may have mounted all the same, as when it is killed once it has: undo it
         unmount_unserved(shared);
+        let Some(failure) = failure else {
+            shared.set_phase(Phase::Unmounted);
+            return;
+        };
         error!("{failure}");
         {
             let mut state = shared.state.lock();
@@ -300,15 +310,6 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
         shared.changed.notify_all();
         // So that the session ends, with an error
         shared.service.fail();
-        return;
-    }
-    let mut state = shared.state.lock();
-    // Decided under the lock that umount_impl sets `cancelled` under, so that it either sees
-    // the mount, or has it undone here
-    if shared.cancelled.load(Ordering::SeqCst) {
-        drop(state);
-        unmount_unserved(shared);
-        shared.set_phase(Phase::Unmounted);
         return;
     }
     info!("Mounted {:?}", shared.mountpoint);
@@ -328,7 +329,7 @@ fn mount_and_watch(shared: &Shared, mut command: Command) {
                 }
             }
             Phase::Unmounting => {}
-            Phase::Mounting | Phase::Failed | Phase::Unmounted => return,
+            Phase::Mounting | Phase::Cancelled | Phase::Failed | Phase::Unmounted => return,
         }
         shared.changed.wait_for(&mut state, WATCH_INTERVAL);
     }
@@ -366,7 +367,7 @@ fn run_mount_nfs(shared: &Shared, command: &mut Command) -> Result<(), String> {
             Err(_) if shared.is_mounted() => return Ok(()),
             Err(err) => return Err(format!("waiting for {MOUNT_NFS}: {err}")),
         }
-        if !killed && shared.cancelled.load(Ordering::SeqCst) {
+        if !killed && shared.phase() == Phase::Cancelled {
             let _ = child.kill();
             killed = true;
         }
