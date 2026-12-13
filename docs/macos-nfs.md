@@ -186,6 +186,8 @@ The client is an NFS client, which caches by its own rules.
 - A notification that invalidates a file, or an entry of a directory, has the client drop what it
   cached of the file or directory once it next asks for attributes: within a second, rather than at
   once. Data stored with `Notifier::store` is not cached: the file is invalidated instead.
+- The bridge remembers 65,536 files whose cached data an open or a notification had the client
+  drop. One more has the client drop what it cached of every file's data.
 
 ## Waiting, signals and interrupts
 

@@ -108,10 +108,11 @@ impl State {
     /// when it is opened, unless the filesystem answers the open with FOPEN_KEEP_CACHE. A
     /// client is told by the file's change attribute, which `cache_drop` is part of
     pub(super) fn drop_cached_data(&mut self, node: u64) {
-        // No more files are remembered than this. A file forgotten has its change attribute
-        // change once more, which only has a client drop what it could have kept
+        // No more files are remembered than this. Forgetting them alone would give each the
+        // number it had before its drop, which a client that has not asked since still holds,
+        // and would keep what it cached by: so every file is given a new one
         if self.cache_drops.len() >= CACHE_DROPS_MAX {
-            self.cache_drops.clear();
+            return self.drop_all_cached_data();
         }
         self.cache_drop_count += 1;
         self.cache_drops.insert(node, self.cache_drop_count);
@@ -121,6 +122,8 @@ impl State {
     pub(super) fn drop_all_cached_data(&mut self) {
         self.cache_drop_count += 1;
         self.all_cache_drop = self.cache_drop_count;
+        // Each file's own number is an earlier one, which says nothing more
+        self.cache_drops.clear();
     }
 
     /// The number of the last drop of what was cached of a file's data, which no other has: 0
@@ -158,14 +161,17 @@ mod test {
         state.drop_cached_data(7);
         let first = state.cache_drop(7);
         assert_ne!(first, 0);
-        // More files than are remembered: all are forgotten, which changes what is answered
-        // for each once more
+        // More files than are remembered: every file is given a number that none had, and
+        // not the one it had before its drop, which a client may still hold
         for node in 100..100 + CACHE_DROPS_MAX as u64 {
             state.drop_cached_data(node);
         }
-        assert_eq!(state.cache_drop(7), 0);
+        let forgotten = state.cache_drop(7);
+        assert!(forgotten > first);
+        // One never dropped, too
+        assert_eq!(state.cache_drop(8), forgotten);
         // And then with the file's next open, to what it never was
         state.drop_cached_data(7);
-        assert!(state.cache_drop(7) > first);
+        assert!(state.cache_drop(7) > forgotten);
     }
 }
