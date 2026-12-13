@@ -1559,12 +1559,12 @@ enum Asked {
 /// Asks what `name` in `dir` is, as `asked`, and has the filesystem answer once `meanwhile` is
 /// done, with what it had when asked, as one that answers on several threads may. Returns what
 /// `meanwhile` did
-fn answered_late<T: Send>(
+fn answered_late<T>(
     mounted: &TestMount,
     asked: Asked,
     dir: u64,
     name: &str,
-    meanwhile: impl FnOnce() -> Result<T, i32> + Send,
+    meanwhile: impl FnOnce() -> Result<T, i32>,
 ) -> T {
     let (fuse, counters) = (&mounted.fuse, &mounted.counters);
     let node = fuse.lookup(dir, name.as_bytes()).unwrap().nodeid;
