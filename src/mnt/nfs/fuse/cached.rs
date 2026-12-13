@@ -16,7 +16,7 @@ impl Fuse {
     pub(super) fn acquire(&self, nodeid: u64, write: bool) -> FuseResult<HandleGuard<'_>> {
         let caller = self.caller();
         let owner = (caller.uid, caller.gid);
-        if let Some(handle) = self.0.handles.find(nodeid, owner, write) {
+        if let Some(handle) = self.0.handles.find(self, nodeid, owner, write) {
             return Ok(handle);
         }
         let flags = if write {
@@ -25,7 +25,8 @@ impl Fuse {
             libc::O_RDONLY
         };
         let file = self.open_file(nodeid, flags)?;
-        self.0.handles.insert(nodeid, owner, file).map_err(|file| {
+        let cached = self.0.handles.insert(self, nodeid, owner, file);
+        cached.map_err(|file| {
             // Shut down meanwhile
             self.close_file_no_wait(nodeid, file);
             libc::ENOTCONN
@@ -39,7 +40,7 @@ impl Fuse {
     pub(crate) fn release_idle(&self, idle: Duration) {
         // Cached until synced, so that a COMMIT that comes meanwhile still finds the handle, and
         // is not answered before the filesystem has synced through it
-        for handle in self.0.handles.idle_dirty(idle) {
+        for handle in self.0.handles.idle_dirty(self, idle) {
             let node = handle.node;
             // Marked synced only once locked, so that one left for a later round is synced then
             let Ok(_lock) = self.try_lock_node(node) else {
@@ -121,7 +122,7 @@ impl Fuse {
     /// Syncs the node through every cached handle that can write it, which is where the
     /// filesystem may hold what was written without an open. False if none is cached
     pub(crate) fn fsync_cached(&self, nodeid: u64) -> FuseResult<bool> {
-        let handles = self.0.handles.writable_handles(nodeid);
+        let handles = self.0.handles.writable_handles(self, nodeid);
         for handle in &handles {
             self.fsync_cached_handle(nodeid, handle)?;
         }

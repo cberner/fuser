@@ -3147,6 +3147,36 @@ fn listings_are_released_at_shutdown_but_not_under_their_reads() {
     mounted.finish();
 }
 
+/// What the filesystem is asked through a handle as the session shuts down is still answered,
+/// and the handle is flushed and released only then, by the call that asked: a cached handle,
+/// and a listing's
+#[test]
+fn a_handle_in_use_as_the_session_shuts_down_is_released_once_answered() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let (entry, opened) = fuse.create_open(ROOT, b"file", 0o644, true).unwrap();
+    fuse.close_file(entry.nodeid, opened.unwrap()).unwrap();
+    counters.hold(Held::Writes);
+    counters.hold(Held::Readdirs);
+    std::thread::scope(|scope| {
+        let _let_go = OnDrop(|| counters.let_held_go());
+        // Through a handle that is cached
+        let writing = scope.spawn(|| fuse.write(entry.nodeid, 0, b"hello"));
+        // Of its first entry alone: once shut down, another READDIR would be refused
+        let reading = scope.spawn(|| fuse.listing(ROOT, 0)?.read(0, |_| false).map(drop));
+        counters.wait_for_held(Held::Writes, 1);
+        counters.wait_for_held(Held::Readdirs, 1);
+        let submitted = mounted.transport().submitted();
+        fuse.shutdown();
+        // Neither a flush nor a release is sent under the requests
+        assert_eq!(mounted.transport().submitted(), submitted);
+        counters.let_held_go();
+        assert_eq!(writing.join().unwrap(), Ok(()));
+        assert_eq!(reading.join().unwrap(), Ok(()));
+    });
+    mounted.finish();
+}
+
 /// A directory whose open the filesystem answers only once the session shuts down is released
 /// all the same, before the filesystem is destroyed: the session waits for its release
 #[test]

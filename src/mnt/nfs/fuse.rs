@@ -422,7 +422,7 @@ impl Fuse {
             }
             None => submit(false)?,
         };
-        // Dropped without a reply once the connection has closed
+        // Dropped without a reply once the connection has ended
         let reply = receiver.recv().map_err(|_| libc::EIO);
         if let Some(call) = &call {
             call.0.lock().waiting_for = None;
@@ -459,13 +459,14 @@ impl Fuse {
         self.0.transport.take_invalidated()
     }
 
-    /// Releases every cached file handle, and every directory handle but one that the
-    /// filesystem is opening or reading through right now (see `close_listings`), as closing
-    /// every descriptor would, and closes the connection. A handle that a call is opening or
-    /// using still is released by that call, which the session waits for before it ends: see
-    /// `Transport::close`. No `FUSE_DESTROY` is sent: the session destroys the filesystem as
-    /// it ends, once each of its threads has returned from the last request it read. Nothing
-    /// here waits for the session, which may not be running
+    /// Releases every cached file handle and every directory handle, as closing every
+    /// descriptor would, and closes the connection. Not so a handle that a call is opening or
+    /// using still, which the filesystem may be working through: it is released by that call,
+    /// once the filesystem has answered what it asked, which the session waits for before it
+    /// ends (see `HandleCache::close`, `close_listings` and `Transport::close`). No
+    /// `FUSE_DESTROY` is sent: the session destroys the filesystem as it ends, once each of
+    /// its threads has returned from the last request it read. Nothing here waits for the
+    /// session, which may not be running
     pub(crate) fn shutdown(&self) {
         if self.0.transport.is_closed() {
             return;
