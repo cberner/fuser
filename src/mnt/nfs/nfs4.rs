@@ -4,7 +4,7 @@
 //! Each COMPOUND but those setting up a session starts with SEQUENCE, whose slot remembers the
 //! last reply, so that a retransmitted request is answered again rather than run twice. Where
 //! the macOS client does not keep to the protocol's rules for slots, the server follows the
-//! client: see `session::Slot`. Other state is kept in its simplest form: client ids never
+//! client: see `slots::Slot`. Other state is kept in its simplest form: client ids never
 //! expire, and there are no delegations, callbacks or pNFS. OPEN and CLOSE map onto FUSE open
 //! and release. Byte-range locks go to the filesystem's getlk and setlk, or to a table kept
 //! here when it has none.
@@ -33,6 +33,7 @@ mod names;
 mod open;
 mod proto;
 mod session;
+mod slots;
 mod state;
 #[cfg(test)]
 mod test;
@@ -69,10 +70,10 @@ use open::Open;
 use proto::*;
 use session::PRIORITY_OPERATIONS;
 use session::SESSIONLESS;
-use session::SlotGuard;
-use session::TakenSlot;
-use session::UNPLACED;
-use session::request_digest;
+use slots::SlotGuard;
+use slots::TakenSlot;
+use slots::UNPLACED;
+use slots::request_digest;
 use state::State;
 
 /// What clients are told the lease lasts, in seconds. A client renews it twice in that time,
