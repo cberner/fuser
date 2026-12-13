@@ -1,5 +1,15 @@
 # FUSE for Rust - Changelog
 
+## Unreleased
+
+New features:
+* Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
+  forgets alike, as a slice of `Forget`
+
+Bug fixes:
+* Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
+  the crate. It is renamed from `ForgetOne` to `Forget`, and its `nodeid()` to `ino()`
+
 ## 0.20.0 - 2026-12-13
 
 Breaking changes:
