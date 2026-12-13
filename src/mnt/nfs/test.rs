@@ -352,6 +352,7 @@ pub(crate) enum Held {
     Opendirs,
     Rmdirs,
     Mkdirs,
+    Renames,
     /// The lookup of the name given to `Counters::hold_lookup`
     Lookup,
     /// The getattr of the node given to `Counters::hold_getattr`
@@ -827,7 +828,7 @@ impl Filesystem for MemFs {
         if let Some(replaced) = replaced {
             self.drop_link(&mut nodes, replaced);
         }
-        reply.ok();
+        self.counters.answer(Held::Renames, reply, ReplyEmpty::ok);
     }
 
     fn open(
@@ -2658,6 +2659,80 @@ fn a_directory_found_as_it_is_made_with_the_id_of_one_being_removed_is_not_remov
         assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0, "{made_first}");
         mounted.finish();
     }
+}
+
+/// A directory found elsewhere than one with its id is being removed from is another, made with
+/// the id, as the one being removed does not leave its directory meanwhile. So a listing kept of
+/// that one is not kept on for it: its handle is released before either request is answered, and
+/// its verifier then begins a listing of the new directory
+#[test]
+fn a_listing_is_not_kept_on_for_a_directory_given_the_id_of_one_being_removed() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    counters.reuse_ids.store(true, Ordering::SeqCst);
+    let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    let kept = keep_listing(fuse, dir);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        counters.hold(Held::Rmdirs);
+        let removing = scope.spawn(|| fuse.remove(ROOT, b"dir"));
+        counters.wait_for_held(Held::Rmdirs, 1);
+        counters.hold_no_more(Held::Rmdirs);
+        counters.hold(Held::Mkdirs);
+        let making = scope.spawn(|| fuse.mkdir(other, b"made", 0o755));
+        counters.wait_for_held(Held::Mkdirs, 1);
+        counters.hold_no_more(Held::Mkdirs);
+        assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 1);
+        assert_eq!(fuse.lookup(other, b"made").unwrap().nodeid, dir);
+        await_releases(fuse);
+        assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+        counters.answer_held(Held::Rmdirs);
+        assert_eq!(removing.join().unwrap(), Ok(()));
+        counters.answer_held(Held::Mkdirs);
+        assert_eq!(making.join().unwrap().unwrap().nodeid, dir);
+    });
+    assert_ne!(fuse.listing(dir, kept).unwrap().id, kept);
+    assert_eq!(fuse.parent(dir), Ok(other));
+    await_releases(fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    mounted.finish();
+}
+
+/// A directory whose removal failed is no longer being removed. Found elsewhere before the
+/// RENAME that moves it there is answered, it is the one moved, and its listing is kept on
+#[test]
+fn a_directory_moved_once_its_removal_failed_keeps_its_listing() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    let other = fuse.mkdir(ROOT, b"other", 0o755).unwrap().nodeid;
+    let dir = fuse.mkdir(ROOT, b"dir", 0o755).unwrap().nodeid;
+    fuse.mknod(dir, b"entry", S_IFREG | 0o644, 0).unwrap();
+    assert_eq!(fuse.remove(ROOT, b"dir"), Err(libc::ENOTEMPTY));
+    let kept = keep_listing(fuse, dir);
+    counters.hold(Held::Renames);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let moving = scope.spawn(|| fuse.rename(ROOT, b"dir", other, b"moved"));
+        counters.wait_for_held(Held::Renames, 1);
+        counters.hold_no_more(Held::Renames);
+        assert_eq!(fuse.lookup(other, b"moved").unwrap().nodeid, dir);
+        counters.answer_held(Held::Renames);
+        assert_eq!(moving.join().unwrap(), Ok(()));
+    });
+    assert_eq!(fuse.listing(dir, kept).unwrap().id, kept);
+    assert_eq!(fuse.parent(dir), Ok(other));
+    await_releases(fuse);
+    assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    mounted.finish();
+}
+
+/// Reads a listing of `dir` and keeps it, as a READDIR does. Returns its verifier
+fn keep_listing(fuse: &Fuse, dir: u64) -> u64 {
+    let mut listing = fuse.listing(dir, 0).unwrap();
+    listing.read(0, |_| true).unwrap();
+    listing.keep();
+    listing.id
 }
 
 /// A directory that the filesystem makes itself, with the id of one being removed, and that only a

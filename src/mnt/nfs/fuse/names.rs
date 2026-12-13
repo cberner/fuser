@@ -169,11 +169,11 @@ impl Fuse {
             };
             // Locked, a directory found has the id, and is in `dir`, until it is removed
             let removals = is_dir.then(|| self.note_found_to_remove(entry.nodeid, dir));
-            self.call(opcode, dir, &[name, b"\0"])?;
+            let removed = self.call(opcode, dir, &[name, b"\0"]).map(drop);
             if let Some(removals) = removals {
-                self.note_removed(entry.nodeid, dir, removals);
+                self.note_removed(entry.nodeid, dir, removals, removed.is_ok());
             }
-            return Ok(());
+            return removed;
         }
     }
 
@@ -247,10 +247,11 @@ impl Fuse {
                 .map(|replaced| replaced.nodeid)
                 .map(|removed| (removed, self.note_found_to_remove(removed, to_dir)));
             let args = [arg.as_bytes(), from, b"\0", to, b"\0"];
-            self.call(fuse_opcode::FUSE_RENAME, from_dir, &args)?;
+            let renamed = self.call(fuse_opcode::FUSE_RENAME, from_dir, &args);
             if let Some((removed, removals)) = removed {
-                self.note_removed(removed, to_dir, removals);
+                self.note_removed(removed, to_dir, removals, renamed.is_ok());
             }
+            renamed?;
             if let Some(moved_dir) = moved_dir {
                 let moved = Answer::Moved { dir: to_dir };
                 self.note_node(moved_dir, &source.attr, moved);

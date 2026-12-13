@@ -150,7 +150,8 @@ a removed node's id to a new node, as one that frees ids as it removes nodes doe
 - The id is taken for a node of the type that the filesystem answered to the request sent last, as
   the kernel takes it.
 - A removed directory's id is taken for a new directory once an entry of it is answered to a request
-  sent since.
+  sent since, or, before its removal is answered, once one is found in another directory. No
+  listing of the removed directory is read on for the new one.
 - A file handle is only a node id, without its generation. A client that still holds the removed
   node's handle reaches the new node.
 
