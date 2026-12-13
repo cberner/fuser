@@ -135,108 +135,133 @@ pub(crate) struct AuthSys {
     pub(crate) gid: u32,
 }
 
-/// Answers one RPC call message with its reply, given what `arrived` said of it. None for what
-/// is not a call
+/// Decode once on arrival. The argument offset stays valid while the owned
+/// record moves from the connection reader to the worker.
+struct Header {
+    xid: u32,
+    target: Target,
+}
+
+enum Target {
+    RpcMismatch,
+    ProgramUnavailable,
+    VersionMismatch,
+    Procedure {
+        number: u32,
+        caller: Option<AuthSys>,
+        offset: usize,
+    },
+}
+
+impl Header {
+    fn decode<P: Program>(record: &[u8]) -> Option<Self> {
+        let mut message = Reader::new(record);
+        let xid = message.u32().ok()?;
+        if message.u32().ok()? != CALL {
+            return None;
+        }
+        if message.u32().ok()? != RPC_VERSION {
+            return Some(Self {
+                xid,
+                target: Target::RpcMismatch,
+            });
+        }
+        let program = message.u32().ok()?;
+        let version = message.u32().ok()?;
+        let number = message.u32().ok()?;
+        let caller = auth_sys(message.u32().ok()?, message.opaque().ok()?);
+        // Skip the verifier.
+        message.u32().ok()?;
+        message.opaque().ok()?;
+        let target = if program != P::PROGRAM {
+            Target::ProgramUnavailable
+        } else if version != P::VERSION {
+            Target::VersionMismatch
+        } else {
+            Target::Procedure {
+                number,
+                caller,
+                offset: record.len() - message.rest().len(),
+            }
+        };
+        Some(Self { xid, target })
+    }
+
+    fn procedure<'a>(&self, record: &'a [u8]) -> Option<(u32, &'a [u8])> {
+        match self.target {
+            Target::Procedure { number, offset, .. } => Some((number, &record[offset..])),
+            _ => None,
+        }
+    }
+
+    fn answer<P: Program>(&self, program: &P, record: &[u8], arrival: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.put_u32(self.xid);
+        out.put_u32(REPLY);
+        if !matches!(self.target, Target::RpcMismatch) {
+            out.put_u32(MSG_ACCEPTED);
+            out.put_u32(AUTH_NONE);
+            out.put_opaque(&[]);
+        }
+        match self.target {
+            Target::RpcMismatch => {
+                out.put_u32(MSG_DENIED);
+                out.put_u32(RPC_MISMATCH);
+                out.put_u32(RPC_VERSION);
+                out.put_u32(RPC_VERSION);
+            }
+            Target::ProgramUnavailable => out.put_u32(PROG_UNAVAIL),
+            Target::VersionMismatch => {
+                out.put_u32(PROG_MISMATCH);
+                out.put_u32(P::VERSION);
+                out.put_u32(P::VERSION);
+            }
+            Target::Procedure {
+                number: procedure,
+                caller,
+                offset,
+            } => {
+                let args = &record[offset..];
+                // A panic fails only this call. The worker serves the next one.
+                match catch_unwind(AssertUnwindSafe(|| {
+                    program.call(procedure, args, caller, arrival)
+                })) {
+                    Ok(Ok(results)) => {
+                        out.put_u32(SUCCESS);
+                        out.extend_from_slice(&results);
+                    }
+                    Ok(Err(CallError::NoProcedure)) => out.put_u32(PROC_UNAVAIL),
+                    Ok(Err(CallError::GarbageArgs)) => out.put_u32(GARBAGE_ARGS),
+                    Err(_) => {
+                        error!("RPC server: procedure {procedure} panicked");
+                        out.put_u32(SYSTEM_ERR);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn answer<P: Program>(program: &P, call: &[u8], arrival: u64) -> Option<Vec<u8>> {
-    let message = &mut Reader::new(call);
-    let xid = message.u32().ok()?;
-    if message.u32().ok()? != CALL {
-        return None;
-    }
-    let mut out = Vec::new();
-    out.put_u32(xid);
-    out.put_u32(REPLY);
-    if message.u32().ok()? != RPC_VERSION {
-        // The lowest and highest versions spoken
-        out.put_u32(MSG_DENIED);
-        out.put_u32(RPC_MISMATCH);
-        out.put_u32(RPC_VERSION);
-        out.put_u32(RPC_VERSION);
-        return Some(out);
-    }
-    let (program_number, version, procedure) = (
-        message.u32().ok()?,
-        message.u32().ok()?,
-        message.u32().ok()?,
-    );
-    // The credentials, then the verifier, which is not checked
-    let caller = auth_sys(message.u32().ok()?, message.opaque().ok()?);
-    message.u32().ok()?;
-    message.opaque().ok()?;
-    out.put_u32(MSG_ACCEPTED);
-    // The reply's verifier: none
-    out.put_u32(AUTH_NONE);
-    out.put_opaque(&[]);
-    if program_number != P::PROGRAM {
-        out.put_u32(PROG_UNAVAIL);
-        return Some(out);
-    }
-    if version != P::VERSION {
-        // The lowest and highest versions served
-        out.put_u32(PROG_MISMATCH);
-        out.put_u32(P::VERSION);
-        out.put_u32(P::VERSION);
-        return Some(out);
-    }
-    // A procedure that panics fails its own call, which is answered so that its sender does
-    // not wait for it. The thread goes on to answer others
-    let args = message.rest();
-    match catch_unwind(AssertUnwindSafe(|| {
-        program.call(procedure, args, caller, arrival)
-    })) {
-        Ok(Ok(results)) => {
-            out.put_u32(SUCCESS);
-            out.extend_from_slice(&results);
-        }
-        Ok(Err(CallError::NoProcedure)) => out.put_u32(PROC_UNAVAIL),
-        Ok(Err(CallError::GarbageArgs)) => out.put_u32(GARBAGE_ARGS),
-        Err(_) => {
-            error!("RPC server: procedure {procedure} panicked");
-            out.put_u32(SYSTEM_ERR);
-        }
-    }
-    Some(out)
+    Some(Header::decode::<P>(call)?.answer(program, call, arrival))
 }
 
-/// Tells `program` of a call message as it is read: see `Program::arrived`. What is no call
-/// to it is nothing to it
+#[cfg(test)]
 pub(crate) fn arrived<P: Program>(program: &P, call: &[u8]) -> (u64, Option<CallKey>) {
-    procedure_call::<P>(call).map_or((0, None), |(procedure, args)| {
-        program.arrived(procedure, args)
-    })
+    Header::decode::<P>(call)
+        .and_then(|h| h.procedure(call))
+        .map_or((0, None), |(procedure, args)| {
+            program.arrived(procedure, args)
+        })
 }
 
-/// Whether a call message has priority: one that `program` gives priority, and one that is
-/// answered without it, if at all
+#[cfg(test)]
 pub(crate) fn is_priority<P: Program>(program: &P, call: &[u8]) -> bool {
-    match procedure_call::<P>(call) {
-        Some((procedure, args)) => program.is_priority(procedure, args),
-        None => true,
-    }
-}
-
-/// The procedure that a call message calls of `P`, and its arguments. None for a message that
-/// is no such call
-fn procedure_call<P: Program>(call: &[u8]) -> Option<(u32, &[u8])> {
-    let message = &mut Reader::new(call);
-    // The xid, then the message type, RPC's version, the program and its version
-    message.u32().ok()?;
-    let header = [
-        message.u32().ok()?,
-        message.u32().ok()?,
-        message.u32().ok()?,
-        message.u32().ok()?,
-    ];
-    if header != [CALL, RPC_VERSION, P::PROGRAM, P::VERSION] {
-        return None;
-    }
-    let procedure = message.u32().ok()?;
-    // The credentials, then the verifier
-    message.u32().ok()?;
-    message.opaque().ok()?;
-    message.u32().ok()?;
-    message.opaque().ok()?;
-    Some((procedure, message.rest()))
+    Header::decode::<P>(call)
+        .and_then(|h| h.procedure(call))
+        .is_none_or(|(procedure, args)| program.is_priority(procedure, args))
 }
 
 /// Whom credentials name: no one unless they are AUTH_SYS ones that parse
@@ -296,7 +321,13 @@ struct Connection {
 }
 
 /// A call, when it was read, and what the program said of it then: see `Program::arrived`
-type QueuedCall = (Instant, u64, Option<CallKey>, Vec<u8>);
+struct QueuedCall {
+    read_at: Instant,
+    arrival: u64,
+    key: Option<CallKey>,
+    header: Header,
+    record: Vec<u8>,
+}
 
 /// Threads that answer a connection's calls
 struct Workers {
@@ -339,10 +370,9 @@ impl Lane {
     /// at most is queued
     fn push(&self, call: QueuedCall) -> bool {
         let mut queue = self.queue.lock();
-        let (_, _, key, _) = &call;
-        if key.is_some() {
+        if call.key.is_some() {
             let queued = queue.calls.len();
-            queue.calls.retain(|(_, _, other, _)| other != key);
+            queue.calls.retain(|other| other.key != call.key);
             let dropped = queued - queue.calls.len();
             if dropped > 0 {
                 debug!("RPC server: {dropped} calls replaced before they were taken up");
@@ -430,13 +460,28 @@ impl Connection {
                 Ok(call) => {
                     // Here, in the order the client sent them: the threads take calls up as
                     // they come free, and priority ones overtake those queued
-                    let (arrival, key) = arrived(&**program, &call);
-                    let lane = if is_priority(&**program, &call) {
+                    let Some(header) = Header::decode::<P>(&call) else {
+                        continue;
+                    };
+                    let (arrival, key, priority) = match header.procedure(&call) {
+                        Some((procedure, args)) => {
+                            let (arrival, key) = program.arrived(procedure, args);
+                            (arrival, key, program.is_priority(procedure, args))
+                        }
+                        None => (0, None, true),
+                    };
+                    let lane = if priority {
                         &priority_workers.calls.0
                     } else {
                         &workers.calls.0
                     };
-                    if !lane.push((Instant::now(), arrival, key, call)) {
+                    if !lane.push(QueuedCall {
+                        read_at: Instant::now(),
+                        arrival,
+                        key,
+                        header,
+                        record: call,
+                    }) {
                         break;
                     }
                 }
@@ -494,11 +539,9 @@ impl Connection {
 
     /// Answers one call, if it is one, and writes the reply. A connection that cannot be
     /// written to is ended
-    fn answer_call<P: Program>(&self, program: &P, (read_at, arrival, _, call): &QueuedCall) {
-        let queued = read_at.elapsed();
-        let Some(reply) = answer(program, call, *arrival) else {
-            return;
-        };
+    fn answer_call<P: Program>(&self, program: &P, call: &QueuedCall) {
+        let queued = call.read_at.elapsed();
+        let reply = call.header.answer(program, &call.record, call.arrival);
         let write_result = {
             let _writing = self.writing.lock();
             write_record(&mut &self.stream, &reply)
@@ -507,7 +550,7 @@ impl Connection {
             debug!("RPC server: replying failed: {err}");
             self.close();
         }
-        let elapsed = read_at.elapsed();
+        let elapsed = call.read_at.elapsed();
         if elapsed > SLOW_CALL {
             warn!("RPC call took {elapsed:?}, of which {queued:?} queued");
         } else {
