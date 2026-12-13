@@ -9,6 +9,7 @@ use crate::FileAttr;
 use crate::FileHandle;
 use crate::FileType;
 use crate::Filesystem;
+use crate::Forget;
 use crate::Generation;
 use crate::INodeNo;
 use crate::LockOwner;
@@ -170,6 +171,22 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         });
     }
 
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        let inner = self.inner.clone();
+        self.runtime.spawn(async move {
+            inner.forget(&[Forget::new(ino, nlookup)]).await;
+        });
+    }
+
+    fn batch_forget(&self, _req: &Request, nodes: &[Forget]) {
+        // The request's buffer is reused once this returns
+        let forgets = nodes.to_vec();
+        let inner = self.inner.clone();
+        self.runtime.spawn(async move {
+            inner.forget(&forgets).await;
+        });
+    }
+
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
@@ -239,6 +256,22 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         name: &OsStr,
     ) -> Result<LookupResponse>;
 
+    /// Give back lookups of inodes.
+    ///
+    /// Each successful [`lookup`](Self::lookup) adds one to the kernel's count of lookups of
+    /// that inode, and the kernel may use the inode until it has given all of them back. Each
+    /// of `forgets` gives back [`nlookup`](Forget::nlookup) lookups of one inode. A filesystem
+    /// that frees inodes subtracts that from its own count, and can free the inode once the
+    /// count reaches zero. Subtract rather than free outright: a forget and a lookup of the
+    /// same inode can run in either order.
+    ///
+    /// The kernel forgets inodes one at a time or several at once. Both arrive here, the
+    /// former as a slice of one. There is no reply, and no [`RequestContext`], because the
+    /// kernel names no caller for a forget. Not every inode is forgotten on unmount.
+    ///
+    /// The default does nothing, which suits a filesystem that never frees inodes.
+    async fn forget(&self, _forgets: &[Forget]) {}
+
     async fn getattr(
         &self,
         context: &RequestContext,
@@ -268,4 +301,136 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         offset: u64,
         builder: DirEntListBuilder<'_>,
     ) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::InitFlags;
+    use crate::SessionACL;
+    use crate::channel::Channel;
+    use crate::dev_fuse::DevFuse;
+    use crate::interrupt::InFlight;
+    use crate::ll::fuse_abi::fuse_opcode;
+    use crate::request::RequestWithSender;
+    use crate::session::FilesystemHolder;
+    use crate::session::SessionEventLoop;
+
+    /// Sends on what each `forget` was called with
+    struct ForgetRecorder(mpsc::Sender<Vec<(INodeNo, u64)>>);
+
+    #[async_trait::async_trait]
+    impl AsyncFilesystem for ForgetRecorder {
+        async fn lookup(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: &OsStr,
+        ) -> Result<LookupResponse> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<GetAttrResponse> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            _: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+            _: &mut Vec<u8>,
+        ) -> Result<()> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn readdir(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            _: DirEntListBuilder<'_>,
+        ) -> Result<()> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn forget(&self, forgets: &[Forget]) {
+            let forgets = forgets.iter().map(|f| (f.ino(), f.nlookup())).collect();
+            self.0.send(forgets).unwrap();
+        }
+    }
+
+    #[repr(C, align(8))]
+    struct AlignedRequest([u8; 80]);
+
+    /// A request for `nodeid` with the arguments `words`, as the kernel would send it
+    fn raw_request(opcode: fuse_opcode, nodeid: u64, words: &[u64]) -> AlignedRequest {
+        let len = 40 + 8 * words.len();
+        let mut data = AlignedRequest([0; 80]);
+        data.0[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        data.0[4..8].copy_from_slice(&(opcode as u32).to_ne_bytes());
+        data.0[8..16].copy_from_slice(&1u64.to_ne_bytes()); // unique
+        data.0[16..24].copy_from_slice(&nodeid.to_ne_bytes());
+        for (i, word) in words.iter().enumerate() {
+            data.0[40 + 8 * i..48 + 8 * i].copy_from_slice(&word.to_ne_bytes());
+        }
+        data
+    }
+
+    /// The kernel's two ways to forget both reach the one method, the first as a batch of one
+    #[test]
+    fn single_and_batched_forgets_reach_forget() {
+        let (sender, forgotten) = mpsc::channel();
+        let (_kernel, device) = UnixStream::pair().unwrap();
+        let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
+        let se = SessionEventLoop {
+            thread_name: "test".to_string(),
+            in_flight: Arc::new(InFlight::new([ch.sender()])),
+            index: 0,
+            ch,
+            filesystem: Arc::new(FilesystemHolder::new(TokioAdapter::new(ForgetRecorder(
+                sender,
+            )))),
+            allowed: SessionACL::All,
+            session_owner: nix::unistd::Uid::from_raw(0),
+            negotiated: InitFlags::empty(),
+            kernel_capabilities: InitFlags::empty(),
+            kernel_abi: None,
+        };
+        let dispatch = |request: AlignedRequest| {
+            let len = u32::from_ne_bytes(request.0[0..4].try_into().unwrap()) as usize;
+            RequestWithSender::new(se.ch.sender(), &request.0[..len], se.negotiated)
+                .unwrap()
+                .dispatch(&se);
+            forgotten.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+
+        // fuse_forget_in is the count alone, the inode being the header's
+        let single = dispatch(raw_request(fuse_opcode::FUSE_FORGET, 7, &[3]));
+        assert_eq!(single, [(INodeNo(7), 3)]);
+
+        // fuse_batch_forget_in is how many there are and padding, in one word of 64 bits
+        let count = u64::from_ne_bytes([2u32.to_ne_bytes(), [0; 4]].concat().try_into().unwrap());
+        let batch = dispatch(raw_request(
+            fuse_opcode::FUSE_BATCH_FORGET,
+            0,
+            &[count, 8, 1, 9, 5],
+        ));
+        assert_eq!(batch, [(INodeNo(8), 1), (INodeNo(9), 5)]);
+    }
 }

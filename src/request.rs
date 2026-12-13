@@ -14,11 +14,11 @@ use log::debug;
 use log::error;
 
 use crate::Filesystem;
+use crate::Forget;
 use crate::Owner;
 use crate::PollNotifier;
 use crate::Request;
 use crate::channel::ChannelSender;
-use crate::forget_one::ForgetOne;
 use crate::interrupt;
 use crate::interrupt::Begun;
 use crate::interrupt::Interrupted;
@@ -606,10 +606,7 @@ impl<'a> RequestWithSender<'a> {
                 return Err(Errno::ENOSYS);
             }
             ll::Operation::BatchForget(x) => {
-                filesystem.batch_forget(
-                    self.request_header(),
-                    ForgetOne::slice_from_inner(x.nodes()),
-                ); // no reply
+                filesystem.batch_forget(self.request_header(), Forget::slice_from_inner(x.nodes())); // no reply
             }
             ll::Operation::FAllocate(x) => {
                 filesystem.fallocate(

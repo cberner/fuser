@@ -55,6 +55,7 @@ jobs:
           cargo check --all-targets --target=aarch64-linux-android
           cargo test --all --features=libfuse,${{ matrix.features }}
           cargo test --all --features=${{ matrix.features }}
+          cargo test --lib --features experimental experimental::
           cargo doc --all --no-deps --features=${{ matrix.features }}
           make test_passthrough
 

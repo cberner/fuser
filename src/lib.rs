@@ -30,7 +30,7 @@ use serde::Serialize;
 
 pub use crate::access_flags::AccessFlags;
 pub use crate::bsd_file_flags::BsdFileFlags;
-use crate::forget_one::ForgetOne;
+pub use crate::forget::Forget;
 pub use crate::ll::Errno;
 pub use crate::ll::Generation;
 pub use crate::ll::RequestId;
@@ -90,7 +90,7 @@ mod dev_fuse;
 /// Experimental APIs
 #[cfg(feature = "experimental")]
 pub mod experimental;
-mod forget_one;
+mod forget;
 mod interrupt;
 mod ll;
 mod mnt;
@@ -752,9 +752,9 @@ pub trait Filesystem: Send + Sync + 'static {
 
     /// Like [`forget`](Self::forget), but take multiple forget requests at once for performance. The default
     /// implementation will fallback to `forget`.
-    fn batch_forget(&self, req: &Request, nodes: &[ForgetOne]) {
+    fn batch_forget(&self, req: &Request, nodes: &[Forget]) {
         for node in nodes {
-            self.forget(req, node.nodeid(), node.nlookup());
+            self.forget(req, node.ino(), node.nlookup());
         }
     }
 
