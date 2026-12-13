@@ -37,6 +37,7 @@ use crate::Errno;
 use crate::FileType;
 use crate::INodeNo;
 use crate::InitFlags;
+use crate::ReplyData;
 use crate::ReplyDirectory;
 use crate::SessionACL;
 
@@ -2989,6 +2990,49 @@ fn a_retransmission_waits_for_the_request_it_repeats() {
     harness.counters.answer_held(Held::Reads);
     reading.join().unwrap();
     assert_eq!(reads(&harness), 3);
+    harness.finish();
+}
+
+/// A request given up on is answered while the same request, sent anew once another had the
+/// slot, is being answered. To the byte the two are one, and the slot is the second one's:
+/// the first does not free it, and a retransmission waits for the second
+#[test]
+fn a_request_given_up_on_leaves_the_slot_to_the_same_one_sent_anew() {
+    let mut harness = start(false);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let large = large_file(&mut harness);
+    harness.counters.hold(Held::Reads);
+    // A read, another request under its sequence id, as after a reconnection, and the read
+    // again
+    let read = read_large_file(&mut harness, &large);
+    let first = harness.send_from_thread(&read);
+    harness.counters.wait_for_held(Held::Reads, 1);
+    let other = vec![read[0].clone(), (OP_PUTROOTFH, vec![])];
+    assert_eq!(
+        compound_result(&other, &harness.compound_raw(1, &other)).0,
+        0
+    );
+    let second = harness.send_from_thread(&read);
+    harness.counters.wait_for_held(Held::Reads, 2);
+    harness.counters.hold_no_more(Held::Reads);
+    // The filesystem answers the first, with what the second is not answered
+    let mut held = harness
+        .counters
+        .take_held::<ReplyData>(Held::Reads)
+        .into_iter();
+    held.next().unwrap().data(&[1; 10_000]);
+    first.join().unwrap();
+    let retransmitted = harness.send_from_thread(&read);
+    wait_until("the retransmission waiting, or answered", || {
+        retransmitted.is_finished() || harness.nfs.has_waiting_retransmission(&session)
+    });
+    held.next().unwrap().data(&[7; 10_000]);
+    let reply = second.join().unwrap();
+    let (status, body) = compound_result(&read, &reply);
+    assert_eq!(status, 0);
+    assert_eq!(body[8..], [7; 10_000]);
+    assert_eq!(retransmitted.join().unwrap(), reply);
     harness.finish();
 }
 
