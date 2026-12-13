@@ -385,14 +385,14 @@ fn commit_args() -> Vec<u8> {
 
 /// Sends a COMPOUND's call message, returning the whole of its reply
 fn send_compound(nfs: &Nfs4, call: &[u8]) -> Vec<u8> {
-    answer_read(nfs, call, rpc::arrived(nfs, call).0)
+    answer_read(nfs, call, rpc::test::arrived(nfs, call).0)
 }
 
 /// Answers a COMPOUND's call message, of which the server said `arrival` as it read it,
 /// returning the whole of its reply
 fn answer_read(nfs: &Nfs4, call: &[u8], arrival: u64) -> Vec<u8> {
     let xid = u32::from_be_bytes(call[..4].try_into().unwrap());
-    let reply = rpc::answer(nfs, call, arrival).unwrap();
+    let reply = rpc::test::answer(nfs, call, arrival).unwrap();
     let (stat, results) = accepted(&reply, xid);
     assert_eq!(stat, 0);
     results
@@ -443,7 +443,7 @@ impl Harness {
     /// `answer_read` answers it with
     fn read_now(&mut self, ops: &[(u32, Vec<u8>)]) -> (Vec<u8>, u64) {
         let call = self.compound_call(1, ops, Some((test_user().uid, test_user().gid)));
-        let arrival = rpc::arrived(&*self.nfs, &call).0;
+        let arrival = rpc::test::arrived(&*self.nfs, &call).0;
         (call, arrival)
     }
 
@@ -1314,7 +1314,7 @@ fn calls_without_the_filesystem_have_priority() {
     harness.start_session();
     let ids = Some((test_user().uid, test_user().gid));
     let nfs = harness.nfs.clone();
-    let is_priority = |call: &[u8]| rpc::is_priority(&*nfs, call);
+    let is_priority = |call: &[u8]| rpc::test::is_priority(&*nfs, call);
     assert!(is_priority(&call_message_as(1, NFS, 4, 0, &[], None)));
     // SEQUENCE alone, which a client renews its lease with, and what sets sessions up
     let sequence = harness.next_sequence(false);
@@ -1794,7 +1794,8 @@ fn idle_handles_are_released() {
 fn rpc_errors() {
     let harness = start(false);
     let nfs = &*harness.nfs;
-    let answer = |call: &[u8]| rpc::answer(nfs, call, rpc::arrived(nfs, call).0).unwrap();
+    let answer =
+        |call: &[u8]| rpc::test::answer(nfs, call, rpc::test::arrived(nfs, call).0).unwrap();
     // NFS version 4 only, and not the MOUNT program
     for version in [3, 5] {
         let (stat, rest) = accepted(&answer(&call_message(1, NFS, version, 0, &[])), 1);

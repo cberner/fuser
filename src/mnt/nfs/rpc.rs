@@ -243,27 +243,6 @@ impl Header {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn answer<P: Program>(program: &P, call: &[u8], arrival: u64) -> Option<Vec<u8>> {
-    Some(Header::decode::<P>(call)?.answer(program, call, arrival))
-}
-
-#[cfg(test)]
-pub(crate) fn arrived<P: Program>(program: &P, call: &[u8]) -> (u64, Option<CallKey>) {
-    Header::decode::<P>(call)
-        .and_then(|h| h.procedure(call))
-        .map_or((0, None), |(procedure, args)| {
-            program.arrived(procedure, args)
-        })
-}
-
-#[cfg(test)]
-pub(crate) fn is_priority<P: Program>(program: &P, call: &[u8]) -> bool {
-    Header::decode::<P>(call)
-        .and_then(|h| h.procedure(call))
-        .is_none_or(|(procedure, args)| program.is_priority(procedure, args))
-}
-
 /// Whom credentials name: no one unless they are AUTH_SYS ones that parse
 fn auth_sys(flavor: u32, body: &[u8]) -> Option<AuthSys> {
     if flavor != AUTH_SYS {
@@ -723,9 +702,27 @@ impl<P: Program> Server<P> {
 }
 
 #[cfg(test)]
-mod test {
+pub(super) mod test {
     use super::super::socket_dir::SocketDir;
     use super::*;
+
+    pub(crate) fn answer<P: Program>(program: &P, call: &[u8], arrival: u64) -> Option<Vec<u8>> {
+        Some(Header::decode::<P>(call)?.answer(program, call, arrival))
+    }
+
+    pub(crate) fn arrived<P: Program>(program: &P, call: &[u8]) -> (u64, Option<CallKey>) {
+        Header::decode::<P>(call)
+            .and_then(|h| h.procedure(call))
+            .map_or((0, None), |(procedure, args)| {
+                program.arrived(procedure, args)
+            })
+    }
+
+    pub(crate) fn is_priority<P: Program>(program: &P, call: &[u8]) -> bool {
+        Header::decode::<P>(call)
+            .and_then(|h| h.procedure(call))
+            .is_none_or(|(procedure, args)| program.is_priority(procedure, args))
+    }
 
     #[test]
     fn records_are_joined_from_fragments() {
@@ -884,7 +881,7 @@ mod test {
     #[test]
     fn calls_are_answered_or_refused() {
         let echo = Echo::default();
-        let answer = |call: &[u8]| super::answer(&echo, call, 0).unwrap();
+        let answer = |call: &[u8]| self::answer(&echo, call, 0).unwrap();
         // The caller AUTH_SYS names, or none
         let (stat, rest) = accepted(&answer(&call(1, 400_000, 7, 1, Some(501))), 1);
         assert_eq!(
@@ -916,7 +913,7 @@ mod test {
         );
         // A reply is not answered
         call[4..8].copy_from_slice(&REPLY.to_be_bytes());
-        assert!(super::answer(&echo, &call, 0).is_none());
+        assert!(self::answer(&echo, &call, 0).is_none());
     }
 
     /// A server of the test program, running. Returns where its socket is, what stops it, and
