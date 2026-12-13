@@ -31,10 +31,10 @@ use crate::ll::fuse_abi::fuse_out_header;
 /// How many nodes are kept as invalidated before all of them are taken to be
 const INVALIDATED_MAX: usize = 1 << 12;
 
-/// How long the readers of a closed connection wait for an answer that a request still follows,
-/// with nothing else left to read. The session could not end otherwise, should the answer
-/// never come
-const FOLLOWING_WAIT: Duration = Duration::from_secs(10);
+/// How long the readers of a closed connection wait for a release that is still to come, with
+/// nothing else left to read: one that follows an answer, or that of a file still open. The
+/// session could not end otherwise, should it never come
+const RELEASE_WAIT: Duration = Duration::from_secs(10);
 
 /// Who a request is made on behalf of
 #[derive(Debug, Clone, Copy)]
@@ -49,13 +49,30 @@ pub(crate) type Request<'a> = (fuse_opcode, u64, &'a [u8]);
 /// A request whose reply is waited for
 #[derive(Debug)]
 struct Pending {
-    /// Where its reply goes, until the connection closes
+    /// It opens a file or a directory: see `State::open`
+    opens: bool,
+    /// Where its reply goes: until the connection closes or, as what it opens is then still
+    /// to be released, until the connection ends
     reply: Option<mpsc::SyncSender<Vec<u8>>>,
     /// The session has read it: the kernel's FR_SENT
     read: bool,
     /// Its caller was interrupted: the kernel's FR_INTERRUPTED. FUSE_INTERRUPT is queued for
     /// it once, when the session has read it
     interrupted: bool,
+}
+
+/// How far a connection is from its end
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Open,
+    /// Closed: no request is taken but the release of what is still open, which its readers
+    /// wait for
+    Closed,
+    /// Nothing is taken, and its readers end as an unmount would have them
+    Ended,
+    /// As `Ended`, but its readers end with an error
+    Failed,
 }
 
 #[derive(Debug, Default)]
@@ -69,9 +86,11 @@ struct State {
     next_unique: u64,
     /// Requests submitted so far
     submitted: u64,
-    closed: bool,
-    /// Set by `fail`: the session then ends with an error rather than as an unmount would
-    failed: bool,
+    phase: Phase,
+    /// How many files and directories are open, or may yet be: the requests that open one,
+    /// less those that failed, and less the releases queued since. Counted here, with what
+    /// is queued, so that no reader ends between the answer to an open and its release
+    open: usize,
     /// The session answered FUSE_INTERRUPT with ENOSYS, so none is sent again, as the kernel
     /// does
     no_interrupts: bool,
@@ -114,6 +133,26 @@ impl State {
         Ok((unique, request))
     }
 
+    /// Counts one fewer as open: what a request did not open after all, or what is released.
+    /// Never below none, so that a release no open was counted for, which only a bug would
+    /// queue, does not have the readers end before another's
+    fn one_fewer_open(&mut self) {
+        self.open = self.open.saturating_sub(1);
+    }
+
+    /// Leaves those that wait for a reply to see it fail: all but, with `but_opens`, those
+    /// whose request opens. A request whose caller was interrupted before is still followed
+    /// by its interrupt once read, which is dropped should it be answered first
+    fn drop_replies(&mut self, but_opens: bool) {
+        self.pending.retain(|_, pending| {
+            if but_opens && pending.opens {
+                return true;
+            }
+            pending.reply = None;
+            pending.interrupted
+        });
+    }
+
     /// Queues FUSE_INTERRUPT for the request `unique`, which the session has read, ahead of
     /// every other request
     fn queue_interrupt(&mut self, unique: u64) {
@@ -149,8 +188,8 @@ pub(crate) struct Invalidated {
 pub(crate) struct Transport {
     state: Mutex<State>,
     readable: Condvar,
-    /// `FOLLOWING_WAIT`, but where a test has it time out
-    following_wait: Duration,
+    /// `RELEASE_WAIT`, but where a test has it time out
+    release_wait: Duration,
 }
 
 impl Default for Transport {
@@ -158,7 +197,7 @@ impl Default for Transport {
         Self {
             state: Mutex::default(),
             readable: Condvar::new(),
-            following_wait: FOLLOWING_WAIT,
+            release_wait: RELEASE_WAIT,
         }
     }
 }
@@ -188,12 +227,18 @@ impl Transport {
         interrupted: bool,
     ) -> Result<(u64, mpsc::Receiver<Vec<u8>>), Errno> {
         let mut state = self.state.lock();
-        if state.closed {
+        if state.phase != Phase::Open {
             return Err(Errno::ENOTCONN);
         }
+        let opens = matches!(
+            opcode,
+            fuse_opcode::FUSE_OPEN | fuse_opcode::FUSE_CREATE | fuse_opcode::FUSE_OPENDIR
+        );
         let (unique, request) = state.request(opcode, nodeid, caller, args)?;
         let (sender, receiver) = mpsc::sync_channel(1);
+        state.open += usize::from(opens);
         let pending = Pending {
+            opens,
             reply: Some(sender),
             read: false,
             interrupted,
@@ -205,27 +250,47 @@ impl Transport {
         Ok((unique, receiver))
     }
 
-    /// Queues `first`, and `then` for once the session has answered `first`: as the kernel
-    /// sends a file's release only once its flush has been answered. So the session sees them
-    /// in turn whichever of its threads reads them, and whichever thread the filesystem answers
-    /// on. Neither reply is waited for. Fails with `ENOTCONN` once the connection has been closed
-    pub(crate) fn submit_in_turn(
+    /// Queues the release of what a request opened. With `flush`, that is queued in its place,
+    /// and the release for once the session has answered it: as the kernel sends a file's
+    /// release only once its flush has been answered. So the session sees them in turn
+    /// whichever of its threads reads them, and whichever thread the filesystem answers on.
+    /// Neither reply is waited for. A closed connection takes it too, as its readers wait for
+    /// it: it fails with `ENOTCONN` once they have ended
+    pub(crate) fn submit_release(
         &self,
         caller: Caller,
-        first: Request<'_>,
-        then: Request<'_>,
+        flush: Option<Request<'_>>,
+        release: Request<'_>,
     ) -> Result<(), Errno> {
         let mut state = self.state.lock();
-        if state.closed {
+        if matches!(state.phase, Phase::Ended | Phase::Failed) {
             return Err(Errno::ENOTCONN);
         }
-        let (answered, first) = state.request(first.0, first.1, caller, &[first.2])?;
-        let then = state.request(then.0, then.1, caller, &[then.2])?;
-        state.requests.push_back((answered, first));
-        state.following.insert(answered, then);
-        drop(state);
-        self.readable.notify_one();
+        let flush = match flush {
+            Some(flush) => Some(state.request(flush.0, flush.1, caller, &[flush.2])?),
+            None => None,
+        };
+        let release = state.request(release.0, release.1, caller, &[release.2])?;
+        match flush {
+            Some((answered, flush)) => {
+                state.requests.push_back((answered, flush));
+                state.following.insert(answered, release);
+            }
+            None => state.requests.push_back(release),
+        }
+        state.one_fewer_open();
+        self.wake(&state);
         Ok(())
+    }
+
+    /// Wakes a reader for what was queued, or every reader once the connection has closed:
+    /// each then waits also to end, once nothing is left to wait for
+    fn wake(&self, state: &State) {
+        if state.phase == Phase::Open {
+            self.readable.notify_one();
+        } else {
+            self.readable.notify_all();
+        }
     }
 
     /// Asks the session to interrupt the request `unique`, as the kernel does for a request
@@ -236,7 +301,7 @@ impl Transport {
     /// request be answered before it is read
     pub(crate) fn interrupt(&self, unique: u64) {
         let mut state = self.state.lock();
-        if state.closed || state.no_interrupts {
+        if state.phase != Phase::Open || state.no_interrupts {
             return;
         }
         let Some(pending) = state.pending.get_mut(&unique) else {
@@ -252,11 +317,12 @@ impl Transport {
     }
 
     /// What reading `/dev/fuse` does: blocks until a request is queued. Once the connection is
-    /// closed, the requests still queued are delivered, and those that follow an answer once
-    /// it has come, then `ENODEV`, which ends the session as an unmount would, or `EIO` after
-    /// `fail`
+    /// closed, the requests still queued are delivered, those that follow an answer once it
+    /// has come, and the releases of what is still open as they are queued, then `ENODEV`,
+    /// which ends the session as an unmount would, or `EIO` after `fail`
     pub(crate) fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
         let mut state = self.state.lock();
+        let mut timed_out = false;
         loop {
             if let Some((unique, request)) = state.requests.pop_front() {
                 let Some(destination) = buffer.get_mut(..request.len()) else {
@@ -268,7 +334,10 @@ impl Transport {
                         buffer.len()
                     );
                     // Its caller then sees it fail, rather than wait for a reply
-                    state.pending.remove(&unique);
+                    let unread = state.pending.remove(&unique);
+                    if unread.is_some_and(|pending| pending.opens) {
+                        state.one_fewer_open();
+                    }
                     return Err(Errno::EIO);
                 };
                 destination.copy_from_slice(&request);
@@ -284,28 +353,34 @@ impl Transport {
                 }
                 return Ok(request.len());
             }
-            if !state.closed {
-                self.readable.wait(&mut state);
-            } else if state.failed {
-                return Err(Errno::EIO);
-            } else if state.following.is_empty() {
-                return Err(Errno::ENODEV);
-            } else if self
-                .readable
-                .wait_for(&mut state, self.following_wait)
-                .timed_out()
-            {
-                // Read all the same, so that the filesystem is told of what follows before
-                // the session ends: of a file's release, where it did not answer the flush
-                log::warn!(
-                    "The filesystem has not answered {} requests: no longer waiting for them \
-                     with those that follow",
-                    state.following.len()
-                );
-                let mut overdue: Vec<_> = state.following.drain().map(|(_, then)| then).collect();
-                overdue.sort_unstable_by_key(|(unique, _)| *unique);
-                state.requests.extend(overdue);
-                self.readable.notify_all();
+            let waited_for = state.following.len() + state.open;
+            match state.phase {
+                Phase::Open => self.readable.wait(&mut state),
+                Phase::Failed => return Err(Errno::EIO),
+                Phase::Ended => return Err(Errno::ENODEV),
+                Phase::Closed if waited_for == 0 => state.phase = Phase::Ended,
+                Phase::Closed if !timed_out => {
+                    let waited = self.readable.wait_for(&mut state, self.release_wait);
+                    timed_out = waited.timed_out();
+                }
+                Phase::Closed => {
+                    // What follows is read all the same, so that the filesystem is told of it
+                    // before the session ends: of a file's release, where it did not answer
+                    // the flush. Whoever waits for the answer to an open sees it fail
+                    log::warn!(
+                        "The filesystem has not answered {} requests, and {} files or \
+                         directories are still open: no longer waiting for them",
+                        state.following.len(),
+                        state.open
+                    );
+                    state.phase = Phase::Ended;
+                    state.drop_replies(false);
+                    let mut overdue: Vec<_> =
+                        state.following.drain().map(|(_, then)| then).collect();
+                    overdue.sort_unstable_by_key(|(unique, _)| *unique);
+                    state.requests.extend(overdue);
+                    self.readable.notify_all();
+                }
             }
         }
     }
@@ -351,15 +426,15 @@ impl Transport {
             let interrupt = header.unique | 1;
             state.requests.retain(|(unique, _)| *unique != interrupt);
         }
+        let opened_none = header.error != 0 && pending.as_ref().is_some_and(|p| p.opens);
+        if opened_none {
+            state.one_fewer_open();
+        }
         let sender = pending.and_then(|pending| pending.reply);
-        if let Some(then) = state.following.remove(&header.unique) {
-            state.requests.push_back(then);
-            // Each reader of a closed connection waits for this, or to end once nothing follows
-            if state.closed {
-                self.readable.notify_all();
-            } else {
-                self.readable.notify_one();
-            }
+        let then = state.following.remove(&header.unique);
+        if opened_none || then.is_some() {
+            state.requests.extend(then);
+            self.wake(&state);
         }
         drop(state);
         if let Some(sender) = sender {
@@ -369,25 +444,43 @@ impl Transport {
         Ok(())
     }
 
-    /// Ends the connection. Requests already queued are still delivered, as are those that
+    /// Closes the connection. Requests already queued are still delivered, as are those that
     /// follow an answer, but their replies go nowhere, and requests still waiting for one see
-    /// it fail. One whose caller was interrupted before is still followed by its interrupt once
-    /// read, which is dropped should it be answered first
+    /// it fail. Not so one that opens a file or a directory: its caller is still answered, to
+    /// release what it opened, which the connection still takes. Its readers end once nothing
+    /// is open: see `receive`
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
-        state.closed = true;
-        state.pending.retain(|_, pending| {
-            pending.reply = None;
-            pending.interrupted
-        });
+        if state.phase != Phase::Open {
+            return;
+        }
+        state.phase = Phase::Closed;
+        state.drop_replies(true);
         drop(state);
         self.readable.notify_all();
     }
 
-    /// Ends the connection as `close` does, but so that the session reports an error
+    /// Ends the connection, which no reader is left to read: whoever still waits for the
+    /// answer to an open sees it fail, and no release is taken from then on
+    pub(crate) fn readers_gone(&self) {
+        self.end(Phase::Ended);
+    }
+
+    /// Ends the connection as `readers_gone` does, though it has readers: they wait for no
+    /// release, and the session reports an error
     pub(crate) fn fail(&self) {
-        self.state.lock().failed = true;
-        self.close();
+        self.end(Phase::Failed);
+    }
+
+    /// Ends the connection as `ended` says, unless it has failed
+    fn end(&self, ended: Phase) {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Failed {
+            state.phase = ended;
+        }
+        state.drop_replies(false);
+        drop(state);
+        self.readable.notify_all();
     }
 
     /// How many requests have been submitted
@@ -412,7 +505,7 @@ impl Transport {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.state.lock().closed
+        self.state.lock().phase != Phase::Open
     }
 }
 
@@ -643,9 +736,14 @@ mod test {
 
     /// Answers a request as the session does one it has nothing to say to
     fn answer(transport: &Transport, unique: u64) {
+        answer_with(transport, unique, 0);
+    }
+
+    /// Answers a request with an error, or with none should `errno` be 0
+    fn answer_with(transport: &Transport, unique: u64, errno: i32) {
         let header = fuse_out_header {
             len: size_of::<fuse_out_header>() as u32,
-            error: 0,
+            error: -errno,
             unique,
         };
         transport.send(&[IoSlice::new(header.as_bytes())]).unwrap();
@@ -658,7 +756,48 @@ mod test {
     fn close_file(transport: &Transport, node: u64) {
         let flush = (fuse_opcode::FUSE_FLUSH, node, &[][..]);
         let release = (fuse_opcode::FUSE_RELEASE, node, &[][..]);
-        transport.submit_in_turn(CALLER, flush, release).unwrap();
+        transport
+            .submit_release(CALLER, Some(flush), release)
+            .unwrap();
+    }
+
+    /// Queues the release of a file, with no flush before it
+    fn release_file(transport: &Transport, node: u64) -> Result<(), Errno> {
+        transport.submit_release(CALLER, None, (fuse_opcode::FUSE_RELEASE, node, &[]))
+    }
+
+    /// As at shutdown, with files that calls are opening still
+    #[test]
+    fn a_closed_connection_ends_once_what_was_opened_is_released() {
+        let transport = Transport::default();
+        let open = |node| {
+            transport
+                .submit(fuse_opcode::FUSE_OPEN, node, CALLER, &[])
+                .unwrap()
+        };
+        let (opened, opened_reply) = open(7);
+        let (failed, failed_reply) = open(8);
+        let (_, other_reply) = transport
+            .submit(fuse_opcode::FUSE_GETATTR, 1, CALLER, &[])
+            .unwrap();
+        for _ in 0..3 {
+            next(&transport).unwrap();
+        }
+        transport.close();
+        // Only who opens is still answered, to release what it opened
+        assert!(other_reply.recv().is_err());
+        answer(&transport, opened);
+        assert!(opened_reply.recv().is_ok());
+        release_file(&transport, 7).unwrap();
+        // An open that failed leaves nothing to wait for
+        answer_with(&transport, failed, libc::EACCES);
+        assert!(failed_reply.recv().is_ok());
+        let waiting = std::time::Instant::now();
+        assert_eq!(next(&transport).unwrap().0, RELEASE);
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+        assert!(waiting.elapsed() < RELEASE_WAIT);
+        // No release is taken once the readers have ended
+        assert_eq!(release_file(&transport, 9).unwrap_err(), Errno::ENOTCONN);
     }
 
     #[test]
@@ -688,16 +827,6 @@ mod test {
         answer(&transport, flush);
         assert_eq!(next(&transport).unwrap().0, RELEASE);
         assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
-        assert_eq!(
-            transport
-                .submit_in_turn(
-                    CALLER,
-                    (fuse_opcode::FUSE_FLUSH, 9, &[]),
-                    (fuse_opcode::FUSE_RELEASE, 9, &[])
-                )
-                .unwrap_err(),
-            Errno::ENOTCONN
-        );
     }
 
     /// As the event loops of a session with several threads read, each answering what it read
@@ -750,7 +879,7 @@ mod test {
     #[test]
     fn an_answer_that_does_not_come_does_not_keep_the_session_from_ending() {
         let transport = Transport {
-            following_wait: Duration::from_millis(50),
+            release_wait: Duration::from_millis(50),
             ..Transport::default()
         };
         close_file(&transport, 7);
@@ -759,8 +888,34 @@ mod test {
         // The flush is not answered: its release is read all the same, in the end
         let waiting = std::time::Instant::now();
         assert_eq!(next(&transport).unwrap().0, RELEASE);
-        assert!(waiting.elapsed() >= transport.following_wait);
+        assert!(waiting.elapsed() >= transport.release_wait);
         assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+
+        // Nor does an open that is not answered, whose caller then sees it fail
+        let transport = Transport {
+            release_wait: Duration::from_millis(50),
+            ..Transport::default()
+        };
+        let open = |transport: &Transport| {
+            let opcode = fuse_opcode::FUSE_OPENDIR;
+            let (_, reply) = transport.submit(opcode, 7, CALLER, &[]).unwrap();
+            next(transport).unwrap();
+            reply
+        };
+        let reply = open(&transport);
+        transport.close();
+        let waiting = std::time::Instant::now();
+        assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
+        assert!(waiting.elapsed() >= transport.release_wait);
+        assert!(reply.recv().is_err());
+
+        // A session that ended by itself reads no answer to wait for
+        let transport = Transport::default();
+        let reply = open(&transport);
+        transport.close();
+        transport.readers_gone();
+        assert!(reply.recv().is_err());
+        assert_eq!(release_file(&transport, 7).unwrap_err(), Errno::ENOTCONN);
 
         // A session that is to end with an error does not wait
         let transport = Transport::default();

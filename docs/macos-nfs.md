@@ -96,6 +96,10 @@ it.
 - What `flush` fails with is logged, and does not reach `close`: the macOS client loses count of a
   file's opens when closing one fails. `write` and `fsync` are where to report that data was not
   written.
+- What is still open when the session ends, as at an unmount, is released before `destroy`: also
+  what a request is opening or using just then, which the session waits for. It waits no longer
+  once ten seconds pass with an `open` or a `flush` unanswered and nothing else to do: what that
+  `open` opens is then not released.
 
 ### Locks
 

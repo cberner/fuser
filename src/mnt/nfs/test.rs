@@ -349,6 +349,8 @@ pub(crate) enum Held {
     /// Answered as done, and not counted among the `closes`
     Flushes,
     Readdirs,
+    /// Of files, each by a handle that is its node's id
+    Opens,
     Opendirs,
     Rmdirs,
     Mkdirs,
@@ -864,7 +866,8 @@ impl Filesystem for MemFs {
         if self.counters.handles_by_access.load(Ordering::SeqCst) {
             reply.opened(FileHandle(handle_by_access(ino.0, access)), flags);
         } else if !self.counters.paired_opens.load(Ordering::SeqCst) {
-            reply.opened(FileHandle(ino.0), flags);
+            let answer = move |reply: ReplyOpen| reply.opened(FileHandle(ino.0), flags);
+            self.counters.answer(Held::Opens, reply, answer);
         } else if let Some(first) = self.first_open.lock().take() {
             first.opened(FileHandle(1), flags);
             reply.opened(FileHandle(2), flags);
@@ -2942,6 +2945,25 @@ fn listings_are_released_at_shutdown_but_not_under_their_reads() {
     await_releases(fuse);
     // Each released once: a second release would wrap the count
     assert_eq!(counters.open_dirs.load(Ordering::SeqCst), 0);
+    mounted.finish();
+}
+
+/// A directory whose open the filesystem answers only once the session shuts down is released
+/// all the same, before the filesystem is destroyed: the session waits for its release
+#[test]
+fn a_directory_opened_as_the_session_shuts_down_is_released() {
+    let mounted = mount();
+    let (fuse, counters) = (&mounted.fuse, &mounted.counters);
+    counters.hold(Held::Opendirs);
+    std::thread::scope(|scope| {
+        let _answer = OnDrop(|| counters.let_held_go());
+        let listing = scope.spawn(|| fuse.listing(ROOT, 0).map(drop));
+        counters.wait_for_held(Held::Opendirs, 1);
+        fuse.shutdown();
+        counters.answer_held(Held::Opendirs);
+        // Its READDIR was told of the handle, to release it: no listing is kept any more
+        assert_eq!(listing.join().unwrap(), Err(libc::ENOTCONN));
+    });
     mounted.finish();
 }
 

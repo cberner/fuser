@@ -46,6 +46,8 @@ pub(super) struct State {
     pub(super) sessions: HashMap<[u8; 16], Session>,
     /// Opens, and lock-owners' locks through them, each by the id its stateid carries
     pub(super) opens: HashMap<u64, Open>,
+    /// `Nfs4::shutdown` has closed every open, and none is made from then on
+    pub(super) shut_down: bool,
     pub(super) locks: HashMap<u64, LockState>,
     /// The ids FUSE locks carry for lock-owners
     pub(super) lock_owners: HashMap<Owner, u64>,
