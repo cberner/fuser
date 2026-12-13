@@ -266,6 +266,11 @@ fn node_of(handle: &[u8]) -> u64 {
     u64::from_be_bytes(handle.try_into().unwrap())
 }
 
+/// A PUTFH of `handle`, which the operations after it in a compound are about
+fn putfh(handle: &[u8]) -> (u32, Vec<u8>) {
+    (OP_PUTFH, opaque_args(handle))
+}
+
 fn opaque_args(data: &[u8]) -> Vec<u8> {
     args(|out| out.put_opaque(data))
 }
@@ -329,11 +334,7 @@ fn listing_args(cookie: u64, verifier: u64, maxcount: u32, attrs: &[u32]) -> Vec
 
 /// SAVEFH of `from`, then `to` as the current handle: what RENAME and LINK work on
 fn saved_and_current(from: &[u8], to: &[u8]) -> Ops {
-    vec![
-        (OP_PUTFH, opaque_args(from)),
-        (OP_SAVEFH, Vec::new()),
-        (OP_PUTFH, opaque_args(to)),
-    ]
+    vec![putfh(from), (OP_SAVEFH, Vec::new()), putfh(to)]
 }
 
 /// A RENAME of `from` in the directory `from_dir` to `to` in the directory `to_dir`
@@ -349,7 +350,7 @@ fn rename_ops(from_dir: &[u8], from: &[u8], to_dir: &[u8], to: &[u8]) -> Ops {
 
 /// A REMOVE of `name` from the directory `dir`
 fn remove_ops(dir: &[u8], name: &[u8]) -> Ops {
-    vec![(OP_PUTFH, opaque_args(dir)), (OP_REMOVE, opaque_args(name))]
+    vec![putfh(dir), (OP_REMOVE, opaque_args(name))]
 }
 
 /// SETATTR's arguments to set one attribute to `value`, without an open
@@ -493,15 +494,12 @@ impl Harness {
 
     /// The handle of `name` in `dir`
     fn lookup(&mut self, dir: &[u8], name: &str) -> Vec<u8> {
-        self.current_handle(&[
-            (OP_PUTFH, opaque_args(dir)),
-            (OP_LOOKUP, opaque_args(name.as_bytes())),
-        ])
+        self.current_handle(&[putfh(dir), (OP_LOOKUP, opaque_args(name.as_bytes()))])
     }
 
     /// The values of the attributes `bits` of `file`, after checking all were answered
     fn attrs(&mut self, file: &[u8], bits: &[u32]) -> Vec<u8> {
-        let body = self.ok(&[(OP_PUTFH, opaque_args(file)), (OP_GETATTR, bitmap_of(bits))]);
+        let body = self.ok(&[putfh(file), (OP_GETATTR, bitmap_of(bits))]);
         let mut reader = Reader::new(&body);
         let mut mask: Vec<u32> = (0..reader.u32().unwrap())
             .map(|_| reader.u32().unwrap())
@@ -519,7 +517,7 @@ impl Harness {
     /// Makes a directory `name` in `dir`, with a mode: its handle
     fn make_dir(&mut self, dir: &[u8], name: &str, mode: u32) -> Vec<u8> {
         self.current_handle(&[
-            (OP_PUTFH, opaque_args(dir)),
+            putfh(dir),
             (
                 OP_CREATE,
                 create_args(NF4DIR, &[], name.as_bytes(), Some(mode)),
@@ -529,7 +527,7 @@ impl Harness {
 
     /// The directory that LOOKUPP finds a directory in
     fn parent(&mut self, dir: &[u8]) -> Vec<u8> {
-        self.current_handle(&[(OP_PUTFH, opaque_args(dir)), (OP_LOOKUPP, Vec::new())])
+        self.current_handle(&[putfh(dir), (OP_LOOKUPP, Vec::new())])
     }
 
     /// A regular file, made by the filesystem as another client's OPEN would: its handle
@@ -672,7 +670,7 @@ fn write_on(session: &[u8; 16], slot: u32, sequence: u32, file: &[u8], data: &[u
     });
     vec![
         sequence_on(session, slot, sequence),
-        (OP_PUTFH, opaque_args(file)),
+        putfh(file),
         (OP_WRITE, write),
     ]
 }
@@ -748,7 +746,7 @@ fn mount_and_the_pseudo_root() {
     ];
     assert_eq!(harness.ok(&ops)[8..], [0, 0, 0, 0, 0, 0, 0, 1]);
     let body = harness.ok(&[
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (
             OP_GETATTR,
             bitmap_of(&[FATTR4_TYPE, FATTR4_FILEID, FATTR4_MODE]),
@@ -766,10 +764,7 @@ fn mount_and_the_pseudo_root() {
     assert_eq!(fields.u64(), Ok(1));
     assert_eq!(fields.u32(), Ok(0o755));
     // Among the attributes supported, NFSv4.1's suppattr_exclcreat, in the third word
-    let body = harness.ok(&[
-        (OP_PUTFH, opaque_args(&root)),
-        (OP_GETATTR, bitmap_of(&[0])),
-    ]);
+    let body = harness.ok(&[putfh(&root), (OP_GETATTR, bitmap_of(&[0]))]);
     let mut reader = Reader::new(&body);
     assert_eq!(
         (reader.u32(), reader.u32(), reader.u32()),
@@ -781,14 +776,10 @@ fn mount_and_the_pseudo_root() {
     assert_eq!(reader.u32(), Ok(1 << (75 - 64)));
     // LOOKUPP from the root leads back to the pseudo-root, which may be read and searched,
     // not changed
-    let pseudo_root =
-        harness.current_handle(&[(OP_PUTFH, opaque_args(&root)), (OP_LOOKUPP, Vec::new())]);
+    let pseudo_root = harness.current_handle(&[putfh(&root), (OP_LOOKUPP, Vec::new())]);
     assert_eq!(pseudo_root, [0; 8]);
     // Which has no parent
-    let ops = [
-        (OP_PUTFH, opaque_args(&pseudo_root)),
-        (OP_LOOKUPP, Vec::new()),
-    ];
+    let ops = [putfh(&pseudo_root), (OP_LOOKUPP, Vec::new())];
     assert_eq!(harness.status(&ops), NOENT);
     // Of the rights asked about, those that are rights are answered
     let body = harness.ok(&[
@@ -808,7 +799,7 @@ fn mount_and_the_pseudo_root() {
             out.put_u32(0);
         }));
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&root)), (OP_SETATTR, touch)]);
+    harness.ok(&[putfh(&root), (OP_SETATTR, touch)]);
     let asked = [
         FATTR4_FILES_TOTAL,
         FATTR4_MAXNAME,
@@ -842,10 +833,7 @@ fn mount_and_the_pseudo_root() {
         harness.status(&[(OP_RENEW, args(|out| out.put_u64(clientid)))]),
         NOTSUPP
     );
-    let named_attributes = [
-        (OP_PUTFH, opaque_args(&root)),
-        (OP_OPENATTR, args(|out| out.put_bool(false))),
-    ];
+    let named_attributes = [putfh(&root), (OP_OPENATTR, args(|out| out.put_bool(false)))];
     assert_eq!(harness.status(&named_attributes), NOTSUPP);
     harness.finish();
 }
@@ -858,7 +846,7 @@ fn namespace_operations_reach_the_filesystem() {
 
     // Directories, created with the mode asked for, then the current handle
     let ops = [
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (OP_CREATE, create_args(NF4DIR, &[], b"dir", Some(0o750))),
         (OP_GETATTR, bitmap_of(&[FATTR4_TYPE, FATTR4_MODE])),
     ];
@@ -868,26 +856,23 @@ fn namespace_operations_reach_the_filesystem() {
         [&NF4DIR.to_be_bytes()[..], &0o750u32.to_be_bytes()].concat()
     );
     let create_dir = [
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (OP_CREATE, create_args(NF4DIR, &[], b"dir", None)),
     ];
     assert_eq!(harness.status(&create_dir), EXIST);
     let dir = harness.lookup(&root, "dir");
     assert_eq!(
-        harness.current_handle(&[(OP_PUTFH, opaque_args(&dir)), (OP_LOOKUPP, Vec::new())]),
+        harness.current_handle(&[putfh(&dir), (OP_LOOKUPP, Vec::new())]),
         root
     );
     assert_eq!(
-        harness.status(&[
-            (OP_PUTFH, opaque_args(&root)),
-            (OP_LOOKUP, opaque_args(b"missing"))
-        ]),
+        harness.status(&[putfh(&root), (OP_LOOKUP, opaque_args(b"missing"))]),
         NOENT
     );
 
     // Symlinks, hard links and special files
     let ops = [
-        (OP_PUTFH, opaque_args(&dir)),
+        putfh(&dir),
         (
             OP_CREATE,
             create_args(NF4LNK, &opaque_args(b"target"), b"link", None),
@@ -910,7 +895,7 @@ fn namespace_operations_reach_the_filesystem() {
         out.put_u64(1_000_000);
         out.put_u32(7);
     }));
-    harness.ok(&[(OP_PUTFH, opaque_args(&dir)), (OP_CREATE, create)]);
+    harness.ok(&[putfh(&dir), (OP_CREATE, create)]);
     let dated = harness.lookup(&dir, "dated");
     assert_eq!(
         harness.attrs(&dated, &[FATTR4_MODE, FATTR4_TIME_MODIFY]),
@@ -920,12 +905,9 @@ fn namespace_operations_reach_the_filesystem() {
             out.put_u32(7);
         })
     );
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&dir)),
-        (OP_REMOVE, opaque_args(b"dated")),
-    ]);
+    harness.ok(&[putfh(&dir), (OP_REMOVE, opaque_args(b"dated"))]);
     let ops = [
-        (OP_PUTFH, opaque_args(&dir)),
+        putfh(&dir),
         (OP_CREATE, create_args(NF4FIFO, &[], b"fifo", Some(0o600))),
         (OP_GETATTR, bitmap_of(&[FATTR4_TYPE, FATTR4_MODE])),
     ];
@@ -939,7 +921,7 @@ fn namespace_operations_reach_the_filesystem() {
         out.put_u32(2);
     });
     harness.ok(&[
-        (OP_PUTFH, opaque_args(&dir)),
+        putfh(&dir),
         (
             OP_CREATE,
             create_args(NF4CHR, &devices, b"chr", Some(0o600)),
@@ -951,14 +933,11 @@ fn namespace_operations_reach_the_filesystem() {
         [NF4CHR, 1, 2].map(u32::to_be_bytes).concat()
     );
     // Only a directory has a parent to look up
-    let ops = [
-        (OP_PUTFH, opaque_args(&char_device)),
-        (OP_LOOKUPP, Vec::new()),
-    ];
+    let ops = [putfh(&char_device), (OP_LOOKUPP, Vec::new())];
     assert_eq!(harness.status(&ops), NOTDIR);
     // Regular files are made by OPEN
     let ops = [
-        (OP_PUTFH, opaque_args(&dir)),
+        putfh(&dir),
         (OP_CREATE, create_args(NF4REG, &[], b"reg", None)),
     ];
     assert_eq!(harness.status(&ops), BADTYPE);
@@ -975,7 +954,7 @@ fn namespace_operations_reach_the_filesystem() {
     for index in 0..20 {
         let name = format!("d{index:02}");
         harness.ok(&[
-            (OP_PUTFH, opaque_args(&root)),
+            putfh(&root),
             (OP_CREATE, create_args(NF4DIR, &[], name.as_bytes(), None)),
         ]);
     }
@@ -984,7 +963,7 @@ fn namespace_operations_reach_the_filesystem() {
     let mut pages = 0;
     loop {
         let ops = [
-            (OP_PUTFH, opaque_args(&root)),
+            putfh(&root),
             (OP_READDIR, readdir_args(cookie, 1000, &[FATTR4_FILEHANDLE])),
         ];
         let body = harness.ok(&ops);
@@ -1015,13 +994,13 @@ fn namespace_operations_reach_the_filesystem() {
     assert_eq!(names, expected);
     // Too small for one entry: NFS4ERR_TOOSMALL
     let ops = [
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (OP_READDIR, readdir_args(0, 30, &[FATTR4_TYPE])),
     ];
     assert_eq!(harness.status(&ops), TOOSMALL);
     // Room for an entry, though for less than is guessed that one takes: it is listed
     let ops = [
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (OP_READDIR, readdir_args(0, 128, &[FATTR4_TYPE])),
     ];
     let body = harness.ok(&ops);
@@ -1039,30 +1018,19 @@ fn namespace_operations_reach_the_filesystem() {
     harness.ok(&ops);
     let moved = harness.lookup(&dir, "moved");
     assert_eq!(
-        harness.current_handle(&[(OP_PUTFH, opaque_args(&moved)), (OP_LOOKUPP, Vec::new())]),
+        harness.current_handle(&[putfh(&moved), (OP_LOOKUPP, Vec::new())]),
         dir
     );
     // REMOVE takes files and empty directories
-    let remove = |name: &str| {
-        vec![
-            (OP_PUTFH, opaque_args(&dir)),
-            (OP_REMOVE, opaque_args(name.as_bytes())),
-        ]
-    };
-    let not_empty = vec![
-        (OP_PUTFH, opaque_args(&root)),
-        (OP_REMOVE, opaque_args(b"dir")),
-    ];
+    let remove = |name: &str| vec![putfh(&dir), (OP_REMOVE, opaque_args(name.as_bytes()))];
+    let not_empty = vec![putfh(&root), (OP_REMOVE, opaque_args(b"dir"))];
     assert_eq!(harness.status(&not_empty), NOTEMPTY);
     for name in ["link", "fifo", "chr", "hard", "moved"] {
         harness.ok(&remove(name));
     }
     harness.ok(&not_empty);
     assert_eq!(
-        harness.status(&[
-            (OP_PUTFH, opaque_args(&root)),
-            (OP_LOOKUP, opaque_args(b"dir"))
-        ]),
+        harness.status(&[putfh(&root), (OP_LOOKUP, opaque_args(b"dir"))]),
         NOENT
     );
 
@@ -1099,7 +1067,7 @@ fn data_and_attributes_reach_the_filesystem() {
             out.put_opaque(data);
         })
     };
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write(0, &data))]);
+    let body = harness.ok(&[putfh(&file), (OP_WRITE, write(0, &data))]);
     let mut reader = Reader::new(&body);
     // count, UNSTABLE4, the verifier
     assert_eq!((reader.u32(), reader.u32()), (Ok(10_000), Ok(0)));
@@ -1109,7 +1077,7 @@ fn data_and_attributes_reach_the_filesystem() {
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 0);
     for (offset, eof) in [(0, false), (9000, true)] {
         let read = io_args(&ANONYMOUS_STATEID, offset, |out| out.put_u32(5000));
-        let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+        let body = harness.ok(&[putfh(&file), (OP_READ, read)]);
         let mut reader = Reader::new(&body);
         assert_eq!(reader.bool(), Ok(eof));
         let end = (offset as usize + 5000).min(data.len());
@@ -1120,10 +1088,10 @@ fn data_and_attributes_reach_the_filesystem() {
         out.put_u64(0);
         out.put_u32(0);
     });
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_COMMIT, commit)]);
+    let body = harness.ok(&[putfh(&file), (OP_COMMIT, commit)]);
     assert_eq!(body, verifier);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 1);
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write(2, &[8]))]);
+    let body = harness.ok(&[putfh(&file), (OP_WRITE, write(2, &[8]))]);
     assert_eq!(body[..8], [0, 0, 0, 1, 0, 0, 0, 2]);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 2);
     // ACCESS is the filesystem's own answer: no MODIFY or EXTEND without write bits. DELETE is
@@ -1131,10 +1099,7 @@ fn data_and_attributes_reach_the_filesystem() {
     // whatever the filesystem says: this one grants it of any
     for (name, mode, granted) in [("readonly", 0o444, 0x13), ("tool", 0o755, 0x3f)] {
         let file = harness.make_file(name, mode);
-        let body = harness.ok(&[
-            (OP_PUTFH, opaque_args(&file)),
-            (OP_ACCESS, args(|out| out.put_u32(0x3f))),
-        ]);
+        let body = harness.ok(&[putfh(&file), (OP_ACCESS, args(|out| out.put_u32(0x3f)))]);
         assert_eq!(
             body,
             [0x3f, granted].map(u32::to_be_bytes).concat(),
@@ -1162,7 +1127,7 @@ fn data_and_attributes_reach_the_filesystem() {
         FATTR4_TIME_MODIFY_SET,
     ]));
     out.put_opaque(&values);
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, out.clone())]);
+    let body = harness.ok(&[putfh(&file), (OP_SETATTR, out.clone())]);
     // The attributes set
     assert_eq!(
         body,
@@ -1200,10 +1165,7 @@ fn data_and_attributes_reach_the_filesystem() {
     // Nanoseconds beyond a second are not a time
     let last_word = out.len() - 4;
     out[last_word..].copy_from_slice(&1_000_000_000u32.to_be_bytes());
-    assert_eq!(
-        harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, out)]),
-        INVAL
-    );
+    assert_eq!(harness.status(&[putfh(&file), (OP_SETATTR, out)]), INVAL);
     harness.finish();
 }
 
@@ -1245,10 +1207,7 @@ fn compound_errors() {
         &b"abc"[..],
         &[0, 0, 0, 0, 0, 0, 0, 1, 9, 9, 9, 9, 9, 9, 9, 9],
     ] {
-        assert_eq!(
-            harness.status(&[(OP_PUTFH, opaque_args(handle))]),
-            BADHANDLE
-        );
+        assert_eq!(harness.status(&[putfh(handle)]), BADHANDLE);
     }
 
     // A retransmission is answered from the slot, without running again
@@ -1269,10 +1228,10 @@ fn compound_errors() {
         out.put_u32(2);
         out.put_opaque(&[7; 8192]);
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&big)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&big), (OP_WRITE, write)]);
     let sequence = harness.next_sequence(false);
     let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(8192));
-    let ops = [sequence, (OP_PUTFH, opaque_args(&big)), (OP_READ, read)];
+    let ops = [sequence, putfh(&big), (OP_READ, read)];
     let (status, body) = compound_result(&ops, &harness.compound_raw(1, &ops));
     assert_eq!((status, body.len()), (0, 8 + 8192));
     let results = harness.compound_raw(1, &ops);
@@ -1509,7 +1468,7 @@ fn edge_cases() {
     let file = harness.make_file("file", 0o644);
     // Reading beyond where offsets reach: the end
     let read = io_args(&ANONYMOUS_STATEID, u64::MAX - 10, |out| out.put_u32(100));
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+    let body = harness.ok(&[putfh(&file), (OP_READ, read)]);
     assert_eq!(body, [0, 0, 0, 1, 0, 0, 0, 0]);
     // The invalid special stateid is not the anonymous one, nor is a stateid of no open
     let invalid = [&u32::MAX.to_be_bytes()[..], &[0; 12]].concat();
@@ -1519,7 +1478,7 @@ fn edge_cases() {
     ] {
         let read = io_args(&stateid, 0, |out| out.put_u32(1));
         assert_eq!(
-            harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]),
+            harness.status(&[putfh(&file), (OP_READ, read)]),
             BAD_STATEID
         );
     }
@@ -1529,10 +1488,10 @@ fn edge_cases() {
         out.put_u32(0);
         out.put_opaque(&[1; 70_000]);
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     let sequence = harness.next_sequence(true);
     let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(70_000));
-    let ops = [sequence, (OP_PUTFH, opaque_args(&file)), (OP_READ, read)];
+    let ops = [sequence, putfh(&file), (OP_READ, read)];
     assert_eq!(
         compound_result(&ops, &harness.compound_raw(1, &ops)).0,
         10067
@@ -1556,7 +1515,7 @@ fn requests_carry_the_callers_ids() {
     let test_user = (test_user().uid, test_user().gid);
     let getattr = |harness: &mut Harness, ids: Option<(u32, u32)>| {
         let mut ops = vec![harness.next_sequence(false)];
-        ops.push((OP_PUTFH, opaque_args(&handle_of(ROOT))));
+        ops.push(putfh(&handle_of(ROOT)));
         ops.push((OP_GETATTR, bitmap_of(&[FATTR4_TYPE])));
         let results = harness.compound_as(1, &ops, ids);
         compound_result(&ops, &results).0
@@ -1581,8 +1540,7 @@ fn names_are_checked() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let root = handle_of(ROOT);
-    let mut status =
-        |op: u32, args: Vec<u8>| harness.status(&[(OP_PUTFH, opaque_args(&root)), (op, args)]);
+    let mut status = |op: u32, args: Vec<u8>| harness.status(&[putfh(&root), (op, args)]);
     let mkdir = |name: &[u8]| create_args(NF4DIR, &[], name, None);
     // As the kernel never would: '/', NUL or nothing
     assert_eq!(status(OP_CREATE, mkdir(b"a/b")), BADNAME);
@@ -1649,7 +1607,7 @@ fn entries_are_asked_of_directories_only() {
     let dir = harness.make_dir(&root, "dir", 0o755);
     let file = harness.make_file("file", 0o644);
     // As the kernel asks the filesystem, which may count on it
-    let in_file = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let in_file = |op, args| [putfh(&file), (op, args)];
     let mkdir = create_args(NF4DIR, &[], b"x", None);
     let readdir = readdir_args(0, 4096, &[FATTR4_TYPE]);
     assert_eq!(
@@ -1691,7 +1649,7 @@ fn data_locks_and_targets_are_asked_of_their_kind_only() {
     let symlink = create_args(NF4LNK, &opaque_args(b"target"), b"link", None);
     let fifo = create_args(NF4FIFO, &[], b"fifo", Some(0o600));
     for create in [symlink, fifo] {
-        harness.ok(&[(OP_PUTFH, opaque_args(&root)), (OP_CREATE, create)]);
+        harness.ok(&[putfh(&root), (OP_CREATE, create)]);
     }
     let link = harness.lookup(&root, "link");
     let fifo = harness.lookup(&root, "fifo");
@@ -1709,7 +1667,7 @@ fn data_locks_and_targets_are_asked_of_their_kind_only() {
         (&link, SYMLINK, INVAL),
         (&fifo, WRONG_TYPE, INVAL),
     ] {
-        let on = |op, args| [(OP_PUTFH, opaque_args(node)), (op, args)];
+        let on = |op, args| [putfh(node), (op, args)];
         assert_eq!(harness.status(&on(OP_READ, read.clone())), refused);
         assert_eq!(harness.status(&on(OP_WRITE, write.clone())), refused);
         assert_eq!(harness.status(&on(OP_COMMIT, commit_args())), refused);
@@ -1721,15 +1679,15 @@ fn data_locks_and_targets_are_asked_of_their_kind_only() {
         assert_eq!(harness.status(&on(OP_SETATTR, truncate.clone())), resized);
     }
     for node in [&dir, &file, &fifo] {
-        let readlink = [(OP_PUTFH, opaque_args(node)), (OP_READLINK, Vec::new())];
+        let readlink = [putfh(node), (OP_READLINK, Vec::new())];
         assert_eq!(harness.status(&readlink), WRONG_TYPE);
     }
     assert_eq!(harness.counters.reads.load(Ordering::SeqCst), 0);
     assert_eq!(harness.counters.largest_write.load(Ordering::SeqCst), 0);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 0);
     // While the regular file is asked
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, truncate)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_SETATTR, truncate)]);
     harness.ok(&lockt_ops(&file, clientid, b"owner"));
     harness.finish();
 }
@@ -1779,26 +1737,20 @@ fn read_only_refuses_changes() {
     harness.start_session();
     let root = handle_of(ROOT);
     let ops = [
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (OP_CREATE, create_args(NF4DIR, &[], b"dir", None)),
     ];
     assert_eq!(harness.status(&ops), ROFS);
     assert_eq!(
-        harness.status(&[
-            (OP_PUTFH, opaque_args(&root)),
-            (OP_REMOVE, opaque_args(b"dir"))
-        ]),
+        harness.status(&[putfh(&root), (OP_REMOVE, opaque_args(b"dir"))]),
         ROFS
     );
     harness.attrs(&root, &[FATTR4_TYPE]);
     // Nothing was written that a COMMIT could be of
-    let commit = [(OP_PUTFH, opaque_args(&root)), (OP_COMMIT, commit_args())];
+    let commit = [putfh(&root), (OP_COMMIT, commit_args())];
     assert_eq!(harness.status(&commit), ROFS);
     // Nor is a client told that it could make them
-    let body = harness.ok(&[
-        (OP_PUTFH, opaque_args(&root)),
-        (OP_ACCESS, args(|out| out.put_u32(0x3f))),
-    ]);
+    let body = harness.ok(&[putfh(&root), (OP_ACCESS, args(|out| out.put_u32(0x3f)))]);
     assert_eq!(body, [0x3f, 0x23].map(u32::to_be_bytes).concat());
     harness.finish();
 }
@@ -1816,9 +1768,9 @@ fn idle_handles_are_released() {
         out.put_u32(2);
         out.put_opaque(b"x");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(1));
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+    harness.ok(&[putfh(&file), (OP_READ, read)]);
     // One to read and one to write, kept for further use
     harness.fuse.release_idle(Duration::from_secs(60));
     harness.attrs(&file, &[FATTR4_TYPE]);
@@ -1866,7 +1818,7 @@ fn a_listing_reads_on_past_names_that_have_gone() {
     // that the directory ends there, so those after them are read
     harness.counters.missing_lookups.store(4, Ordering::SeqCst);
     let list = [
-        (OP_PUTFH, opaque_args(&handle_of(ROOT))),
+        putfh(&handle_of(ROOT)),
         (OP_READDIR, readdir_args(0, 1000, &[FATTR4_TYPE])),
     ];
     let body = harness.ok(&list);
@@ -1890,10 +1842,7 @@ fn files_end_where_the_offsets_of_fuse_do() {
             out.put_u32(0);
             out.put_opaque(data);
         });
-        assert_eq!(
-            harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]),
-            FBIG
-        );
+        assert_eq!(harness.status(&[putfh(&file), (OP_WRITE, write)]), FBIG);
     }
     assert_eq!(harness.counters.largest_write.load(Ordering::SeqCst), 0);
     // So is a size beyond them
@@ -1903,14 +1852,14 @@ fn files_end_where_the_offsets_of_fuse_do() {
         out.put_opaque(&(last + 1).to_be_bytes());
     });
     assert_eq!(
-        harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, truncate)]),
+        harness.status(&[putfh(&file), (OP_SETATTR, truncate)]),
         FBIG
     );
     assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
     // A read is of no more than what lies before them, and at them is the end
     for offset in [last - 1, last, last + 1] {
         let read = io_args(&ANONYMOUS_STATEID, offset, |out| out.put_u32(100));
-        let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+        let body = harness.ok(&[putfh(&file), (OP_READ, read)]);
         assert_eq!(body, [0, 0, 0, 1, 0, 0, 0, 0]);
     }
     harness.finish();
@@ -1921,8 +1870,7 @@ fn arguments_that_are_none_are_refused() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o644);
-    let mut status =
-        |op: u32, args: Vec<u8>| harness.status(&[(OP_PUTFH, opaque_args(&file)), (op, args)]);
+    let mut status = |op: u32, args: Vec<u8>| harness.status(&[putfh(&file), (op, args)]);
     let setattr = |attribute: u32, value: Vec<u8>| setattr_args(attribute, &value);
     // How a time is set: to the server's, or to the client's
     let set_time = |how: u32| setattr(FATTR4_TIME_MODIFY_SET, how.to_be_bytes().to_vec());
@@ -1958,10 +1906,7 @@ fn arguments_that_are_none_are_refused() {
     assert_eq!(status(OP_OPEN, open(&[b'o'; 1025])), BADXDR);
     let (opened, stateid) = harness.open(&file, open(&[b'o'; 1024]));
     assert_eq!(opened, 0);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -1977,7 +1922,7 @@ fn a_sticky_directory_keeps_its_entries_from_other_users() {
     let sticky = harness.make_dir(&root, "sticky", 0o1777);
     let plain = harness.make_dir(&root, "plain", 0o777);
     let chown = |harness: &mut Harness, node: &[u8], uid: u32| {
-        harness.ok(&[(OP_PUTFH, opaque_args(node)), (OP_SETATTR, chown_args(uid))]);
+        harness.ok(&[putfh(node), (OP_SETATTR, chown_args(uid))]);
     };
     chown(&mut harness, &sticky, dir_owner);
     let entries = [
@@ -2017,7 +1962,7 @@ fn a_sticky_directory_keeps_its_entries_from_other_users() {
         0
     );
     let chmod = setattr_args(FATTR4_MODE, &0o777u32.to_be_bytes());
-    harness.ok(&[(OP_PUTFH, opaque_args(&sticky)), (OP_SETATTR, chmod)]);
+    harness.ok(&[putfh(&sticky), (OP_SETATTR, chmod)]);
     assert_eq!(harness.status_as(stranger, &remove_ops(&sticky, b"f")), 0);
     harness.finish();
 }
@@ -2057,15 +2002,10 @@ fn the_change_attribute_tells_a_client_to_drop_what_it_cached() {
     let file = harness.make_file("file", 0o644);
     let change = |harness: &mut Harness, file: &[u8]| harness.attrs(file, &[FATTR4_CHANGE]);
     let open = |harness: &mut Harness, file: &[u8], owner: &[u8]| {
-        let (status, stateid) = harness.open(file, open_args(clientid, owner, 1, None, None));
-        assert_eq!(status, 0);
-        stateid
+        harness.opened(file, open_args(clientid, owner, 1, None, None))
     };
     let close = |harness: &mut Harness, file: &[u8], stateid: &[u8]| {
-        harness.ok(&[
-            (OP_PUTFH, opaque_args(file)),
-            (OP_CLOSE, close_args(stateid)),
-        ]);
+        harness.close(file, stateid);
     };
     let unopened = change(&mut harness, &file);
     assert_eq!(change(&mut harness, &file), unopened);
@@ -2102,11 +2042,11 @@ fn the_change_attribute_tells_a_client_to_drop_what_it_cached() {
         out.put_u32(0);
     });
     let touch = setattr_args(FATTR4_TIME_MODIFY_SET, &future);
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, touch)]);
+    harness.ok(&[putfh(&file), (OP_SETATTR, touch)]);
     let touched = change(&mut harness, &file);
     assert_ne!(touched, opened_by_other);
     let truncate = setattr_args(FATTR4_SIZE, &5u64.to_be_bytes());
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, truncate)]);
+    harness.ok(&[putfh(&file), (OP_SETATTR, truncate)]);
     assert_ne!(change(&mut harness, &file), touched);
     harness.finish();
 }
@@ -2123,19 +2063,13 @@ fn a_handle_whose_file_has_gone_is_stale() {
         .counters
         .getattr_error
         .store(libc::ENOENT, Ordering::SeqCst);
-    let getattr = [
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_GETATTR, bitmap_of(&[FATTR4_TYPE])),
-    ];
+    let getattr = [putfh(&file), (OP_GETATTR, bitmap_of(&[FATTR4_TYPE]))];
     assert_eq!(harness.status(&getattr), STALE);
     let open = open_args(clientid, b"owner", 1, None, None);
     assert_eq!(harness.open(&file, open).0, STALE);
     harness.counters.getattr_error.store(0, Ordering::SeqCst);
     // A name that is not there is still that
-    let lookup = [
-        (OP_PUTFH, opaque_args(&root)),
-        (OP_LOOKUP, opaque_args(b"missing")),
-    ];
+    let lookup = [putfh(&root), (OP_LOOKUP, opaque_args(b"missing"))];
     assert_eq!(harness.status(&lookup), NOENT);
     assert_eq!(harness.status(&remove_ops(&root, b"missing")), NOENT);
     let open = open_args(clientid, b"owner", 1, None, Some(b"missing"));
@@ -2155,7 +2089,7 @@ fn a_removed_directorys_handle_is_stale() {
     let dir = harness.make_dir(&root, "dir", 0o755);
     harness.ok(&remove_ops(&root, b"dir"));
     let mkdir = || create_args(NF4DIR, &[], b"x", None);
-    let in_dir = |dir: &[u8], op, args| [(OP_PUTFH, opaque_args(dir)), (op, args)];
+    let in_dir = |dir: &[u8], op, args| [putfh(dir), (op, args)];
     assert_eq!(
         harness.status(&in_dir(&dir, OP_LOOKUP, opaque_args(b"x"))),
         STALE
@@ -2237,10 +2171,7 @@ fn an_errno_without_a_status_is_sent_as_it_is() {
     let mut harness = start(false);
     harness.start_session();
     let file = harness.make_file("file", 0o644);
-    let getattr = [
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_GETATTR, bitmap_of(&[FATTR4_TYPE])),
-    ];
+    let getattr = [putfh(&file), (OP_GETATTR, bitmap_of(&[FATTR4_TYPE]))];
     let mut status_of = |errno: i32| {
         harness
             .counters
@@ -2285,7 +2216,7 @@ fn an_owner_is_an_id_that_macos_may_write_as_negative() {
     let file = harness.make_file("file", 0o644);
     let chown = |harness: &mut Harness, owner: &[u8]| {
         let chown = setattr_args(FATTR4_OWNER, &opaque_args(owner));
-        harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, chown)])
+        harness.status(&[putfh(&file), (OP_SETATTR, chown)])
     };
     // macOS writes an id as a signed number: one past i32::MAX, as its nobody's is, comes
     // negative
@@ -2315,7 +2246,7 @@ fn ids_of_all_ones_are_nobodys() {
     let asked_by = |harness: &mut Harness, ids: Option<(u32, u32)>| {
         let ops = [
             harness.next_sequence(false),
-            (OP_PUTFH, opaque_args(&handle_of(ROOT))),
+            putfh(&handle_of(ROOT)),
             (OP_GETATTR, bitmap_of(&[FATTR4_TYPE])),
         ];
         let results = harness.compound_as(1, &ops, ids);
@@ -2355,7 +2286,7 @@ fn a_node_is_made_though_an_attribute_asked_for_cannot_be_set() {
             out.put_opaque(name);
             out.extend_from_slice(&mode_and_owner(owner));
         });
-        let body = harness.ok(&[(OP_PUTFH, opaque_args(&root)), (OP_CREATE, create)]);
+        let body = harness.ok(&[putfh(&root), (OP_CREATE, create)]);
         // The attributes set, after the change_info4
         body[20..].to_vec()
     };
@@ -2395,16 +2326,13 @@ fn a_node_is_made_though_an_attribute_asked_for_cannot_be_set() {
         out.put_u32(0);
         out.put_opaque(b"file");
     });
-    let (status, body) = harness.compound(&[(OP_PUTFH, opaque_args(&root)), (OP_OPEN, open)]);
+    let (status, body) = harness.compound(&[putfh(&root), (OP_OPEN, open)]);
     assert_eq!(status, 0);
     // The attributes set, after the stateid, the change_info4 and the result flags, and then
     // no delegation
     assert_eq!(body[40..], [&mode_alone[..], &[0; 4]].concat());
     let file = harness.lookup(&root, "file");
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&body[..16])),
-    ]);
+    harness.close(&file, &body[..16]);
     harness.finish();
 }
 
@@ -2418,7 +2346,7 @@ fn a_listing_without_end_of_what_is_not_listed_fails() {
         .endless_listing
         .store(true, Ordering::SeqCst);
     let list = [
-        (OP_PUTFH, opaque_args(&handle_of(ROOT))),
+        putfh(&handle_of(ROOT)),
         (OP_READDIR, readdir_args(0, 4096, &[FATTR4_TYPE])),
     ];
     assert_eq!(harness.status(&list), IO);
@@ -2470,7 +2398,7 @@ impl Harness {
     /// to `maxcount` bytes
     fn read_page(&mut self, dir: u64, cookie: u64, verifier: u64, maxcount: u32) -> Page {
         let body = self.ok(&[
-            (OP_PUTFH, opaque_args(&handle_of(dir))),
+            putfh(&handle_of(dir)),
             (
                 OP_READDIR,
                 listing_args(cookie, verifier, maxcount, &[FATTR4_TYPE]),
@@ -2526,7 +2454,7 @@ fn a_listing_is_kept_for_its_client_for_a_while() {
     assert_eq!((unknown.names(), opened()), (vec!["c", "d"], 3));
     // Another user's is not read through this one's open
     let list = [
-        (OP_PUTFH, opaque_args(&handle_of(ROOT))),
+        putfh(&handle_of(ROOT)),
         (
             OP_READDIR,
             listing_args(cookie, unknown.verifier, 1 << 20, &[FATTR4_TYPE]),
@@ -2569,7 +2497,7 @@ fn held_readdir(
     let readdir = listing_args(cookie, verifier, 200, &[FATTR4_TYPE]);
     let ops = [
         harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        putfh(&handle_of(dir)),
         (OP_READDIR, readdir),
     ];
     let reading = harness.send_from_thread(&ops);
@@ -2608,7 +2536,7 @@ fn a_listing_begun_for_a_readdir_given_up_on_is_not_kept() {
 fn readdir_ops(harness: &mut Harness, dir: u64, cookie: u64, verifier: u64, attrs: &[u32]) -> Ops {
     vec![
         harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(&handle_of(dir))),
+        putfh(&handle_of(dir)),
         (OP_READDIR, listing_args(cookie, verifier, 200, attrs)),
     ]
 }
@@ -2697,7 +2625,7 @@ fn a_readdir_given_up_on_looks_no_more_entries_up() {
         let readdir = listing_args(cookie_b, first.verifier, 4000, &[FATTR4_TYPE]);
         vec![
             harness.next_sequence(false),
-            (OP_PUTFH, opaque_args(&handle_of(dir))),
+            putfh(&handle_of(dir)),
             (OP_READDIR, readdir),
         ]
     };
@@ -2737,18 +2665,14 @@ fn large_file(harness: &mut Harness) -> Vec<u8> {
         out.put_u32(2);
         out.put_opaque(&[7; 10_000]);
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     file
 }
 
 /// A COMPOUND, next in the session, that reads all of `large_file`
 fn read_large_file(harness: &mut Harness, file: &[u8]) -> Ops {
     let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(10_000));
-    vec![
-        harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(file)),
-        (OP_READ, read),
-    ]
+    vec![harness.next_sequence(false), putfh(file), (OP_READ, read)]
 }
 
 #[test]
@@ -2761,7 +2685,7 @@ fn a_request_given_up_on_does_not_hold_its_slot() {
     let size_of = |harness: &mut Harness, file: &[u8]| {
         vec![
             harness.next_sequence(false),
-            (OP_PUTFH, opaque_args(file)),
+            putfh(file),
             (OP_GETATTR, bitmap_of(&[FATTR4_SIZE])),
         ]
     };
@@ -2839,7 +2763,7 @@ fn an_open_given_up_on_is_closed() {
     harness.counters.hold_lookup("file");
     let open = vec![
         harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (
             OP_OPEN,
             open_args(clientid, b"owner", 1, None, Some(b"file")),
@@ -2860,10 +2784,7 @@ fn an_open_given_up_on_is_closed() {
     // An open the client knows of is kept
     let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 1, None, None));
     assert_eq!((status, open_handles(&harness)), (0, 1));
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -2879,7 +2800,7 @@ fn an_open_whose_client_went_meanwhile_is_not_made() {
     harness.counters.hold_lookup("file");
     let open = vec![
         harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (
             OP_OPEN,
             open_args(clientid, b"owner", 1, None, Some(b"file")),
@@ -3215,7 +3136,7 @@ fn an_open_given_up_on_is_closed_though_answered_while_its_slot_is_its_own() {
     harness.counters.hold_lookup("file");
     let open = vec![
         harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (
             OP_OPEN,
             open_args(clientid, b"owner", 1, None, Some(b"file")),
@@ -3256,7 +3177,7 @@ fn a_request_sent_once_its_call_was_told_is_interrupted_from_the_start() {
     });
     let ops = vec![
         harness.next_sequence(false),
-        (OP_PUTFH, opaque_args(&file)),
+        putfh(&file),
         (OP_WRITE, write),
     ];
     let writing = harness.send_from_thread(&ops);
@@ -3456,7 +3377,7 @@ fn operations_not_answered_say_so() {
         7, 17, 19, 20, 30, 35, 36, 37, 39, 46, 47, 48, 49, 50, 51, 54, 56,
     ];
     for op in 3..=58 {
-        let status = harness.status(&[(OP_PUTFH, opaque_args(&root)), (op, Vec::new())]);
+        let status = harness.status(&[putfh(&root), (op, Vec::new())]);
         assert_eq!(status == NOTSUPP, not_answered.contains(&op), "{op}");
     }
     // There is no saved filehandle to restore until one is saved
@@ -3526,7 +3447,7 @@ fn lockt_ops(file: &[u8], clientid: u64, owner: &[u8]) -> Ops {
     out.put_u64(1);
     out.put_u64(clientid);
     out.put_opaque(owner);
-    vec![(OP_PUTFH, opaque_args(file)), (OP_LOCKT, out)]
+    vec![putfh(file), (OP_LOCKT, out)]
 }
 
 /// LOCK's arguments: a write lock on `offset` for `length`, by a new lock-owner `owner` of the
@@ -3551,8 +3472,20 @@ fn lock_args(stateid: &[u8], clientid: u64, owner: &[u8], offset: u64, length: u
 impl Harness {
     /// Opens a file, returning the status and the open's stateid
     fn open(&mut self, dir: &[u8], open: Vec<u8>) -> (u32, Vec<u8>) {
-        let (status, body) = self.compound(&[(OP_PUTFH, opaque_args(dir)), (OP_OPEN, open)]);
+        let (status, body) = self.compound(&[putfh(dir), (OP_OPEN, open)]);
         (status, body.get(..16).unwrap_or_default().to_vec())
+    }
+
+    /// Opens a file, which is to succeed, returning the open's stateid
+    fn opened(&mut self, dir: &[u8], open: Vec<u8>) -> Vec<u8> {
+        let (status, stateid) = self.open(dir, open);
+        assert_eq!(status, 0);
+        stateid
+    }
+
+    /// Closes the open `stateid` of `file`
+    fn close(&mut self, file: &[u8], stateid: &[u8]) {
+        self.ok(&[putfh(file), (OP_CLOSE, close_args(stateid))]);
     }
 }
 
@@ -3562,16 +3495,14 @@ fn what_a_client_left_open_is_closed_before_the_filesystem_is_destroyed() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o600);
-    let (status, stateid) = harness.open(&file, open_args(clientid, b"writer", 3, None, None));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&file, open_args(clientid, b"writer", 3, None, None));
     let write = io_args(&stateid, 0, |out| {
         out.put_u32(0);
         out.put_opaque(b"data");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     // And one that has nothing to flush
-    let (status, _) = harness.open(&file, open_args(clientid, b"reader", 1, None, None));
-    assert_eq!(status, 0);
+    harness.opened(&file, open_args(clientid, b"reader", 1, None, None));
     let counters = harness.counters.clone();
     assert_eq!(counters.open.load(Ordering::SeqCst), 2);
     let flushes = counters.flushes.load(Ordering::SeqCst);
@@ -3591,10 +3522,7 @@ fn a_lock_is_tested_through_an_open_of_its_client() {
     let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 2, None, None));
     assert_eq!(status, 0);
     assert_eq!(harness.status(&lockt_ops(&file, clientid, b"locker")), 0);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -3607,7 +3535,7 @@ fn an_open_and_its_locks_are_named_with_their_file_current() {
     let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 3, None, None));
     assert_eq!(status, 0);
     let lock = lock_args(&stateid, clientid, b"locker", 0, 100);
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCK, lock)]);
+    let body = harness.ok(&[putfh(&file), (OP_LOCK, lock)]);
     let lock_stateid = body[..16].to_vec();
     // What changes the open or its locks: another lock-owner's first lock through it, a
     // further lock of the first's, an unlock, a downgrade to reading, and the close
@@ -3644,7 +3572,7 @@ fn an_open_and_its_locks_are_named_with_their_file_current() {
     ];
     // With another file current, none is made: the stateid is not one of that file's
     for change in &changes {
-        let ops = [(OP_PUTFH, opaque_args(&other)), change.clone()];
+        let ops = [putfh(&other), change.clone()];
         assert_eq!(harness.status(&ops), BAD_STATEID, "operation {}", change.0);
     }
     // NFS4ERR_DENIED: the lock is still held
@@ -3653,7 +3581,7 @@ fn an_open_and_its_locks_are_named_with_their_file_current() {
         DENIED
     );
     for change in changes {
-        harness.ok(&[(OP_PUTFH, opaque_args(&file)), change]);
+        harness.ok(&[putfh(&file), change]);
     }
     harness.finish();
 }
@@ -3669,7 +3597,7 @@ fn an_open_truncates_only_once_it_has_opened() {
         out.put_u32(2);
         out.put_opaque(b"data");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     // open(2) with O_CREAT and O_TRUNC: an UNCHECKED4 create with a size of 0
     let truncating = |access: u32| {
         args(|out| {
@@ -3690,8 +3618,7 @@ fn an_open_truncates_only_once_it_has_opened() {
     assert_eq!(harness.open(&root, truncating(3)).0, ACCESS);
     assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 4u64.to_be_bytes());
     // To write, it is opened, and then truncated through the open's handle
-    let (status, stateid) = harness.open(&root, truncating(2));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&root, truncating(2));
     assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
     assert_eq!(
         harness
@@ -3700,10 +3627,7 @@ fn an_open_truncates_only_once_it_has_opened() {
             .load(Ordering::SeqCst),
         1
     );
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -3717,7 +3641,7 @@ fn a_create_opens_a_file_made_since_it_was_looked_up() {
         out.put_u32(2);
         out.put_opaque(b"data");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     // An OPEN that creates, with a createmode4, and truncates: its lookup does not find the
     // file, which is there by the time it is created
     let mut racing = |how: u32| {
@@ -3746,10 +3670,7 @@ fn a_create_opens_a_file_made_since_it_was_looked_up() {
     let ((status, stateid), size) = racing(0);
     assert_eq!(status, 0);
     assert_eq!(size, 0u64.to_be_bytes());
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -3759,27 +3680,22 @@ fn a_commit_syncs_each_handle_of_an_open() {
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o600);
     // Written through an open for writing, which the owner then upgrades to read as well
-    let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 2, None, None));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&file, open_args(clientid, b"owner", 2, None, None));
     let write = io_args(&stateid, 0, |out| {
         // UNSTABLE4
         out.put_u32(0);
         out.put_opaque(b"data");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
-    let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 3, None, None));
-    assert_eq!(status, 0);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
+    let stateid = harness.opened(&file, open_args(clientid, b"owner", 3, None, None));
     // The filesystem may hold the data with the first handle: both are synced
     let commit = args(|out| {
         out.put_u64(0);
         out.put_u32(0);
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_COMMIT, commit)]);
+    harness.ok(&[putfh(&file), (OP_COMMIT, commit)]);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 2);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -3799,20 +3715,18 @@ fn an_owners_second_open_opens_the_file_for_just_what_it_asks() {
     let file = harness.make_file("file", 0o600);
     let opened_for = |access| handle_by_access(node_of(&file), access);
     let open = |access| open_args(clientid, b"user", access, None, None);
-    let on = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let on = |op, args| [putfh(&file), (op, args)];
     let lock = |stateid: &[u8], owner: &[u8], lock_type: u32| {
         let mut lock = lock_args(stateid, clientid, owner, 0, 10);
         // READ_LT or WRITE_LT
         lock[..4].copy_from_slice(&lock_type.to_be_bytes());
         on(OP_LOCK, lock)
     };
-    let (status, stateid) = harness.open(&file, open(1));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&file, open(1));
     harness.ok(&lock(&stateid, b"flock", 2));
     counters.refuse_read_write.store(true, Ordering::SeqCst);
     assert_eq!(harness.open(&file, open(3)).0, ACCESS);
-    let (status, opened) = harness.open(&file, open(2));
-    assert_eq!(status, 0);
+    let opened = harness.opened(&file, open(2));
     // The same open, with a handle for each. Another for what it has a handle for opens
     // nothing more
     assert_eq!(opened[4..], stateid[4..]);
@@ -3861,13 +3775,10 @@ fn names_are_listed_where_they_cannot_be_looked_up() {
         harness.fuse.close_file(node, opened.unwrap()).unwrap();
     }
     let chmod = [&ANONYMOUS_STATEID[..], &mode_fattr(Some(0o444))].concat();
-    harness.ok(&[(OP_PUTFH, opaque_args(&dir)), (OP_SETATTR, chmod)]);
+    harness.ok(&[putfh(&dir), (OP_SETATTR, chmod)]);
     // Each is listed with the reason it has no attributes, for a client that asked for it
     let asked = [FATTR4_RDATTR_ERROR, FATTR4_FILEID];
-    let list = [
-        (OP_PUTFH, opaque_args(&dir)),
-        (OP_READDIR, readdir_args(0, 4096, &asked)),
-    ];
+    let list = [putfh(&dir), (OP_READDIR, readdir_args(0, 4096, &asked))];
     let body = harness.ok(&list);
     let mut reader = Reader::new(&body[8..]);
     let mut names = Vec::new();
@@ -3882,7 +3793,7 @@ fn names_are_listed_where_they_cannot_be_looked_up() {
     assert_eq!(reader.bool(), Ok(true));
     // One that did not is told that the listing failed, not that it is empty
     let list = [
-        (OP_PUTFH, opaque_args(&dir)),
+        putfh(&dir),
         (OP_READDIR, readdir_args(0, 4096, &[FATTR4_FILEID])),
     ];
     assert_eq!(harness.status(&list), ACCESS);
@@ -3895,8 +3806,7 @@ fn a_close_ends_its_open_though_a_flush_fails() {
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o600);
     // Opened for writing, then upgraded to read as well: two handles, both flushed at CLOSE
-    let (status, _) = harness.open(&file, open_args(clientid, b"owner", 2, None, None));
-    assert_eq!(status, 0);
+    harness.opened(&file, open_args(clientid, b"owner", 2, None, None));
     let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 3, None, None));
     assert_eq!(status, 0);
     let flushes = |harness: &Harness| harness.counters.flushes.load(Ordering::SeqCst);
@@ -3905,10 +3815,7 @@ fn a_close_ends_its_open_though_a_flush_fails() {
     // The open has ended all the same, and that is what CLOSE answers: a client told that it
     // failed would go on counting the file as open
     harness.counters.failing_flushes.store(1, Ordering::SeqCst);
-    let close = [
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ];
+    let close = [putfh(&file), (OP_CLOSE, close_args(&stateid))];
     harness.ok(&close);
     assert_eq!(flushes(&harness), flushes_before + 2);
     assert_eq!(harness.status(&close), BAD_STATEID);
@@ -3926,7 +3833,7 @@ fn testing_a_lock_drops_none() {
     // A filesystem that takes locks, but does not say who holds one
     harness.counters.setlk.store(true, Ordering::SeqCst);
     let lock = lock_args(&stateid, clientid, b"locker", 0, 100);
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCK, lock)]);
+    harness.ok(&[putfh(&file), (OP_LOCK, lock)]);
     // Its owner tests a lock in what it has locked. Whether locks are the filesystem's is
     // found out with an unlock, which must not be that owner's: it is of one that holds none
     assert_eq!(
@@ -3934,10 +3841,7 @@ fn testing_a_lock_drops_none() {
         NOTSUPP
     );
     assert_eq!(*harness.counters.unlocked.lock(), [u64::MAX]);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -3947,8 +3851,7 @@ fn a_handle_outlives_its_open_while_a_call_uses_it() {
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o600);
     let node = harness.fuse.lookup(ROOT, b"file").unwrap().nodeid;
-    let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 2, None, None));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&file, open_args(clientid, b"owner", 2, None, None));
     let open = |harness: &Harness| {
         await_releases(&harness.fuse);
         harness.counters.open.load(Ordering::SeqCst)
@@ -3956,10 +3859,7 @@ fn a_handle_outlives_its_open_while_a_call_uses_it() {
     // A COMMIT that has found the handles to sync, as another call closes the file
     let syncing = harness.nfs.writable_handles(node);
     assert_eq!(syncing.len(), 1);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     // The filesystem still has the handle, which is released once the COMMIT is done with it
     assert_eq!(open(&harness), 1);
     harness.fuse.fsync_with(node, syncing[0].file).unwrap();
@@ -3983,15 +3883,12 @@ fn a_lock_taken_as_its_open_closes_is_dropped() {
         let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 3, None, None));
         assert_eq!(status, 0);
         let lock = lock_args(&stateid, clientid, b"locker", 0, 10);
-        let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCK, lock)]);
+        let body = harness.ok(&[putfh(&file), (OP_LOCK, lock)]);
         let id = u64::from_be_bytes(body[4..12].try_into().unwrap());
         // A second LOCK has found where its lock goes, as another request closes the file:
         // which drops the lock-owner's locks, and forgets its stateid
         let target = harness.nfs.lock_target(id, node, LockType::Write).unwrap();
-        harness.ok(&[
-            (OP_PUTFH, opaque_args(&file)),
-            (OP_CLOSE, close_args(&stateid)),
-        ]);
+        harness.close(&file, &stateid);
         let unlocks = harness.counters.unlocked.lock().len();
         // The lock it then takes has nothing left to drop it by: it is dropped again
         let range = byte_range(50, 1).unwrap();
@@ -4018,22 +3915,15 @@ fn a_change_is_not_made_unless_its_reply_fits() {
         out.put_u32(0);
         out.put_opaque(&[7; 66_000]);
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&big)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&big), (OP_WRITE, write)]);
     // Replies to be kept, of which the session keeps 65536 bytes: after a READ of about that,
     // REMOVE's answer fits, or the file is not removed
-    let victim = [
-        (OP_PUTFH, opaque_args(&root)),
-        (OP_REMOVE, opaque_args(b"victim")),
-    ];
+    let victim = [putfh(&root), (OP_REMOVE, opaque_args(b"victim"))];
     let mut statuses = Vec::new();
     for count in (65_300..65_400).step_by(4) {
         harness.make_file("victim", 0o644);
         let read = io_args(&ANONYMOUS_STATEID, 0, |out| out.put_u32(count));
-        let mut ops = vec![
-            harness.next_sequence(true),
-            (OP_PUTFH, opaque_args(&big)),
-            (OP_READ, read),
-        ];
+        let mut ops = vec![harness.next_sequence(true), putfh(&big), (OP_READ, read)];
         ops.extend_from_slice(&victim);
         let status = compound_result(&ops, &harness.compound_raw(1, &ops)).0;
         let removed = harness.status(&victim) == NOENT;
@@ -4050,28 +3940,24 @@ fn a_commit_syncs_writes_made_without_an_open() {
     let mut harness = start(false);
     let clientid = harness.start_session();
     let file = harness.make_file("file", 0o600);
-    let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 2, None, None));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&file, open_args(clientid, b"owner", 2, None, None));
     // Written with the anonymous stateid, so through a handle that is not the open's
     let write = io_args(&ANONYMOUS_STATEID, 0, |out| {
         // UNSTABLE4
         out.put_u32(0);
         out.put_opaque(b"data");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     let commit = args(|out| {
         out.put_u64(0);
         out.put_u32(0);
     });
     // The filesystem may hold the data with either handle: both are synced
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_COMMIT, commit.clone())]);
+    harness.ok(&[putfh(&file), (OP_COMMIT, commit.clone())]);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 2);
     // And with the open closed, the one that wrote it still is
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_COMMIT, commit)]);
+    harness.close(&file, &stateid);
+    harness.ok(&[putfh(&file), (OP_COMMIT, commit)]);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 3);
     harness.finish();
 }
@@ -4086,12 +3972,12 @@ fn the_write_verifier_changes_when_writes_may_be_lost() {
         out.put_u32(0);
         out.put_opaque(b"data");
     });
-    let write = [(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)];
+    let write = [putfh(&file), (OP_WRITE, write)];
     let commit = args(|out| {
         out.put_u64(0);
         out.put_u32(0);
     });
-    let commit = [(OP_PUTFH, opaque_args(&file)), (OP_COMMIT, commit)];
+    let commit = [putfh(&file), (OP_COMMIT, commit)];
     let written = harness.ok(&write)[8..].to_vec();
     // The handle kept for the write goes idle, and is synced before it is released
     harness.fuse.release_idle(Duration::ZERO);
@@ -4117,7 +4003,7 @@ fn opens_and_locks() {
     // An open that creates, written and read through its stateid, then closed. POSIX locks
     // are promised, and that the file stays open if removed: no confirmation, as in NFSv4.0
     let open = open_args(clientid, b"owner", 3, Some((0, 0o640)), Some(b"file"));
-    let (status, body) = harness.compound(&[(OP_PUTFH, opaque_args(&root)), (OP_OPEN, open)]);
+    let (status, body) = harness.compound(&[putfh(&root), (OP_OPEN, open)]);
     assert_eq!(status, 0);
     let stateid = body[..16].to_vec();
     // rflags, after the change_info4: OPEN4_RESULT_LOCKTYPE_POSIX and _PRESERVE_UNLINKED
@@ -4129,10 +4015,10 @@ fn opens_and_locks() {
         out.put_u32(0);
         out.put_opaque(&data);
     });
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    let body = harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     assert_eq!(&body[..8], [0, 0, 0x27, 0x10, 0, 0, 0, 0]);
     let read = io_args(&stateid, 9000, |out| out.put_u32(5000));
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+    let body = harness.ok(&[putfh(&file), (OP_READ, read)]);
     let mut reader = Reader::new(&body);
     assert_eq!(
         (reader.bool(), reader.opaque()),
@@ -4145,7 +4031,7 @@ fn opens_and_locks() {
     out.put_fixed(&stateid);
     out.extend_from_slice(&bitmap_of(&[FATTR4_SIZE]));
     out.put_opaque(&10_000u64.to_be_bytes());
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_SETATTR, out)]);
+    harness.ok(&[putfh(&file), (OP_SETATTR, out)]);
     assert_eq!(
         harness
             .counters
@@ -4156,7 +4042,7 @@ fn opens_and_locks() {
 
     // Byte-range locks, kept here as the filesystem has none
     let lock = lock_args(&stateid, clientid, b"locker", 0, 100);
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCK, lock)]);
+    let body = harness.ok(&[putfh(&file), (OP_LOCK, lock)]);
     let lock = body[..16].to_vec();
     // NFS4ERR_DENIED for another owner, not for the one holding it
     assert_eq!(
@@ -4170,30 +4056,24 @@ fn opens_and_locks() {
     out.put_fixed(&lock);
     out.put_u64(0);
     out.put_u64(u64::MAX);
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCKU, out)]);
+    harness.ok(&[putfh(&file), (OP_LOCKU, out)]);
     assert_eq!(harness.status(&lockt_ops(&file, clientid, b"other")), 0);
     // Lock offsets beyond FUSE's: NFS4ERR_BAD_RANGE
     let lock = lock_args(&stateid, clientid, b"locker", u64::MAX - 1, 1);
-    assert_eq!(
-        harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCK, lock)]),
-        BAD_RANGE
-    );
+    assert_eq!(harness.status(&[putfh(&file), (OP_LOCK, lock)]), BAD_RANGE);
 
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     // NFS4ERR_BAD_STATEID once closed
     let read = io_args(&stateid, 0, |out| out.put_u32(1));
     assert_eq!(
-        harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]),
+        harness.status(&[putfh(&file), (OP_READ, read)]),
         BAD_STATEID
     );
     // An open of the current file (CLAIM_FH), read and closed through the current stateid
     let open = open_args(clientid, b"owner", 1, None, None);
     let read = io_args(&CURRENT_STATEID, 0, |out| out.put_u32(3));
     let body = harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
+        putfh(&file),
         (OP_OPEN, open.clone()),
         (OP_READ, read),
         (OP_CLOSE, close_args(&CURRENT_STATEID)),
@@ -4201,10 +4081,7 @@ fn opens_and_locks() {
     // The invalid stateid once closed
     assert_eq!(body, [&u32::MAX.to_be_bytes()[..], &[0; 12]].concat());
     // Without an operation before it to set one, the current stateid is NFS4ERR_BAD_STATEID
-    let ops = [
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&CURRENT_STATEID)),
-    ];
+    let ops = [putfh(&file), (OP_CLOSE, close_args(&CURRENT_STATEID))];
     assert_eq!(harness.status(&ops), BAD_STATEID);
     // TEST_STATEID knows an open's stateid, and FREE_STATEID leaves it to CLOSE
     let (status, stateid) = harness.open(&file, open);
@@ -4219,10 +4096,7 @@ fn opens_and_locks() {
         harness.status(&[(OP_FREE_STATEID, stateid.clone())]),
         LOCKS_HELD
     );
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     let open = open_args(clientid, b"owner", 1, None, Some(b"missing"));
     assert_eq!(harness.open(&root, open).0, NOENT);
     harness.finish();
@@ -4245,9 +4119,9 @@ fn a_file_removed_while_open_stays_open() {
         out.put_u32(0);
         out.put_opaque(b"hello");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     let read = io_args(&stateid, 0, |out| out.put_u32(100));
-    let body = harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_READ, read)]);
+    let body = harness.ok(&[putfh(&file), (OP_READ, read)]);
     assert_eq!(Reader::new(&body[4..]).opaque(), Ok(&b"hello"[..]));
     // Opened again by its handle (CLAIM_FH): which gets the open it has, and no other handle
     let mut reopen = saved_and_current(&root, &file);
@@ -4261,13 +4135,9 @@ fn a_file_removed_while_open_stays_open() {
         .free_at_release
         .store(true, Ordering::SeqCst);
     let getattr = || (OP_GETATTR, bitmap_of(&[FATTR4_TYPE]));
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-        getattr(),
-    ]);
+    harness.ok(&[putfh(&file), (OP_CLOSE, close_args(&stateid)), getattr()]);
     await_releases(&harness.fuse);
-    let ops = [(OP_PUTFH, opaque_args(&file)), getattr()];
+    let ops = [putfh(&file), getattr()];
     assert_eq!(harness.status(&ops), STALE);
     harness.finish();
 }
@@ -4284,7 +4154,7 @@ fn an_open_reads_and_writes_nothing_once_its_node_is_a_directory() {
     let (status, stateid) = harness.open(&root, open);
     assert_eq!(status, 0);
     let file = harness.lookup(&root, "file");
-    let on = |op, args| [(OP_PUTFH, opaque_args(&file)), (op, args)];
+    let on = |op, args| [putfh(&file), (op, args)];
     let lock = lock_args(&stateid, clientid, b"locker", 0, 1);
     let lock_stateid = harness.ok(&on(OP_LOCK, lock))[..16].to_vec();
     *harness.counters.retyped.lock() = Some((node_of(&file), FileType::Directory));
@@ -4319,7 +4189,7 @@ fn opens_and_their_handles() {
         out.put_u32(2);
         out.put_opaque(&[7; 10]);
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     // Through the handle written through
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 1);
     // Others are refused by the filesystem, which owns the mode
@@ -4328,12 +4198,12 @@ fn opens_and_their_handles() {
     // A stateid is for the file it was opened for
     let read = io_args(&stateid, 0, |out| out.put_u32(1));
     assert_eq!(
-        harness.status(&[(OP_PUTFH, opaque_args(&root)), (OP_READ, read)]),
+        harness.status(&[putfh(&root), (OP_READ, read)]),
         BAD_STATEID
     );
     assert_eq!(
         harness.status(&[
-            (OP_PUTFH, opaque_args(&root)),
+            putfh(&root),
             (
                 OP_OPEN,
                 open_args(clientid, b"owner", 3, Some((0, 0o644)), Some(b"a/b"))
@@ -4341,13 +4211,10 @@ fn opens_and_their_handles() {
         ]),
         BADNAME
     );
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     // Only a regular file is opened: a FIFO is NFS4ERR_WRONG_TYPE
     harness.ok(&[
-        (OP_PUTFH, opaque_args(&root)),
+        putfh(&root),
         (OP_CREATE, create_args(NF4FIFO, &[], b"fifo", Some(0o600))),
     ]);
     let open = open_args(clientid, b"owner", 1, None, Some(b"fifo"));
@@ -4357,8 +4224,7 @@ fn opens_and_their_handles() {
     // READ may still be using it
     let file = harness.make_file("shared", 0o644);
     let read = open_args(clientid, b"owner", 1, None, Some(b"shared"));
-    let (status, stateid) = harness.open(&root, read);
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&root, read);
     let both = open_args(clientid, b"owner", 3, None, Some(b"shared"));
     let (status, upgraded) = harness.open(&root, both);
     // The same open, a later seqid
@@ -4409,10 +4275,7 @@ fn a_downgrade_that_gives_up_writing_flushes_what_was_written() {
             // OPEN4_SHARE_DENY_NONE
             out.put_u32(0);
         });
-        harness.status(&[
-            (OP_PUTFH, opaque_args(&file)),
-            (OP_OPEN_DOWNGRADE, downgrade),
-        ])
+        harness.status(&[putfh(&file), (OP_OPEN_DOWNGRADE, downgrade)])
     };
     // To no access at all is no downgrade. One that keeps writing gives nothing up
     assert_eq!(downgrade(&mut harness, 0), INVAL);
@@ -4425,10 +4288,7 @@ fn a_downgrade_that_gives_up_writing_flushes_what_was_written() {
     assert_eq!(downgrade(&mut harness, 1), 0);
     assert_eq!(flushes(&harness), flushes_before + 1);
     // CLOSE flushes once more, as the last close of the handle
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     assert_eq!(flushes(&harness), flushes_before + 2);
     harness.finish();
 }
@@ -4447,7 +4307,7 @@ fn a_lock_that_fails_leaves_no_stateid() {
     };
     let lock = |harness: &mut Harness, owner: &[u8], offset: u64, length: u64| {
         let lock = lock_args(&stateid, clientid, owner, offset, length);
-        harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCK, lock)])
+        harness.status(&[putfh(&file), (OP_LOCK, lock)])
     };
     // An owner's first lock, of no bytes, or of bytes beyond FUSE's offsets: it is told of no
     // stateid, and none is kept for it
@@ -4463,10 +4323,7 @@ fn a_lock_that_fails_leaves_no_stateid() {
     assert_eq!(lock(&mut harness, b"second", 200, 10), 0);
     assert_eq!(lock(&mut harness, b"second", 50, 10), DENIED);
     assert_eq!(kept(&harness), (2, 2));
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     assert_eq!(kept(&harness), (0, 0));
     harness.finish();
 }
@@ -4488,7 +4345,7 @@ fn a_stateid_that_names_no_state_is_freed_without_an_error() {
         assert_eq!(status, 0);
         let lock = |owner: &[u8]| {
             [
-                (OP_PUTFH, opaque_args(&file)),
+                putfh(&file),
                 (OP_LOCK, lock_args(&stateid, clientid, owner, 0, 100)),
             ]
         };
@@ -4518,7 +4375,7 @@ fn a_stateid_that_names_no_state_is_freed_without_an_error() {
                 out.put_u64(0);
                 out.put_u64(u64::MAX);
             });
-            harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCKU, unlock)]);
+            harness.ok(&[putfh(&file), (OP_LOCKU, unlock)]);
             harness.ok(&free(&lock_stateid));
         }
         let state = harness.nfs.state.lock();
@@ -4528,10 +4385,7 @@ fn a_stateid_that_names_no_state_is_freed_without_an_error() {
         harness.ok(&free(&lock_stateid));
         // An open's is freed by CLOSE
         assert_eq!(harness.status(&free(&stateid)), LOCKS_HELD);
-        harness.ok(&[
-            (OP_PUTFH, opaque_args(&file)),
-            (OP_CLOSE, close_args(&stateid)),
-        ]);
+        harness.close(&file, &stateid);
         harness.ok(&free(&stateid));
         harness.finish();
     }
@@ -4544,10 +4398,9 @@ fn a_lock_the_filesystem_refuses_is_denied_only_where_another_is_in_its_way() {
     // A filesystem that takes locks, but does not say who holds one
     harness.counters.setlk.store(true, Ordering::SeqCst);
     let file = harness.make_file("file", 0o600);
-    let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 3, None, None));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&file, open_args(clientid, b"owner", 3, None, None));
     let lock = [
-        (OP_PUTFH, opaque_args(&file)),
+        putfh(&file),
         (OP_LOCK, lock_args(&stateid, clientid, b"locker", 0, 100)),
     ];
     let lock_stateid = harness.ok(&lock)[..16].to_vec();
@@ -4577,15 +4430,9 @@ fn a_lock_the_filesystem_refuses_is_denied_only_where_another_is_in_its_way() {
         out.put_u64(0);
         out.put_u64(u64::MAX);
     });
-    assert_eq!(
-        harness.status(&[(OP_PUTFH, opaque_args(&file)), (OP_LOCKU, unlock)]),
-        IO
-    );
+    assert_eq!(harness.status(&[putfh(&file), (OP_LOCKU, unlock)]), IO);
     fail_setlk(&harness, 0);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -4620,12 +4467,12 @@ fn a_create_of_a_file_that_is_there_sets_no_size_but_none() {
         out.put_u32(2);
         out.put_opaque(b"data");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     // What an OPEN answers after the stateid, the change_info4 and the result flags: the
     // attributes it set, and then no delegation
     let create = |harness: &mut Harness, size: u64| {
         let open = create_with_size_args(clientid, b"owner", b"file", size);
-        let (status, body) = harness.compound(&[(OP_PUTFH, opaque_args(&root)), (OP_OPEN, open)]);
+        let (status, body) = harness.compound(&[putfh(&root), (OP_OPEN, open)]);
         assert_eq!(status, 0);
         (body[..16].to_vec(), body[40..].to_vec())
     };
@@ -4640,10 +4487,7 @@ fn a_create_of_a_file_that_is_there_sets_no_size_but_none() {
         [0, 0, 0, 1, 0, 0, 0, 1 << FATTR4_SIZE, 0, 0, 0, 0]
     );
     assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 0u64.to_be_bytes());
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -4661,15 +4505,11 @@ fn an_open_whose_truncate_fails_ends_unless_its_owner_had_it() {
     assert_eq!(harness.open(&root, truncating.clone()).0, PERM);
     assert_eq!(opens(&harness), 0);
     // Unless its owner had the file open already, which it still has
-    let (status, stateid) = harness.open(&file, open_args(clientid, b"owner", 2, None, None));
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&file, open_args(clientid, b"owner", 2, None, None));
     harness.counters.failing_setattrs.store(1, Ordering::SeqCst);
     assert_eq!(harness.open(&root, truncating).0, PERM);
     assert_eq!(opens(&harness), 1);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
 
@@ -4681,15 +4521,12 @@ fn a_commit_of_a_file_no_one_wrote_opens_it_to_read() {
     // Synced through a handle opened for it, as none is there: to read, which asks less of
     // the caller and of the filesystem
     let file = harness.make_file("file", 0o644);
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_COMMIT, commit_args())]);
+    harness.ok(&[putfh(&file), (OP_COMMIT, commit_args())]);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 1);
     assert_eq!(write_opens(&harness), 0);
     // To write only where the caller may not read
     let write_only = harness.make_file("write-only", 0o200);
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&write_only)),
-        (OP_COMMIT, commit_args()),
-    ]);
+    harness.ok(&[putfh(&write_only), (OP_COMMIT, commit_args())]);
     assert_eq!(harness.counters.fsyncs.load(Ordering::SeqCst), 2);
     assert_eq!(write_opens(&harness), 1);
     harness.finish();
@@ -4703,18 +4540,14 @@ fn a_file_is_made_and_opened_where_the_filesystem_has_no_create() {
     harness.counters.no_create.store(true, Ordering::SeqCst);
     // Made with MKNOD and then opened, as the kernel does
     let create = open_args(clientid, b"owner", 3, Some((1, 0o600)), Some(b"file"));
-    let (status, stateid) = harness.open(&root, create);
-    assert_eq!(status, 0);
+    let stateid = harness.opened(&root, create);
     let file = harness.lookup(&root, "file");
     let write = io_args(&stateid, 0, |out| {
         out.put_u32(2);
         out.put_opaque(b"data");
     });
-    harness.ok(&[(OP_PUTFH, opaque_args(&file)), (OP_WRITE, write)]);
+    harness.ok(&[putfh(&file), (OP_WRITE, write)]);
     assert_eq!(harness.attrs(&file, &[FATTR4_SIZE]), 4u64.to_be_bytes());
-    harness.ok(&[
-        (OP_PUTFH, opaque_args(&file)),
-        (OP_CLOSE, close_args(&stateid)),
-    ]);
+    harness.close(&file, &stateid);
     harness.finish();
 }
