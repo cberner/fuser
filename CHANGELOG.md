@@ -1,6 +1,6 @@
 # FUSE for Rust - Changelog
 
-## Unreleased
+## 0.20.0 - 2026-12-13
 
 Breaking changes:
 * `Filesystem::destroy()` takes `&self`, and is called before `FUSE_DESTROY` is answered, as in
