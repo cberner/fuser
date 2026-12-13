@@ -42,7 +42,7 @@ impl Drop for DevFuse {
 
 impl DevFuse {
     /// Called once no event loop of the session is left to read requests. A connection that
-    /// is not the kernel's own is closed, so that what is asked of the session from then on
+    /// is not the kernel's own is ended, so that what is asked of the session from then on
     /// fails rather than wait for replies that never come. The kernel's stays as it is: it
     /// is closed with its last holder
     pub(crate) fn readers_gone(&self) {
@@ -52,7 +52,7 @@ impl DevFuse {
         }
         #[cfg(any(fuser_mount_impl = "nfs", test))]
         if let Some(transport) = &self.transport {
-            transport.close();
+            transport.readers_gone();
         }
     }
 

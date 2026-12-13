@@ -3568,6 +3568,44 @@ fn what_a_client_left_open_is_closed_before_the_filesystem_is_destroyed() {
     assert_eq!(counters.flushes.load(Ordering::SeqCst), flushes + 1);
 }
 
+/// A handle that a call still uses as the session shuts down, or opens, is closed by that
+/// call: the session waits for it, so that the filesystem sees it released all the same
+#[test]
+fn what_calls_use_at_shutdown_is_closed_before_the_filesystem_is_destroyed() {
+    let mut harness = start(false);
+    let clientid = harness.start_session();
+    let session = harness.session.expect("a session");
+    let file = harness.make_file("file", 0o600);
+    harness.opened(&file, open_args(clientid, b"writer", 2, None, None));
+    let counters = harness.counters.clone();
+    // A COMMIT that the filesystem takes its time over, through the handle of the open
+    counters.hold(Held::Fsyncs);
+    let commit = vec![
+        harness.next_sequence(false),
+        putfh(&file),
+        (OP_COMMIT, commit_args()),
+    ];
+    let committing = harness.send_from_thread(&commit);
+    counters.wait_for_held(Held::Fsyncs, 1);
+    // And on another slot an OPEN, over whose handle it does likewise
+    counters.hold(Held::Opens);
+    let open = vec![
+        sequence_on(&session, 1, 1),
+        putfh(&file),
+        (OP_OPEN, open_args(clientid, b"reader", 1, None, None)),
+    ];
+    let opening = harness.send_from_thread(&open);
+    counters.wait_for_held(Held::Opens, 1);
+
+    harness.nfs.shutdown();
+    counters.let_held_go();
+    // Neither is done, with NFS4ERR_IO: the open that the OPEN would have made would be held
+    // by none
+    assert_eq!(compound_result(&commit, &committing.join().unwrap()).0, 5);
+    assert_eq!(compound_result(&open, &opening.join().unwrap()).0, 5);
+    harness.finish();
+}
+
 #[test]
 fn a_lock_is_tested_through_an_open_of_its_client() {
     let mut harness = start(false);

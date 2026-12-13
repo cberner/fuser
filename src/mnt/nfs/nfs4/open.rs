@@ -490,11 +490,13 @@ impl Nfs4 {
     pub(crate) fn shutdown(&self) {
         let left_open: Vec<Open> = {
             let mut state = self.state.lock();
+            state.shut_down = true;
             state.locks.clear();
             state.lock_owners.clear();
             state.opens.drain().map(|(_, open)| open).collect()
         };
-        // Which closes each handle, but for one that a call is still using
+        // Which closes each handle, but for one that a call is still using: it is closed by
+        // that call, once done
         drop(left_open);
         self.fuse.shutdown();
     }
@@ -628,6 +630,11 @@ impl Nfs4 {
         // the owner's CLOSE or another OPEN may have come meanwhile
         let granted = loop {
             let mut state = self.state.lock();
+            // The handle opened meanwhile is closed as it is dropped here: an open made now
+            // would outlast the session
+            if state.shut_down {
+                return Err(Error::Errno(libc::ENOTCONN));
+            }
             // Or its client gone, with the opens it had: one made now would be held by none
             if !state.clients.contains_key(&owner.clientid) {
                 return Err(NFS4ERR_STALE_CLIENTID.into());
