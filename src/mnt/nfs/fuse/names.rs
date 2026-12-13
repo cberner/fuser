@@ -31,17 +31,17 @@ impl Fuse {
         args: &[&[u8]],
     ) -> FuseResult<fuse_entry_out> {
         let links = matches!(opcode, fuse_opcode::FUSE_LINK);
+        let _observation = self.observe();
         let (sent, reply) = self.call_numbered(opcode, dir, args)?;
         let entry: fuse_entry_out = decode(&reply)?;
         check_entry(&entry, made.is_none())?;
         let answer = match made {
             None => Answer::Found { dir, sent },
             Some(file_type) if entry.attr.mode & S_IFMT != file_type => return Err(libc::EIO),
-            Some(_) if links => Answer::Moved { dir },
-            Some(_) => Answer::Made { dir },
+            Some(_) if links => Answer::Found { dir, sent },
+            Some(_) => Answer::Made { dir, sent },
         };
         self.note_node(entry.nodeid, &entry.attr, answer);
-        self.track_attr(entry.nodeid, &entry.attr);
         Ok(entry)
     }
 
@@ -73,7 +73,7 @@ impl Fuse {
     /// the entry's. The kernel checks so before it asks the filesystem, which may count on
     /// it. The directory must be locked, for the entry to stay the one checked
     fn check_sticky(&self, dir: u64, entry: &fuse_attr) -> FuseResult<()> {
-        let Some(dir_owner) = self.0.sticky.lock().get(&dir).copied() else {
+        let Some(dir_owner) = self.sticky_owner(dir) else {
             return Ok(());
         };
         let uid = self.caller().uid;
@@ -148,13 +148,14 @@ impl Fuse {
     /// Removes the entry `name` of `dir`, if the caller may: see `check_sticky`. It is looked
     /// up for that, and to tell a directory, which FUSE removes with RMDIR, from a file. Its
     /// node is locked along with the directory (see `entry_node`), and a directory noted removed
-    /// once it is: see `note_removed`
+    /// once it is: see `with_removal`
     pub(crate) fn remove(&self, dir: u64, name: &[u8]) -> FuseResult<()> {
         self.check_dir(dir)?;
         // The entry's node as last looked up, to lock along with the directory
         let mut entries = Vec::new();
         loop {
             let mut lock = self.lock_dirs(&[dir], &entries)?;
+            let locked = self.0.transport.last_unique();
             let entry = self.lookup(dir, name)?;
             self.check_sticky(dir, &entry.attr)?;
             let is_dir = entry.attr.mode & S_IFMT == S_IFDIR;
@@ -167,13 +168,8 @@ impl Fuse {
             } else {
                 fuse_opcode::FUSE_UNLINK
             };
-            // Locked, a directory found has the id, and is in `dir`, until it is removed
-            let removals = is_dir.then(|| self.note_found_to_remove(entry.nodeid, dir));
-            self.call(opcode, dir, &[name, b"\0"])?;
-            if let Some(removals) = removals {
-                self.note_removed(entry.nodeid, dir, removals);
-            }
-            return Ok(());
+            let removed = is_dir.then_some((entry.nodeid, dir));
+            return self.with_removal(removed, locked, || self.call(opcode, dir, &[name, b"\0"]));
         }
     }
 
@@ -186,7 +182,7 @@ impl Fuse {
     /// rename, which replaces nothing. A directory with the sticky bit lets its entries go only
     /// to those it should. A directory moved to another one has its parent recorded anew, for
     /// "..". The node renamed, and one replaced, are locked along with the directories (see
-    /// `entry_node`), and a directory replaced noted removed: see `note_removed`
+    /// `entry_node`), and a directory replaced noted removed: see `with_removal`
     pub(crate) fn rename(
         &self,
         from_dir: u64,
@@ -202,6 +198,7 @@ impl Fuse {
         let mut entries = Vec::new();
         loop {
             let mut lock = self.lock_dirs(&[from_dir, to_dir], &entries)?;
+            let locked = self.0.transport.last_unique();
             let source = self.lookup(from_dir, from)?;
             let is_dir = |attr: &fuse_attr| attr.mode & S_IFMT == S_IFDIR;
             let moved_dir = (moves && is_dir(&source.attr)).then_some(source.nodeid);
@@ -241,16 +238,13 @@ impl Fuse {
                 continue;
             }
             let arg = fuse_rename_in { newdir: to_dir };
-            // Locked, a directory found has the id, and is in `to_dir`, until it is removed
             let removed = replaced
                 .filter(|replaced| is_dir(&replaced.attr))
-                .map(|replaced| replaced.nodeid)
-                .map(|removed| (removed, self.note_found_to_remove(removed, to_dir)));
+                .map(|replaced| (replaced.nodeid, to_dir));
             let args = [arg.as_bytes(), from, b"\0", to, b"\0"];
-            self.call(fuse_opcode::FUSE_RENAME, from_dir, &args)?;
-            if let Some((removed, removals)) = removed {
-                self.note_removed(removed, to_dir, removals);
-            }
+            self.with_removal(removed, locked, || {
+                self.call(fuse_opcode::FUSE_RENAME, from_dir, &args)
+            })?;
             if let Some(moved_dir) = moved_dir {
                 let moved = Answer::Moved { dir: to_dir };
                 self.note_node(moved_dir, &source.attr, moved);

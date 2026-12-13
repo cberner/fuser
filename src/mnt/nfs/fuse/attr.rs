@@ -8,12 +8,10 @@ use zerocopy::IntoBytes;
 use super::super::transport::Caller;
 use super::Fuse;
 use super::FuseResult;
-use super::S_IFDIR;
 use super::S_IFMT;
 use super::S_IFREG;
 use super::S_ISGID;
 use super::S_ISUID;
-use super::S_ISVTX;
 use super::S_IXGRP;
 use super::check_attr;
 use super::decode;
@@ -32,12 +30,12 @@ use crate::ll::fuse_abi::fuse_statfs_out;
 impl Fuse {
     pub(crate) fn getattr(&self, nodeid: u64) -> FuseResult<fuse_attr> {
         let arg = fuse_getattr_in::new_zeroed();
+        let _observation = self.observe();
         let (sent, reply) =
             self.call_numbered(fuse_opcode::FUSE_GETATTR, nodeid, &[arg.as_bytes()])?;
         let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
         self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
-        self.track_attr(nodeid, &out.attr);
         Ok(out.attr)
     }
 
@@ -60,34 +58,13 @@ impl Fuse {
     }
 
     fn send_setattr(&self, nodeid: u64, arg: &fuse_setattr_in) -> FuseResult<fuse_attr> {
+        let _observation = self.observe();
         let (sent, reply) =
             self.call_numbered(fuse_opcode::FUSE_SETATTR, nodeid, &[arg.as_bytes()])?;
         let out: fuse_attr_out = decode(&reply)?;
         check_attr(&out.attr)?;
         self.note_node(nodeid, &out.attr, Answer::Attributes { sent });
-        self.track_attr(nodeid, &out.attr);
         Ok(out.attr)
-    }
-
-    /// Notes what later checks need of attributes the filesystem just answered with: whether
-    /// a file has privileges that a change to it may take away, and whether a directory has
-    /// the sticky bit, and whose it is. The kernel has these in its cache of attributes
-    pub(super) fn track_attr(&self, nodeid: u64, attr: &fuse_attr) {
-        let file_type = attr.mode & S_IFMT;
-        let privileged = file_type == S_IFREG && attr.mode & (S_ISUID | S_ISGID) != 0;
-        let mut known = self.0.privileged.lock();
-        if privileged {
-            known.insert(nodeid);
-        } else if !known.is_empty() {
-            known.remove(&nodeid);
-        }
-        drop(known);
-        let mut sticky = self.0.sticky.lock();
-        if file_type == S_IFDIR && attr.mode & S_ISVTX != 0 {
-            sticky.insert(nodeid, attr.uid);
-        } else if !sticky.is_empty() {
-            sticky.remove(&nodeid);
-        }
     }
 
     /// The mode of a file without the privileges that a change by the caller takes away: its
@@ -95,7 +72,7 @@ impl Fuse {
     /// caller neither root nor of its group. None if it has none of these, which is so of all
     /// but the files last seen with such a bit
     fn without_privileges(&self, nodeid: u64) -> FuseResult<Option<u32>> {
-        if !self.0.privileged.lock().contains(&nodeid) {
+        if !self.privileged(nodeid) {
             return Ok(None);
         }
         // Asked anew, as what was seen may have changed since

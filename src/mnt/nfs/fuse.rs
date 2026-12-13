@@ -12,7 +12,7 @@
 //! node reach the filesystem one at a time, unless it orders them itself (see `Fuse::lock_node`
 //! and `Fuse::entry_node`). The entries of a sticky directory are kept from other users, a
 //! directory is not moved below itself, and nothing more is asked of the entries of one once it
-//! is removed, as the kernel marks it dead (see `Fuse::note_removed`). Nor is a node linked once
+//! is removed, as the kernel marks it dead (see `Fuse::with_removal`). Nor is a node linked once
 //! the filesystem answers that it is a directory, or has no links (see `Fuse::link`).
 //! Set-user-ID and set-group-ID bits are taken away by a change of mode, as macFUSE lets no
 //! filesystem take that on. An answer the kernel would not take is an error. Where these go by
@@ -35,8 +35,6 @@ mod posix_locks;
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -70,7 +68,7 @@ use handles::EvictedHandle;
 use handles::HandleCache;
 use listings::ListingCache;
 use locks::Locks;
-use nodes::KnownNode;
+use nodes::Nodes;
 pub(crate) use posix_locks::ByteRange;
 pub(crate) use posix_locks::HeldLock;
 pub(crate) use posix_locks::LockError;
@@ -213,19 +211,12 @@ struct Inner {
     handles: HandleCache,
     /// Directory handles kept from one READDIR of a listing to the next: see `Fuse::listing`
     listings: ListingCache,
-    /// What is known of each node that the filesystem answered was not a regular file: see
-    /// `Fuse::note_node`
-    nodes: Mutex<HashMap<u64, KnownNode>>,
+    /// Node identity and permissions change together, in request order.
+    nodes: Mutex<Nodes>,
     /// What requests have locked: see `Fuse::lock_nodes` and `Fuse::start_moving`
     locks: Mutex<Locks>,
     /// Signalled when a lock is let go, or a call is given up on, for those waiting for one
     unlocked: Condvar,
-    /// The directories last seen with the sticky bit, and the owner of each: see
-    /// `Fuse::check_sticky`
-    sticky: Mutex<HashMap<u64, u32>>,
-    /// The files last seen with a set-user-ID or set-group-ID bit, which a change to them may
-    /// take away: see `Fuse::without_privileges`
-    privileged: Mutex<HashSet<u64>>,
     /// How often writes made without an open may have been lost: see `Fuse::writes_lost`
     writes_lost: AtomicU64,
     /// The filesystem answered FSYNC with ENOSYS, so it is not sent again, as the kernel does
@@ -288,8 +279,6 @@ impl Fuse {
             nodes: Mutex::default(),
             locks: Mutex::default(),
             unlocked: Condvar::new(),
-            sticky: Mutex::default(),
-            privileged: Mutex::default(),
             writes_lost: AtomicU64::new(0),
             no_fsync: AtomicBool::new(false),
             no_access: AtomicBool::new(false),

@@ -41,7 +41,7 @@ impl Listing<'_> {
     /// nothing of a dead directory, so that no handle of it is kept, even should the filesystem
     /// have given its id to a new directory since, or with ENOTDIR, should it have given the id
     /// to a node of another type: see `Fuse::check_dir`, `Fuse::note_node` and
-    /// `Fuse::note_removed`. Once shut down, fails with ENOTCONN, asking nothing: see
+    /// `Fuse::with_removal`. Once shut down, fails with ENOTCONN, asking nothing: see
     /// `ListingCache::close`
     pub(crate) fn read(
         &self,

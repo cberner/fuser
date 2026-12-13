@@ -4,7 +4,7 @@
 //! open serves every read of a directory stream. A client names the listing it reads on by the
 //! cookie verifier that its last READDIR of the directory was answered with. The handles that
 //! READDIRs read through are known here too, so that none is kept once its directory is removed
-//! (see `Fuse::note_removed`), and so that the connection's end releases them. A handle let go is
+//! (see `Fuse::with_removal`), and so that the connection's end releases them. A handle let go is
 //! released before the table is unlocked, so that `close` finds each one here or released.
 
 use std::sync::Arc;
