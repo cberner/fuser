@@ -31,10 +31,9 @@ use crate::ll::fuse_abi::fuse_out_header;
 /// How many nodes are kept as invalidated before all of them are taken to be
 const INVALIDATED_MAX: usize = 1 << 12;
 
-/// How long the readers of a closed connection wait for an answer that a request still follows,
-/// with nothing else left to read. The session could not end otherwise, should the answer
-/// never come
-const FOLLOWING_WAIT: Duration = Duration::from_secs(10);
+/// How long an idle reader waits during shutdown for opens to fail or be
+/// released, or for a flush reply to let a queued release proceed.
+const DRAIN_WAIT: Duration = Duration::from_secs(10);
 
 /// Who a request is made on behalf of
 #[derive(Debug, Clone, Copy)]
@@ -51,7 +50,7 @@ pub(crate) type Request<'a> = (fuse_opcode, u64, &'a [u8]);
 struct Pending {
     /// A successful reply transfers responsibility for a release to the caller.
     opening: bool,
-    /// Where its reply goes, until the connection closes
+    /// Open requests keep their reply channel while the connection drains.
     reply: Option<mpsc::SyncSender<Vec<u8>>>,
     /// The session has read it: the kernel's FR_SENT
     read: bool,
@@ -94,6 +93,15 @@ struct State {
 }
 
 impl State {
+    /// Count each open until it fails or its release is queued. A mismatched
+    /// release must not wrap the counter and stall shutdown.
+    fn retire_open(&mut self) {
+        self.outstanding = self.outstanding.checked_sub(1).unwrap_or_else(|| {
+            log::error!("No outstanding FUSE open to retire");
+            0
+        });
+    }
+
     /// A request as the session reads it, and the `unique` it is given
     fn request(
         &mut self,
@@ -162,8 +170,8 @@ pub(crate) struct Invalidated {
 pub(crate) struct Transport {
     state: Mutex<State>,
     readable: Condvar,
-    /// `FOLLOWING_WAIT`, but where a test has it time out
-    following_wait: Duration,
+    /// Tests can shorten the idle timeout for draining the connection.
+    drain_wait: Duration,
 }
 
 impl Default for Transport {
@@ -171,7 +179,7 @@ impl Default for Transport {
         Self {
             state: Mutex::default(),
             readable: Condvar::new(),
-            following_wait: FOLLOWING_WAIT,
+            drain_wait: DRAIN_WAIT,
         }
     }
 }
@@ -245,7 +253,7 @@ impl Transport {
             let request = state.request(release.0, release.1, caller, &[release.2])?;
             state.requests.push_back(request);
         }
-        state.outstanding -= 1;
+        state.retire_open();
         drop(state);
         self.readable.notify_one();
         Ok(())
@@ -274,10 +282,10 @@ impl Transport {
         self.readable.notify_one();
     }
 
-    /// What reading `/dev/fuse` does: blocks until a request is queued. Once the connection is
-    /// closed, the requests still queued are delivered, and those that follow an answer once
-    /// it has come, then `ENODEV`, which ends the session as an unmount would, or `EIO` after
-    /// `fail`
+    /// Block until a request is queued, as a read of `/dev/fuse` would.
+    /// After `close`, drain queued work and wait for outstanding opens and
+    /// flushes to produce their releases, subject to the idle timeout.
+    /// Return `ENODEV` when drained, or `EIO` after `fail`.
     pub(crate) fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
         let mut state = self.state.lock();
         loop {
@@ -292,7 +300,7 @@ impl Transport {
                     );
                     // Its caller then sees it fail, rather than wait for a reply
                     if state.pending.remove(&unique).is_some_and(|p| p.opening) {
-                        state.outstanding -= 1;
+                        state.retire_open();
                     }
                     return Err(Errno::EIO);
                 };
@@ -325,7 +333,7 @@ impl Transport {
             }
             if self
                 .readable
-                .wait_for(&mut state, self.following_wait)
+                .wait_for(&mut state, self.drain_wait)
                 .timed_out()
             {
                 // A missing open or flush reply must not hold the session forever.
@@ -386,7 +394,7 @@ impl Transport {
             state.requests.retain(|(unique, _)| *unique != interrupt);
         }
         if pending.as_ref().is_some_and(|p| p.opening) && header.error != 0 {
-            state.outstanding -= 1;
+            state.retire_open();
             if state.connection == Connection::Draining {
                 self.readable.notify_all();
             }
@@ -409,8 +417,8 @@ impl Transport {
         Ok(())
     }
 
-    /// Stop new work and wake callers. Keep open replies routed so callers can
-    /// release their handles, even when shutdown races the open itself.
+    /// Start draining and wake callers. Keep routing OPEN, CREATE and OPENDIR
+    /// replies so their callers can still submit flushes and releases.
     pub(crate) fn close(&self) {
         let mut state = self.state.lock();
         if state.connection != Connection::Open {
@@ -725,6 +733,18 @@ mod test {
     }
 
     #[test]
+    fn an_unmatched_release_does_not_stall_shutdown() {
+        let transport = Transport::default();
+        transport
+            .submit_release(CALLER, None, (fuse_opcode::FUSE_RELEASE, 7, &[]))
+            .unwrap();
+        assert_eq!(transport.state.lock().outstanding, 0);
+        transport.close();
+        assert_eq!(next(&transport).unwrap().0, RELEASE);
+        assert_eq!(next(&transport), Err(Errno::ENODEV));
+    }
+
+    #[test]
     fn what_follows_a_request_is_read_once_that_is_answered() {
         let transport = Transport::default();
         close_file(&transport, 7);
@@ -813,7 +833,7 @@ mod test {
     #[test]
     fn an_answer_that_does_not_come_does_not_keep_the_session_from_ending() {
         let transport = Transport {
-            following_wait: Duration::from_millis(50),
+            drain_wait: Duration::from_millis(50),
             ..Transport::default()
         };
         close_file(&transport, 7);
@@ -822,7 +842,7 @@ mod test {
         // The flush is not answered: its release is read all the same, in the end
         let waiting = std::time::Instant::now();
         assert_eq!(next(&transport).unwrap().0, RELEASE);
-        assert!(waiting.elapsed() >= transport.following_wait);
+        assert!(waiting.elapsed() >= transport.drain_wait);
         assert_eq!(next(&transport).unwrap_err(), Errno::ENODEV);
 
         // A session that is to end with an error does not wait
@@ -837,7 +857,7 @@ mod test {
     fn an_unanswered_open_cannot_keep_the_session_alive() {
         for readers_gone in [false, true] {
             let transport = Transport {
-                following_wait: Duration::from_millis(20),
+                drain_wait: Duration::from_millis(20),
                 ..Transport::default()
             };
             let (_, reply) = transport
