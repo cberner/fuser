@@ -28,6 +28,10 @@ pub(super) struct KnownNode {
     /// Of a directory: removed, by RMDIR or by a RENAME over it, so that nothing more is asked of
     /// its entries: see `Fuse::note_removed`
     removed: bool,
+    /// Of a directory: a request that has `dir` locked is removing it, and is yet to be
+    /// answered: see `Fuse::note_found_to_remove`. Until it is, the directory does not leave
+    /// `dir`, so one found elsewhere is another, given its id
+    removing: bool,
     /// How many directories with this id went: each counted as it was noted removed, or as
     /// another node was noted to have its id, should that come first (see `Fuse::note_node`).
     /// Kept on for the nodes given the id since. It tells a removal whether the directory it
@@ -62,7 +66,8 @@ impl Fuse {
     /// entry made or moved counts as answered to the request sent last when it is noted, as does
     /// a directory's removal: see `Answer` and `note_removed`. A directory goes, for its
     /// listings and for a removal of it yet to be noted, once another node is noted to have its
-    /// id: one of another type, or one made elsewhere than it was found, which is new
+    /// id: one of another type, one made elsewhere than it was found, which is new, or one
+    /// found elsewhere than it is being removed from
     pub(super) fn note_node(&self, nodeid: u64, attr: &fuse_attr, answer: Answer) {
         if nodeid == ROOT {
             return;
@@ -98,13 +103,15 @@ impl Fuse {
         // Another node than the one known has the id: one of another type, or one made. Not one
         // made where the directory known was found, though: that is the one made, which a
         // LOOKUP found before the request that made it was answered. A directory removed from
-        // there would have been noted so by then, as its removal has `dir` locked too, and one
-        // being removed from elsewhere is not taken for the one found here when its removal is
-        // noted (see `note_removed`). So a directory known went, unless it was noted removed,
-        // which counted it
+        // there would have been noted so by then, as its removal has `dir` locked too. Or a
+        // directory found elsewhere than the one known is being removed from: this answer is to
+        // a request sent since that was locked, or it would not be taken over what the removal
+        // found. So a directory known went, unless it was noted removed, which counted it
         let went = known.is_some_and(|known| {
-            let made = matches!(answer, Answer::Made { dir } if known.dir != Some(dir));
-            let another = made || known.file_type != file_type;
+            let elsewhere = known.dir != dir;
+            let made = matches!(answer, Answer::Made { .. }) && elsewhere;
+            let found = matches!(answer, Answer::Found { .. }) && known.removing && elsewhere;
+            let another = made || found || known.file_type != file_type;
             another && known.file_type == S_IFDIR && !known.removed
         });
         let node = KnownNode {
@@ -112,6 +119,8 @@ impl Fuse {
             dir,
             sent,
             removed: false,
+            // Found again where it is being removed from, it still is
+            removing: !went && known.is_some_and(|known| known.removing && known.dir == dir),
             removals: known.map_or(0, |known| known.removals) + u64::from(went),
         };
         nodes.insert(nodeid, node);
@@ -122,22 +131,22 @@ impl Fuse {
         drop(nodes);
     }
 
-    /// Notes that the filesystem removed the directory `node` from `dir`, by an RMDIR or a
-    /// RENAME over it, sent with both locked. The kernel marks a directory dead as it removes
-    /// it, and asks nothing more of its entries: `check_dir` refuses it likewise. The removal
-    /// counts as answered to the request sent last, so that only an entry answered to a request
-    /// sent since takes its id for a new directory. The id's removals are counted, and the
-    /// handles of its listings released, as no client reads the directory on, at once under the
-    /// lock that READDIRs check the directory under: a READDIR that began before reads nothing
-    /// more, even one too late for the release to find, and one that begins after takes none of
-    /// them (see `Listing::read`). Unless another node was noted to have its id meanwhile, and
-    /// the id's record and listings are that node's since. One that the directory went for, by
-    /// the `removals` that the id had when the request found it (see `note_found_to_remove`),
-    /// which counted it, and released the handles, then. Or a directory found elsewhere than in
-    /// `dir`, which the one removed did not leave while the request had `dir` locked: one made
-    /// with its id, found by a LOOKUP before the request that made it was answered, which is
-    /// not counted then (see `note_node`)
-    pub(super) fn note_removed(&self, node: u64, dir: u64, removals: u64) {
+    /// Notes that the filesystem answered the request that was to remove the directory `node`
+    /// from `dir`, an RMDIR or a RENAME over it, sent with both locked: the directory is no
+    /// longer being removed (see `note_found_to_remove`), and is `removed`, unless the request
+    /// failed. The kernel marks a directory dead as it removes it, and asks nothing more of its
+    /// entries: `check_dir` refuses it likewise. The removal counts as answered to the request
+    /// sent last, so that only an entry answered to a request sent since takes its id for a new
+    /// directory. The id's removals are counted, and the handles of its listings released, as
+    /// no client reads the directory on, at once under the lock that READDIRs check the
+    /// directory under: a READDIR that began before reads nothing more, even one too late for
+    /// the release to find, and one that begins after takes none of them (see `Listing::read`).
+    /// Unless another node was noted to have its id meanwhile, and the id's record and listings
+    /// are that node's since. One that the directory went for, by the `removals` that the id
+    /// had when the request found it (see `note_found_to_remove`), which counted it, and
+    /// released the handles, then. Or a directory elsewhere than in `dir`, which the one
+    /// removed did not leave while the request had `dir` locked
+    pub(super) fn note_removed(&self, node: u64, dir: u64, removals: u64, removed: bool) {
         let mut nodes = self.0.nodes.lock();
         let found = |known: &&mut KnownNode| {
             let live = known.file_type == S_IFDIR && !known.removed;
@@ -146,6 +155,10 @@ impl Fuse {
         let Some(known) = nodes.get_mut(&node).filter(found) else {
             return;
         };
+        known.removing = false;
+        if !removed {
+            return;
+        }
         known.removed = true;
         known.removals += 1;
         known.dir = Some(dir);
@@ -200,7 +213,9 @@ impl Fuse {
     /// which it has locked, so the directory is there until it is removed, whatever was known
     /// of it, should the answer that found it not have been taken (see `note_node`). Returns
     /// the removals of its id till then. By both, `note_removed` tells whether the id is still
-    /// that directory's once the request is answered
+    /// that directory's once the request is answered. Until it is told so, whether the request
+    /// removed the directory or failed, the directory is being removed, and one found
+    /// elsewhere is another, given its id (see `note_node`)
     pub(super) fn note_found_to_remove(&self, node: u64, dir: u64) -> u64 {
         let mut nodes = self.0.nodes.lock();
         let Some(known) = nodes.get_mut(&node) else {
@@ -208,6 +223,7 @@ impl Fuse {
         };
         if known.file_type == S_IFDIR && !known.removed {
             known.dir = Some(dir);
+            known.removing = true;
         }
         known.removals
     }
