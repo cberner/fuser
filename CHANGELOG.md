@@ -5,6 +5,9 @@
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
   forgets alike, as a slice of `Forget`
+* Add `AsyncFilesystem::open()`, `release()`, `opendir()` and `releasedir()` to the experimental
+  async API, so that an async filesystem can refuse an open, and choose its file handle and
+  `FopenFlags`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
