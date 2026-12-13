@@ -90,20 +90,21 @@ pub(super) struct Slot {
     sequence: u32,
     digest: u64,
     place: u64,
-    /// A request has been taken, so a retransmission of `sequence` is one
-    used: bool,
-    /// That request is being answered
-    busy: bool,
-    /// It was retransmitted meanwhile, so its reply is kept for the retransmission, however
-    /// large
-    retransmitted: bool,
-    /// Its reply, if kept
-    reply: Option<Vec<u8>>,
-    /// The call answering it, for a request that takes the slot meanwhile to give up
-    call: Option<Arc<PendingCall>>,
+    status: SlotStatus,
     /// How many requests were read for the slot, and the sequence id of the last
     reads: u64,
     read_sequence: u32,
+}
+
+#[derive(Debug, Default, Clone)]
+enum SlotStatus {
+    #[default]
+    Unused,
+    Running {
+        call: Arc<PendingCall>,
+        retransmitted: bool,
+    },
+    Answered(Option<Vec<u8>>),
 }
 
 impl Slot {
@@ -188,9 +189,8 @@ impl Session {
 pub(super) struct TakenSlot {
     session: [u8; 16],
     slot: u32,
-    /// The request's, which tell whether the slot is still its own once it is answered
-    sequence: u32,
-    digest: u64,
+    /// Unique even when the client reuses both sequence and digest after another call.
+    place: u64,
     /// The client asked for the reply to be kept
     cache_reply: bool,
     max_response: usize,
@@ -312,7 +312,7 @@ impl Nfs4 {
             cache_reply,
         } = args;
         let digest = context.request_digest;
-        let mut waited = false;
+        let mut waiting_for = None;
         let mut state = self.state.lock();
         // Naming a session renews its client's lease, whatever comes of the request
         if let Some(clientid) = state.sessions.get(&id).map(|session| session.clientid) {
@@ -325,60 +325,52 @@ impl Nfs4 {
             let highest_slot = session.slots.len() as u32 - 1;
             // Whoever names a session is its client, whatever comes of the request
             context.clientid = Some(session.clientid);
-            let taken = TakenSlot {
-                session: id,
-                slot: slotid,
-                sequence,
-                digest,
-                cache_reply,
-                max_response: session.max_response,
-                max_cached: session.max_cached,
-            };
+            let (max_response, max_cached) = (session.max_response, session.max_cached);
             // A SEQUENCE that fails leaves its slot as it was: so before the slot is touched,
             // the session is known to take the request
             let slot = session.slot(&args, count, context.reply_overhead)?;
-            let is_last = sequence == slot.sequence && slot.used;
-            if is_last && digest == slot.digest {
-                // A retransmission, which waits for the request to be answered: its reply
-                // is then kept for it
-                if slot.busy {
-                    slot.retransmitted = true;
-                    self.slot_changed.wait(&mut state);
-                    waited = true;
-                    continue;
-                }
-                match &slot.reply {
-                    Some(reply) => return Err(Error::Replay(reply.clone())),
-                    None => context.retry_uncached = true,
-                }
-            } else if waited {
-                // The request it waited for was given up on, for the one the slot has now
-                return Err(NFS4ERR_SEQ_MISORDERED.into());
-            } else if let Some(place) = slot.taken_by(sequence, context.place) {
-                // A new request. Should the last one still be being answered, its client has
-                // given up on it: the filesystem is told, and its reply is not kept
-                if slot.busy {
-                    if let Some(call) = &slot.call {
-                        self.fuse.give_up(call);
-                    }
-                }
-                *slot = Slot {
-                    sequence,
-                    digest,
-                    place,
-                    used: true,
-                    busy: true,
-                    retransmitted: false,
-                    reply: None,
-                    call: Some(context.call.clone()),
-                    reads: slot.reads,
-                    read_sequence: slot.read_sequence,
-                };
-                context.slot = Some(taken);
-                self.slot_changed.notify_all();
-            } else {
+            // A waiter belongs to one acquisition even if the same request recurs.
+            if waiting_for.is_some_and(|place| place != slot.place) {
                 return Err(NFS4ERR_SEQ_MISORDERED.into());
             }
+            if sequence == slot.sequence && digest == slot.digest {
+                match &mut slot.status {
+                    SlotStatus::Running { retransmitted, .. } => {
+                        *retransmitted = true;
+                        waiting_for = Some(slot.place);
+                        self.slot_changed.wait(&mut state);
+                        continue;
+                    }
+                    SlotStatus::Answered(Some(reply)) => return Err(Error::Replay(reply.clone())),
+                    SlotStatus::Answered(None) => {
+                        context.retry_uncached = true;
+                        break highest_slot;
+                    }
+                    SlotStatus::Unused => {}
+                }
+            }
+            let place = slot
+                .taken_by(sequence, context.place)
+                .ok_or(NFS4ERR_SEQ_MISORDERED)?;
+            if let SlotStatus::Running { call, .. } = &slot.status {
+                self.fuse.give_up(call);
+            }
+            slot.sequence = sequence;
+            slot.digest = digest;
+            slot.place = place;
+            slot.status = SlotStatus::Running {
+                call: context.call.clone(),
+                retransmitted: false,
+            };
+            context.slot = Some(TakenSlot {
+                session: id,
+                slot: slotid,
+                place,
+                cache_reply,
+                max_response,
+                max_cached,
+            });
+            self.slot_changed.notify_all();
             break highest_slot;
         };
         out.put_fixed(&id);
@@ -430,8 +422,8 @@ impl Nfs4 {
             return (place, None);
         }
         // Under the same sequence id, this may be a retransmission, which only SEQUENCE tells
-        if slot.busy && args.sequence != slot.sequence {
-            if let Some(call) = &slot.call {
+        if args.sequence != slot.sequence {
+            if let SlotStatus::Running { call, .. } = &slot.status {
                 self.fuse.give_up(call);
             }
         }
@@ -448,22 +440,22 @@ impl Nfs4 {
             .sessions
             .get_mut(&taken.session)
             .and_then(|session| session.slots.get_mut(taken.slot as usize));
-        let given_up = match slot {
-            Some(slot) if slot.sequence == taken.sequence && slot.digest == taken.digest => {
-                let should_cache = |reply: &&[u8]| {
-                    let cacheable = taken.cache_reply || reply.len() <= SMALL_REPLY;
-                    slot.retransmitted || (cacheable && reply.len() <= taken.max_cached)
-                };
-                slot.reply = reply.filter(should_cache).map(<[u8]>::to_vec);
-                slot.busy = false;
-                slot.call = None;
-                false
-            }
-            Some(_) => true,
-            None => false,
+        let Some(slot) = slot else {
+            return false;
         };
+        if slot.place != taken.place {
+            return true;
+        }
+        let SlotStatus::Running { retransmitted, .. } = slot.status else {
+            return true;
+        };
+        let kept = reply.filter(|reply| {
+            let cacheable = taken.cache_reply || reply.len() <= SMALL_REPLY;
+            retransmitted || (cacheable && reply.len() <= taken.max_cached)
+        });
+        slot.status = SlotStatus::Answered(kept.map(<[u8]>::to_vec));
         self.slot_changed.notify_all();
-        given_up
+        false
     }
 
     /// Whether a retransmission waits for the request that slot 0 of `session` is answering
@@ -471,6 +463,12 @@ impl Nfs4 {
     pub(super) fn has_waiting_retransmission(&self, session: &[u8; 16]) -> bool {
         let state = self.state.lock();
         let slot = &state.sessions[session].slots[0];
-        slot.busy && slot.retransmitted
+        matches!(
+            slot.status,
+            SlotStatus::Running {
+                retransmitted: true,
+                ..
+            }
+        )
     }
 }

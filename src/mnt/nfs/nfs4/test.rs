@@ -2849,7 +2849,9 @@ fn an_invalidation_survives_rollover_before_the_next_getattr() {
         }
     }
     let notifier = harness.mounted.background.notifier();
-    notifier.inval_inode(INodeNo(node_of(&file)), 0, -1).unwrap();
+    notifier
+        .inval_inode(INodeNo(node_of(&file)), 0, -1)
+        .unwrap();
     notifier.inval_inode(INodeNo(100_000), 0, -1).unwrap();
     assert_ne!(harness.attrs(&file, &[FATTR4_CHANGE]), before);
     harness.finish();
@@ -2943,6 +2945,50 @@ fn sessions_are_made_room_for_as_clients_are() {
         .0;
     assert_eq!(status, 0);
     assert_eq!(in_session(&mut harness, after[0]), BADSESSION);
+    harness.finish();
+}
+
+#[test]
+fn a_late_completion_cannot_answer_an_identical_replacement() {
+    let mut harness = start(false);
+    harness.start_session();
+    let session = harness.session.unwrap();
+    let file = large_file(&mut harness);
+    let read = read_large_file(&mut harness, &file);
+    harness.counters.hold(Held::Reads);
+    let old = harness.send_from_thread(&read);
+    harness.counters.wait_for_held(Held::Reads, 1);
+
+    // Reuse the sequence for a different operation, then the original read again.
+    let other = vec![read[0].clone(), (OP_PUTROOTFH, vec![])];
+    assert_eq!(
+        compound_result(&other, &harness.compound_raw(1, &other)).0,
+        0
+    );
+    let new = harness.send_from_thread(&read);
+    harness.counters.wait_for_held(Held::Reads, 2);
+    harness.counters.hold_no_more(Held::Reads);
+    let mut replies = harness
+        .counters
+        .take_held::<crate::ReplyData>(Held::Reads)
+        .into_iter();
+    replies.next().unwrap().data(&[1; 10_000]);
+    old.join().unwrap();
+
+    let retry = harness.send_from_thread(&read);
+    wait_until("the retransmission waiting", || {
+        retry.is_finished() || harness.nfs.has_waiting_retransmission(&session)
+    });
+    let early = retry.is_finished();
+    replies.next().unwrap().data(&[7; 10_000]);
+    let result = new.join().unwrap();
+    let retried = retry.join().unwrap();
+    assert!(!early);
+    assert_eq!(compound_result(&read, &result).0, 0);
+    assert_eq!(
+        compound_result(&read, &retried),
+        compound_result(&read, &result)
+    );
     harness.finish();
 }
 
