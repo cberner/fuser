@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Breaking changes:
+* `AsyncFilesystem::read()` of the experimental async API returns a `ReadResponse` instead of
+  filling a `Vec<u8>`. `ReadResponse::new()` takes whatever holds the bytes and keeps it until the
+  kernel is answered, so that bytes that exist already, as in a cache or in a buffer pool of the
+  filesystem's own, are not copied
+
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
   forgets alike, as a slice of `Forget`
