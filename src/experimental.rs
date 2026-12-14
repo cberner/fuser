@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::panic::resume_unwind;
@@ -226,6 +227,37 @@ impl OpenResponse {
             "the async API does not support passthrough"
         );
         Self { file_handle, flags }
+    }
+}
+
+/// Response from [`AsyncFilesystem::read`]
+pub struct ReadResponse {
+    data: Box<dyn AsRef<[u8]> + Send>,
+}
+
+impl ReadResponse {
+    /// `data` holds the bytes that were read. The kernel is answered with them from where
+    /// they are, and `data` is dropped once it has been. A `Vec<u8>` will do. So will what
+    /// shares or lends bytes that exist already, without a copy of them: an `Arc<[u8]>`, a
+    /// `&'static [u8]`, or a buffer from a pool of the filesystem's own, which goes back to
+    /// the pool when dropped.
+    pub fn new(data: impl AsRef<[u8]> + Send + 'static) -> Self {
+        Self {
+            data: Box::new(data),
+        }
+    }
+
+    fn data(&self) -> &[u8] {
+        // Of what is in the box, not of the box
+        (*self.data).as_ref()
+    }
+}
+
+impl fmt::Debug for ReadResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadResponse")
+            .field("len", &self.data().len())
+            .finish()
     }
 }
 
@@ -465,10 +497,9 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let mut buf = vec![];
-            let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner, &mut buf);
+            let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner);
             match request.run(read).await {
-                Ok(()) => reply.data(&buf),
+                Ok(response) => reply.data(response.data()),
                 Err(e) => reply.error(e),
             }
         });
@@ -653,8 +684,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Read `size` bytes at `offset` of an open file into `out_data`. [`Filesystem::read`]
-    /// says what a shorter read means.
+    /// Read `size` bytes at `offset` of an open file. [`Filesystem::read`] says what a
+    /// shorter read means. The response takes the bytes from wherever the filesystem has
+    /// them: see [`ReadResponse::new`].
     ///
     /// The default answers `ENOSYS`.
     async fn read(
@@ -666,8 +698,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         size: u32,
         flags: OpenFlags,
         lock: Option<LockOwner>,
-        _out_data: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<ReadResponse> {
         warn!(
             "[Not Implemented] read(ino: {ino:#x?}, fh: {file_handle}, offset: {offset}, \
             size: {size}, flags: {flags:#x?}, lock_owner: {lock:?})"
@@ -731,6 +762,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::io::Read;
     use std::io::Write;
+    use std::ops::Range;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::sync::OnceLock;
@@ -958,6 +990,44 @@ mod tests {
             self.send(Event::Started);
             self.let_go.notified().await;
             Ok(())
+        }
+    }
+
+    /// What a `Reader` reads from
+    const CONTENT: &[u8] = b"content of a file";
+
+    /// The part of `CONTENT` that was read, which sends on that it was dropped
+    struct Held {
+        read: Range<usize>,
+        _dropped: OnDrop,
+    }
+
+    impl AsRef<[u8]> for Held {
+        fn as_ref(&self) -> &[u8] {
+            &CONTENT[self.read.clone()]
+        }
+    }
+
+    /// Its `read` lends what was asked for of `CONTENT`
+    struct Reader(mpsc::Sender<Event>);
+
+    #[async_trait::async_trait]
+    impl AsyncFilesystem for Reader {
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            size: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            let held = Held {
+                read: offset as usize..offset as usize + size as usize,
+                _dropped: OnDrop(self.0.clone()),
+            };
+            Ok(ReadResponse::new(held))
         }
     }
 
@@ -1259,6 +1329,22 @@ mod tests {
         assert_eq!(answer(read), not_implemented);
         let readdir = raw_request(fuse_opcode::FUSE_READDIR, 1, &read_in);
         assert_eq!(answer(readdir), not_implemented);
+    }
+
+    /// The kernel is answered with the bytes of what `read` responds with, which is dropped
+    /// once it has been
+    #[test]
+    fn a_read_is_answered_from_what_holds_the_bytes() {
+        let (events, received) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Reader(events));
+
+        // fuse_read_in is a handle, an offset, a size and flags, then a lock owner and more
+        // flags
+        let read_in = [0, 11, pair(4, 0), 0, 0];
+        dispatch(&se, raw_request(fuse_opcode::FUSE_READ, 2, &read_in));
+        assert_eq!(reply(&mut kernel), (0, b"a fi".to_vec()));
+        let dropped = received.recv_timeout(Duration::from_secs(10));
+        assert_eq!(dropped, Ok(Event::Dropped));
     }
 
     #[test]

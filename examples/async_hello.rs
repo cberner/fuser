@@ -18,6 +18,7 @@ use fuser::experimental::AsyncFilesystem;
 use fuser::experimental::DirEntListBuilder;
 use fuser::experimental::GetAttrResponse;
 use fuser::experimental::LookupResponse;
+use fuser::experimental::ReadResponse;
 use fuser::experimental::RequestContext;
 use fuser::experimental::TokioAdapter;
 
@@ -113,11 +114,11 @@ impl AsyncFilesystem for HelloFS {
         _size: u32,
         _flags: OpenFlags,
         _lock: Option<LockOwner>,
-        out_data: &mut Vec<u8>,
-    ) -> experimental::Result<()> {
+    ) -> experimental::Result<ReadResponse> {
         if ino.0 == 2 {
-            out_data.extend_from_slice(&HELLO_TXT_CONTENT.as_bytes()[offset as usize..]);
-            Ok(())
+            // Lent as it is, without a copy
+            let content = &HELLO_TXT_CONTENT.as_bytes()[offset as usize..];
+            Ok(ReadResponse::new(content))
         } else {
             Err(Errno::ENOENT)
         }
