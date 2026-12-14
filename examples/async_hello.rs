@@ -73,7 +73,6 @@ const HELLO_TXT_ATTR: FileAttr = FileAttr {
 
 struct HelloFS;
 
-#[async_trait::async_trait]
 impl AsyncFilesystem for HelloFS {
     async fn lookup(
         &self,

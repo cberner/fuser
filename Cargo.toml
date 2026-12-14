@@ -35,7 +35,6 @@ parking_lot = "0.12.5"
 ref-cast = "1.0.27"
 serde = { version = "1.0.229", features = ["std", "derive"], optional = true }
 smallvec = "1.16.6"
-async-trait = { version = "0.1.92", optional = true }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync"], optional = true }
 zerocopy = { version = "0.8.64", features = ["derive"] }
 nix = { version = "0.32.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
@@ -53,7 +52,7 @@ pkg-config = "0.3.34"
 
 [features]
 default = []
-experimental = ["async-trait", "tokio"]
+experimental = ["tokio"]
 # Experimental, macOS only: mount through macOS's own NFS client instead of macFUSE, by serving
 # NFSv4.1 on a Unix-domain socket from within the process. Elsewhere it does nothing
 experimental-macos-nfs = []

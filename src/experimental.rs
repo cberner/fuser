@@ -558,7 +558,26 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 
 /// Experimental async API. Expect this to change in the future
 ///
-/// Every method has a default, so that a filesystem implements only those it needs.
+/// Every method has a default, so that a filesystem implements only those it needs. It
+/// implements one as an `async fn` of the same arguments, whose future must be `Send`, as it
+/// runs on the threads of a runtime:
+///
+/// ```
+/// # use fuser::experimental::{AsyncFilesystem, GetAttrResponse, RequestContext, Result};
+/// # use fuser::{Errno, FileHandle, INodeNo};
+/// struct Empty;
+///
+/// impl AsyncFilesystem for Empty {
+///     async fn getattr(
+///         &self,
+///         _context: &RequestContext,
+///         _ino: INodeNo,
+///         _file_handle: Option<FileHandle>,
+///     ) -> Result<GetAttrResponse> {
+///         Err(Errno::ENOENT)
+///     }
+/// }
+/// ```
 ///
 /// # Interrupted requests
 ///
@@ -574,7 +593,6 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 ///
 /// [`forget`](Self::forget), [`release`](Self::release) and [`releasedir`](Self::releasedir)
 /// are never interrupted, as the kernel asks for each only once.
-#[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Initialize the filesystem, before any other method is called.
@@ -585,8 +603,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// [`RequestContext`], because the kernel names no caller for it.
     ///
     /// The default does nothing.
-    async fn init(&self, _config: &mut KernelConfig) -> io::Result<()> {
-        Ok(())
+    fn init(&self, _config: &mut KernelConfig) -> impl Future<Output = io::Result<()>> + Send {
+        async move { Ok(()) }
     }
 
     /// Clean up the filesystem, once it is unmounted or its session ends. Called exactly
@@ -600,19 +618,23 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// which is being unmounted.
     ///
     /// The default does nothing.
-    async fn destroy(&self) {}
+    fn destroy(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 
     /// Look up a directory entry by name and get its attributes.
     ///
     /// The default answers `ENOSYS`.
-    async fn lookup(
+    fn lookup(
         &self,
         _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-    ) -> Result<LookupResponse> {
-        warn!("[Not Implemented] lookup(parent: {parent:#x?}, name {name:?})");
-        Err(Errno::ENOSYS)
+    ) -> impl Future<Output = Result<LookupResponse>> + Send {
+        async move {
+            warn!("[Not Implemented] lookup(parent: {parent:#x?}, name {name:?})");
+            Err(Errno::ENOSYS)
+        }
     }
 
     /// Give back lookups of inodes.
@@ -629,20 +651,24 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// kernel names no caller for a forget. Not every inode is forgotten on unmount.
     ///
     /// The default does nothing, which suits a filesystem that never frees inodes.
-    async fn forget(&self, _forgets: &[Forget]) {}
+    fn forget(&self, _forgets: &[Forget]) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 
     /// Get file attributes. `file_handle` is set when they are asked of an open file, as by
     /// `fstat(2)`.
     ///
     /// The default answers `ENOSYS`.
-    async fn getattr(
+    fn getattr(
         &self,
         _context: &RequestContext,
         ino: INodeNo,
         file_handle: Option<FileHandle>,
-    ) -> Result<GetAttrResponse> {
-        warn!("[Not Implemented] getattr(ino: {ino:#x?}, fh: {file_handle:#x?})");
-        Err(Errno::ENOSYS)
+    ) -> impl Future<Output = Result<GetAttrResponse>> + Send {
+        async move {
+            warn!("[Not Implemented] getattr(ino: {ino:#x?}, fh: {file_handle:#x?})");
+            Err(Errno::ENOSYS)
+        }
     }
 
     /// Open a file.
@@ -653,14 +679,14 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// [`Filesystem::open`] describes, which also says what answering `ENOSYS` does.
     ///
     /// The default opens every file, with handle 0 and no flags.
-    async fn open(
+    fn open(
         &self,
         _context: &RequestContext,
         _ino: INodeNo,
         _flags: OpenFlags,
         _kill_suid_gid: bool,
-    ) -> Result<OpenResponse> {
-        Ok(OpenResponse::new(FileHandle(0), FopenFlags::empty()))
+    ) -> impl Future<Output = Result<OpenResponse>> + Send {
+        async move { Ok(OpenResponse::new(FileHandle(0), FopenFlags::empty())) }
     }
 
     /// Release an open file, once nothing refers to it any more: every descriptor of it is
@@ -673,15 +699,15 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// [`RequestContext`], because the kernel names no caller for a release.
     ///
     /// The default does nothing.
-    async fn release(
+    fn release(
         &self,
         _ino: INodeNo,
         _file_handle: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
-    ) -> Result<()> {
-        Ok(())
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move { Ok(()) }
     }
 
     /// Read `size` bytes at `offset` of an open file. [`Filesystem::read`] says what a
@@ -689,7 +715,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// them: see [`ReadResponse::new`].
     ///
     /// The default answers `ENOSYS`.
-    async fn read(
+    fn read(
         &self,
         _context: &RequestContext,
         ino: INodeNo,
@@ -698,28 +724,32 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         size: u32,
         flags: OpenFlags,
         lock: Option<LockOwner>,
-    ) -> Result<ReadResponse> {
-        warn!(
-            "[Not Implemented] read(ino: {ino:#x?}, fh: {file_handle}, offset: {offset}, \
-            size: {size}, flags: {flags:#x?}, lock_owner: {lock:?})"
-        );
-        Err(Errno::ENOSYS)
+    ) -> impl Future<Output = Result<ReadResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] read(ino: {ino:#x?}, fh: {file_handle}, offset: {offset}, \
+                size: {size}, flags: {flags:#x?}, lock_owner: {lock:?})"
+            );
+            Err(Errno::ENOSYS)
+        }
     }
 
     /// Use the builder to construct a directory listing and then return it.
     /// Be sure to check if the builder has become full
     ///
     /// The default answers `ENOSYS`.
-    async fn readdir(
+    fn readdir(
         &self,
         _context: &RequestContext,
         ino: INodeNo,
         file_handle: FileHandle,
         offset: u64,
         _builder: DirEntListBuilder<'_>,
-    ) -> Result<()> {
-        warn!("[Not Implemented] readdir(ino: {ino:#x?}, fh: {file_handle}, offset: {offset})");
-        Err(Errno::ENOSYS)
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] readdir(ino: {ino:#x?}, fh: {file_handle}, offset: {offset})");
+            Err(Errno::ENOSYS)
+        }
     }
 
     /// Open a directory.
@@ -730,13 +760,13 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// directory was opened with. [`Filesystem::opendir`] says what answering `ENOSYS` does.
     ///
     /// The default opens every directory, with handle 0 and no flags.
-    async fn opendir(
+    fn opendir(
         &self,
         _context: &RequestContext,
         _ino: INodeNo,
         _flags: OpenFlags,
-    ) -> Result<OpenResponse> {
-        Ok(OpenResponse::new(FileHandle(0), FopenFlags::empty()))
+    ) -> impl Future<Output = Result<OpenResponse>> + Send {
+        async move { Ok(OpenResponse::new(FileHandle(0), FopenFlags::empty())) }
     }
 
     /// Release an open directory. Each [`opendir`](Self::opendir) is followed by exactly one
@@ -746,13 +776,13 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// because the kernel names no caller for a release.
     ///
     /// The default does nothing.
-    async fn releasedir(
+    fn releasedir(
         &self,
         _ino: INodeNo,
         _file_handle: FileHandle,
         _flags: OpenFlags,
-    ) -> Result<()> {
-        Ok(())
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move { Ok(()) }
     }
 }
 
@@ -788,13 +818,11 @@ mod tests {
     /// Implements none of the methods
     struct Nothing;
 
-    #[async_trait::async_trait]
     impl AsyncFilesystem for Nothing {}
 
     /// Sends on what each `forget` was called with
     struct ForgetRecorder(mpsc::Sender<Vec<(INodeNo, u64)>>);
 
-    #[async_trait::async_trait]
     impl AsyncFilesystem for ForgetRecorder {
         async fn forget(&self, forgets: &[Forget]) {
             let forgets = forgets.iter().map(|f| (f.ino(), f.nlookup())).collect();
@@ -819,7 +847,6 @@ mod tests {
     /// Sends on what it was asked, and opens with handles and flags of its own
     struct HandleRecorder(mpsc::Sender<Call>);
 
-    #[async_trait::async_trait]
     impl AsyncFilesystem for HandleRecorder {
         async fn open(
             &self,
@@ -944,7 +971,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl AsyncFilesystem for Waiter {
         async fn getattr(
             &self,
@@ -1011,7 +1037,6 @@ mod tests {
     /// Its `read` lends what was asked for of `CONTENT`
     struct Reader(mpsc::Sender<Event>);
 
-    #[async_trait::async_trait]
     impl AsyncFilesystem for Reader {
         async fn read(
             &self,
@@ -1055,7 +1080,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl AsyncFilesystem for LockAsker {
         async fn init(&self, config: &mut KernelConfig) -> io::Result<()> {
             if self.init_fails {
