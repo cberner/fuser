@@ -53,10 +53,12 @@ use crate::ReplyEmpty;
 use crate::ReplyEntry;
 use crate::ReplyOpen;
 use crate::ReplyStatfs;
+use crate::ReplyWrite;
 use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
 use crate::TimeOrNow;
+use crate::WriteFlags;
 use crate::XattrFlags;
 use crate::ll::reply::mode_from_kind_and_perm;
 
@@ -879,6 +881,78 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         });
     }
 
+    fn write(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        write_flags: WriteFlags,
+        flags: OpenFlags,
+        lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let (context, request) = self.interruptible(req);
+        // The request's buffer is read into again once this returns
+        let data = data.to_vec();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let write = inner.write(
+                &context,
+                ino,
+                fh,
+                offset,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+            );
+            match request.run(write).await {
+                Ok(written) => reply.written(written),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn flush(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let flush = inner.flush(&context, ino, fh, lock_owner);
+            match request.run(flush).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn fsync(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let fsync = inner.fsync(&context, ino, fh, datasync);
+            match request.run(fsync).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
     fn readdir(
         &self,
         req: &Request,
@@ -923,6 +997,25 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         let inner = self.inner.clone();
         self.spawn(async move {
             match inner.releasedir(ino, fh, flags).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn fsyncdir(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let fsyncdir = inner.fsyncdir(&context, ino, fh, datasync);
+            match request.run(fsyncdir).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
             }
@@ -1447,6 +1540,87 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         }
     }
 
+    /// Write `data` at `offset` of an open file, and respond with how many bytes of it were
+    /// written: all of them, unless there is an error. [`Filesystem::write`] says when
+    /// fewer may be. `data` is the filesystem's to keep, as in a cache of its own, without
+    /// copying it.
+    ///
+    /// `write_flags` has [`FUSE_WRITE_CACHE`](WriteFlags::FUSE_WRITE_CACHE) for a write that
+    /// the kernel makes from its page cache, some time after the `write(2)` that it is for:
+    /// `context` and `file_handle` are then not always those of who wrote. `flags` are
+    /// those of the open file, and `lock_owner` is set when the kernel names one.
+    ///
+    /// The default answers `ENOSYS`.
+    fn write(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        offset: u64,
+        data: Vec<u8>,
+        write_flags: WriteFlags,
+        flags: OpenFlags,
+        lock_owner: Option<LockOwner>,
+    ) -> impl Future<Output = Result<u32>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] write(ino: {ino:#x?}, fh: {file_handle}, offset: {offset}, \
+                data.len(): {}, write_flags: {write_flags:#x?}, flags: {flags:#x?}, \
+                lock_owner: {lock_owner:?})",
+                data.len()
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Flush an open file, which the kernel asks for at each `close(2)` of a descriptor of
+    /// it. As descriptors are duplicated, by `dup(2)` and `fork(2)`, one
+    /// [`open`](Self::open) can be followed by several flushes, or by none.
+    ///
+    /// Nothing has to be written out for it, as it has for [`fsync`](Self::fsync). It is
+    /// the place to report an error of earlier writes, which the `close(2)` then fails
+    /// with, and for a filesystem with file locks to release those of `lock_owner`.
+    ///
+    /// The default answers `ENOSYS`, after which the kernel takes every flush to succeed,
+    /// without asking again.
+    fn flush(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        lock_owner: LockOwner,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] flush(ino: {ino:#x?}, fh: {file_handle}, \
+                lock_owner: {lock_owner:?})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Write out what of an open file is not yet stored, as `fsync(2)` asks, and with
+    /// `datasync` as `fdatasync(2)` does: then only its contents need be, and not what else
+    /// there is to store of it.
+    ///
+    /// The default answers `ENOSYS`, after which the kernel takes every such request to
+    /// succeed, without asking again.
+    fn fsync(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        datasync: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] fsync(ino: {ino:#x?}, fh: {file_handle}, \
+                datasync: {datasync})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
     /// Use the builder to construct a directory listing and then return it.
     /// Be sure to check if the builder has become full
     ///
@@ -1496,6 +1670,27 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         _flags: OpenFlags,
     ) -> impl Future<Output = Result<()>> + Send {
         async move { Ok(()) }
+    }
+
+    /// Write out what of an open directory is not yet stored, as an `fsync(2)` of it asks.
+    /// `datasync` is as for [`fsync`](Self::fsync).
+    ///
+    /// The default answers `ENOSYS`, after which the kernel takes every such request to
+    /// succeed, without asking again.
+    fn fsyncdir(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        datasync: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] fsyncdir(ino: {ino:#x?}, fh: {file_handle}, \
+                datasync: {datasync})"
+            );
+            Err(Errno::ENOSYS)
+        }
     }
 
     /// Get the statistics of the filesystem, which `statfs(2)` and `df` report. `ino` is
@@ -2101,6 +2296,97 @@ mod tests {
                 _dropped: OnDrop(self.0.clone()),
             };
             Ok(ReadResponse::new(held))
+        }
+    }
+
+    /// What a `Storer` was asked to store
+    #[derive(Debug, PartialEq)]
+    enum Stored {
+        Write(
+            INodeNo,
+            FileHandle,
+            u64,
+            Vec<u8>,
+            WriteFlags,
+            OpenFlags,
+            Option<LockOwner>,
+        ),
+        Flush(INodeNo, FileHandle, LockOwner),
+        Fsync(INodeNo, FileHandle, bool),
+        Fsyncdir(INodeNo, FileHandle, bool),
+    }
+
+    /// The inode that a `Storer` has no space for
+    const FULL: INodeNo = INodeNo(40);
+    /// How much of each write a `Storer` says it wrote
+    const WRITTEN: u32 = 5;
+
+    /// Sends on what it was asked to store, and has space for all but `FULL`
+    struct Storer(mpsc::Sender<Stored>);
+
+    impl Storer {
+        fn store(&self, ino: INodeNo, stored: Stored) -> Result<()> {
+            self.0.send(stored).unwrap();
+            if ino == FULL {
+                return Err(Errno::ENOSPC);
+            }
+            Ok(())
+        }
+    }
+
+    impl AsyncFilesystem for Storer {
+        async fn write(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            offset: u64,
+            data: Vec<u8>,
+            write_flags: WriteFlags,
+            flags: OpenFlags,
+            lock_owner: Option<LockOwner>,
+        ) -> Result<u32> {
+            let write = Stored::Write(
+                ino,
+                file_handle,
+                offset,
+                data,
+                write_flags,
+                flags,
+                lock_owner,
+            );
+            self.store(ino, write)?;
+            Ok(WRITTEN)
+        }
+
+        async fn flush(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            lock_owner: LockOwner,
+        ) -> Result<()> {
+            self.store(ino, Stored::Flush(ino, file_handle, lock_owner))
+        }
+
+        async fn fsync(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            datasync: bool,
+        ) -> Result<()> {
+            self.store(ino, Stored::Fsync(ino, file_handle, datasync))
+        }
+
+        async fn fsyncdir(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            datasync: bool,
+        ) -> Result<()> {
+            self.store(ino, Stored::Fsyncdir(ino, file_handle, datasync))
         }
     }
 
@@ -2937,6 +3223,110 @@ mod tests {
         assert_eq!(reply(&mut kernel), (0, b"a fi".to_vec()));
         let dropped = received.recv_timeout(Duration::from_secs(10));
         assert_eq!(dropped, Ok(Event::Dropped));
+    }
+
+    /// A write, a flush and the two kinds of fsync reach their methods with what the kernel
+    /// sent, and the kernel is answered with how much was written, that the rest was done,
+    /// or why it was not
+    #[test]
+    fn write_flush_and_fsync_reach_the_filesystem() {
+        let (sender, stored) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Storer(sender));
+        let stored = || stored.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (ino, handle, lock_owner) = (INodeNo(6), FILE_HANDLE.0, LockOwner(77));
+        let done = (0, vec![]);
+
+        // fuse_write_in is the handle and the offset, the length of the data and the flags
+        // of the write, a lock owner, and the flags of the open file. The data follows it
+        let cached = WriteFlags::FUSE_WRITE_CACHE;
+        let flags = OpenFlags(libc::O_WRONLY | libc::O_APPEND);
+        let data = b"8 bytes.";
+        let write_in = |ino: INodeNo, write_flags: WriteFlags| {
+            let sizes = pair(data.len() as u32, write_flags.bits());
+            let data = u64::from_ne_bytes(*data);
+            let write_in = [
+                handle,
+                4096,
+                sizes,
+                lock_owner.0,
+                pair(flags.0 as u32, 0),
+                data,
+            ];
+            raw_request(fuse_opcode::FUSE_WRITE, ino.0, &write_in)
+        };
+        dispatch(&se, write_in(ino, cached));
+        let write = Stored::Write(ino, FILE_HANDLE, 4096, data.to_vec(), cached, flags, None);
+        assert_eq!(stored(), write);
+        // fuse_write_out is how much was written
+        let written = pair(WRITTEN, 0).to_ne_bytes().to_vec();
+        assert_eq!(reply(&mut kernel), (0, written.clone()));
+
+        // The lock owner is one only where the flags of the write say so
+        let locked = WriteFlags::FUSE_WRITE_LOCKOWNER;
+        dispatch(&se, write_in(ino, locked));
+        let Stored::Write(.., write_flags, _, owner) = stored() else {
+            panic!("not a write");
+        };
+        assert_eq!((write_flags, owner), (locked, Some(lock_owner)));
+        assert_eq!(reply(&mut kernel), (0, written));
+
+        // fuse_flush_in is the handle, a word that is not used, and the lock owner
+        let flush_in = [handle, 0, lock_owner.0];
+        dispatch(&se, raw_request(fuse_opcode::FUSE_FLUSH, ino.0, &flush_in));
+        assert_eq!(stored(), Stored::Flush(ino, FILE_HANDLE, lock_owner));
+        assert_eq!(reply(&mut kernel), done);
+
+        // fuse_fsync_in is the handle and flags, the first of which is for the data alone
+        let (all, data_only) = ([handle, 0], [handle, pair(1, 0)]);
+        dispatch(&se, raw_request(fuse_opcode::FUSE_FSYNC, ino.0, &data_only));
+        assert_eq!(stored(), Stored::Fsync(ino, FILE_HANDLE, true));
+        assert_eq!(reply(&mut kernel), done);
+        dispatch(&se, raw_request(fuse_opcode::FUSE_FSYNC, ino.0, &all));
+        assert_eq!(stored(), Stored::Fsync(ino, FILE_HANDLE, false));
+        assert_eq!(reply(&mut kernel), done);
+        dispatch(
+            &se,
+            raw_request(fuse_opcode::FUSE_FSYNCDIR, ino.0, &data_only),
+        );
+        assert_eq!(stored(), Stored::Fsyncdir(ino, FILE_HANDLE, true));
+        assert_eq!(reply(&mut kernel), done);
+        dispatch(&se, raw_request(fuse_opcode::FUSE_FSYNCDIR, ino.0, &all));
+        assert_eq!(stored(), Stored::Fsyncdir(ino, FILE_HANDLE, false));
+        assert_eq!(reply(&mut kernel), done);
+
+        // What is not stored is answered with the error
+        let requests = [
+            write_in(FULL, cached),
+            raw_request(fuse_opcode::FUSE_FLUSH, FULL.0, &flush_in),
+            raw_request(fuse_opcode::FUSE_FSYNC, FULL.0, &all),
+            raw_request(fuse_opcode::FUSE_FSYNCDIR, FULL.0, &all),
+        ];
+        for request in requests {
+            dispatch(&se, request);
+            assert_eq!(reply(&mut kernel), (libc::ENOSPC, vec![]));
+        }
+    }
+
+    /// A filesystem without the methods stores nothing, as a `Filesystem` without them
+    /// stores nothing
+    #[test]
+    fn storing_is_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let mut answer = |opcode, arguments: &[u64]| {
+            dispatch(&se, raw_request(opcode, 2, arguments));
+            reply(&mut kernel)
+        };
+        let not_implemented = (libc::ENOSYS, vec![]);
+
+        // A write of no data
+        let write = answer(fuse_opcode::FUSE_WRITE, &[0, 0, 0, 0, 0]);
+        assert_eq!(write, not_implemented);
+        let flush = answer(fuse_opcode::FUSE_FLUSH, &[0, 0, 0]);
+        assert_eq!(flush, not_implemented);
+        let fsync = answer(fuse_opcode::FUSE_FSYNC, &[0, 0]);
+        assert_eq!(fsync, not_implemented);
+        let fsyncdir = answer(fuse_opcode::FUSE_FSYNCDIR, &[0, 0]);
+        assert_eq!(fsyncdir, not_implemented);
     }
 
     #[test]
