@@ -30,6 +30,9 @@ New features:
 * `AsyncFilesystem::lookup()`, `getattr()`, `read()` and `readdir()` have defaults, which answer
   `ENOSYS` as those of `Filesystem` do, so that an async filesystem implements only the methods
   it needs
+* Add `AsyncFilesystem::readlink()`, `statfs()` and `access()` to the experimental async API, with
+  the defaults of `Filesystem`: `statfs()` describes an empty filesystem, and the other two answer
+  `ENOSYS`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
