@@ -180,18 +180,28 @@ impl DirEntListBuilder<'_> {
 /// Response from [`AsyncFilesystem::lookup`]
 #[derive(Debug)]
 pub struct LookupResponse {
-    ttl: Duration,
+    attr_ttl: Duration,
+    entry_ttl: Duration,
     attr: FileAttr,
     generation: Generation,
 }
 
 impl LookupResponse {
-    /// `ttl` is the time for which this response may be cached
+    /// `attr_ttl` is the time for which the attributes may be cached, before the kernel asks
+    /// for them again with [`getattr`](AsyncFilesystem::getattr)
+    /// `entry_ttl` is the time for which the kernel may take the name to lead to this inode,
+    /// before it asks again with [`lookup`](AsyncFilesystem::lookup)
     /// `attr` is the attributes of the file
     /// `generation`
-    pub fn new(ttl: Duration, attr: FileAttr, generation: Generation) -> Self {
+    pub fn new(
+        attr_ttl: Duration,
+        entry_ttl: Duration,
+        attr: FileAttr,
+        generation: Generation,
+    ) -> Self {
         Self {
-            ttl,
+            attr_ttl,
+            entry_ttl,
             attr,
             generation,
         }
@@ -458,10 +468,11 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         self.spawn(async move {
             match request.run(inner.lookup(&context, parent, &name)).await {
                 Ok(LookupResponse {
-                    ttl,
+                    attr_ttl,
+                    entry_ttl,
                     attr,
                     generation,
-                }) => reply.entry(&ttl, &attr, generation),
+                }) => reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, generation),
                 Err(e) => reply.error(e),
             }
         });
@@ -1224,6 +1235,28 @@ mod tests {
         }
     }
 
+    const ATTR_TTL: Duration = Duration::from_secs(3);
+    const ENTRY_TTL: Duration = Duration::from_millis(7500);
+
+    /// Its `lookup` finds `ANSWER` by every name
+    struct Finder;
+
+    impl AsyncFilesystem for Finder {
+        async fn lookup(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: &OsStr,
+        ) -> Result<LookupResponse> {
+            Ok(LookupResponse::new(
+                ATTR_TTL,
+                ENTRY_TTL,
+                ANSWER,
+                Generation(0),
+            ))
+        }
+    }
+
     /// What the kernel offers a filesystem in `handshake`
     const OFFERED: InitFlags = InitFlags::FUSE_ASYNC_READ.union(InitFlags::FUSE_POSIX_LOCKS);
 
@@ -1417,6 +1450,20 @@ mod tests {
         (FileHandle(handle), FopenFlags::from_bits_retain(flags))
     }
 
+    /// How long the next reply, which is to a lookup that succeeded, lets the kernel cache
+    /// the attributes and the entry
+    fn cached_for(kernel: &mut UnixStream) -> (Duration, Duration) {
+        let (error, entry_out) = reply(kernel);
+        assert_eq!(error, 0);
+        // fuse_entry_out is the inode and its generation, then the seconds of the entry's
+        // time and of the attributes', and then the nanoseconds of each
+        let seconds = |at: usize| u64::from_ne_bytes(entry_out[at..at + 8].try_into().unwrap());
+        let nanos = |at: usize| u32::from_ne_bytes(entry_out[at..at + 4].try_into().unwrap());
+        let entry_ttl = Duration::new(seconds(16), nanos(32));
+        let attr_ttl = Duration::new(seconds(24), nanos(36));
+        (attr_ttl, entry_ttl)
+    }
+
     /// The kernel's two ways to forget both reach the one method, the first as a batch of one
     #[test]
     fn single_and_batched_forgets_reach_forget() {
@@ -1538,6 +1585,17 @@ mod tests {
         let access_in = [pair(libc::R_OK as u32, 0)];
         let access = raw_request(fuse_opcode::FUSE_ACCESS, 2, &access_in);
         assert_eq!(answer(access), not_implemented);
+    }
+
+    /// The attributes of a lookup are cached for one time and its entry for another
+    #[test]
+    fn the_attributes_and_the_entry_of_a_lookup_are_cached_for_their_own_times() {
+        let (se, mut kernel) = event_loop(Finder);
+
+        // What follows the header of a lookup is the name
+        let name = u64::from_ne_bytes(*b"name\0\0\0\0");
+        dispatch(&se, raw_request(fuse_opcode::FUSE_LOOKUP, 1, &[name]));
+        assert_eq!(cached_for(&mut kernel), (ATTR_TTL, ENTRY_TTL));
     }
 
     /// The kernel is answered with the bytes of what `read` responds with, which is dropped

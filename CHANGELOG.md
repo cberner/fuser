@@ -11,6 +11,9 @@ Breaking changes:
   instead of the `async-trait` crate, which is no longer a dependency. An implementation drops its
   `#[async_trait]` attribute and is otherwise unchanged. No future is boxed per call any more, and
   the trait is no longer dyn compatible
+* `LookupResponse::new()` of the experimental async API takes two TTLs instead of one, as
+  `ReplyEntry::entry_with_ttls()` does: the first is for the attributes and the second for the
+  entry. Pass the old TTL as both to keep the old behaviour
 
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
