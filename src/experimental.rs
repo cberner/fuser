@@ -15,6 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use log::error;
+use log::warn;
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
@@ -526,6 +527,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 
 /// Experimental async API. Expect this to change in the future
 ///
+/// Every method has a default, so that a filesystem implements only those it needs.
+///
 /// # Interrupted requests
 ///
 /// The kernel interrupts a request when the process waiting for it is signalled, as by Ctrl-C
@@ -568,12 +571,18 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// The default does nothing.
     async fn destroy(&self) {}
 
+    /// Look up a directory entry by name and get its attributes.
+    ///
+    /// The default answers `ENOSYS`.
     async fn lookup(
         &self,
-        context: &RequestContext,
+        _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-    ) -> Result<LookupResponse>;
+    ) -> Result<LookupResponse> {
+        warn!("[Not Implemented] lookup(parent: {parent:#x?}, name {name:?})");
+        Err(Errno::ENOSYS)
+    }
 
     /// Give back lookups of inodes.
     ///
@@ -591,12 +600,19 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// The default does nothing, which suits a filesystem that never frees inodes.
     async fn forget(&self, _forgets: &[Forget]) {}
 
+    /// Get file attributes. `file_handle` is set when they are asked of an open file, as by
+    /// `fstat(2)`.
+    ///
+    /// The default answers `ENOSYS`.
     async fn getattr(
         &self,
-        context: &RequestContext,
+        _context: &RequestContext,
         ino: INodeNo,
         file_handle: Option<FileHandle>,
-    ) -> Result<GetAttrResponse>;
+    ) -> Result<GetAttrResponse> {
+        warn!("[Not Implemented] getattr(ino: {ino:#x?}, fh: {file_handle:#x?})");
+        Err(Errno::ENOSYS)
+    }
 
     /// Open a file.
     ///
@@ -637,28 +653,43 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Read `size` bytes at `offset` of an open file into `out_data`. [`Filesystem::read`]
+    /// says what a shorter read means.
+    ///
+    /// The default answers `ENOSYS`.
     async fn read(
         &self,
-        context: &RequestContext,
+        _context: &RequestContext,
         ino: INodeNo,
         file_handle: FileHandle,
         offset: u64,
         size: u32,
         flags: OpenFlags,
         lock: Option<LockOwner>,
-        out_data: &mut Vec<u8>,
-    ) -> Result<()>;
+        _out_data: &mut Vec<u8>,
+    ) -> Result<()> {
+        warn!(
+            "[Not Implemented] read(ino: {ino:#x?}, fh: {file_handle}, offset: {offset}, \
+            size: {size}, flags: {flags:#x?}, lock_owner: {lock:?})"
+        );
+        Err(Errno::ENOSYS)
+    }
 
     /// Use the builder to construct a directory listing and then return it.
     /// Be sure to check if the builder has become full
+    ///
+    /// The default answers `ENOSYS`.
     async fn readdir(
         &self,
-        context: &RequestContext,
+        _context: &RequestContext,
         ino: INodeNo,
         file_handle: FileHandle,
         offset: u64,
-        builder: DirEntListBuilder<'_>,
-    ) -> Result<()>;
+        _builder: DirEntListBuilder<'_>,
+    ) -> Result<()> {
+        warn!("[Not Implemented] readdir(ino: {ino:#x?}, fh: {file_handle}, offset: {offset})");
+        Err(Errno::ENOSYS)
+    }
 
     /// Open a directory.
     ///
@@ -722,54 +753,17 @@ mod tests {
     use crate::session::FilesystemHolder;
     use crate::session::SessionEventLoop;
 
+    /// Implements none of the methods
+    struct Nothing;
+
+    #[async_trait::async_trait]
+    impl AsyncFilesystem for Nothing {}
+
     /// Sends on what each `forget` was called with
     struct ForgetRecorder(mpsc::Sender<Vec<(INodeNo, u64)>>);
 
     #[async_trait::async_trait]
     impl AsyncFilesystem for ForgetRecorder {
-        async fn lookup(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: &OsStr,
-        ) -> Result<LookupResponse> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn getattr(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: Option<FileHandle>,
-        ) -> Result<GetAttrResponse> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn read(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: u32,
-            _: OpenFlags,
-            _: Option<LockOwner>,
-            _: &mut Vec<u8>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn readdir(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: DirEntListBuilder<'_>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
-        }
-
         async fn forget(&self, forgets: &[Forget]) {
             let forgets = forgets.iter().map(|f| (f.ino(), f.nlookup())).collect();
             self.0.send(forgets).unwrap();
@@ -795,24 +789,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AsyncFilesystem for HandleRecorder {
-        async fn lookup(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: &OsStr,
-        ) -> Result<LookupResponse> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn getattr(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: Option<FileHandle>,
-        ) -> Result<GetAttrResponse> {
-            Err(Errno::ENOSYS)
-        }
-
         async fn open(
             &self,
             _: &RequestContext,
@@ -838,31 +814,6 @@ mod tests {
             let call = Call::Release(ino, file_handle, flags, lock_owner, flush);
             self.0.send(call).unwrap();
             Ok(())
-        }
-
-        async fn read(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: u32,
-            _: OpenFlags,
-            _: Option<LockOwner>,
-            _: &mut Vec<u8>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn readdir(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: DirEntListBuilder<'_>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
         }
 
         async fn opendir(
@@ -963,15 +914,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AsyncFilesystem for Waiter {
-        async fn lookup(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: &OsStr,
-        ) -> Result<LookupResponse> {
-            Err(Errno::ENOSYS)
-        }
-
         async fn getattr(
             &self,
             context: &RequestContext,
@@ -1017,31 +959,6 @@ mod tests {
             self.let_go.notified().await;
             Ok(())
         }
-
-        async fn read(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: u32,
-            _: OpenFlags,
-            _: Option<LockOwner>,
-            _: &mut Vec<u8>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn readdir(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: DirEntListBuilder<'_>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
-        }
     }
 
     /// What the kernel offers a filesystem in `handshake`
@@ -1083,49 +1000,6 @@ mod tests {
         async fn destroy(&self) {
             // Nobody listens once a test has ended
             let _ = self.destroyed.send(self.offered.get().copied());
-        }
-
-        async fn lookup(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: &OsStr,
-        ) -> Result<LookupResponse> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn getattr(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: Option<FileHandle>,
-        ) -> Result<GetAttrResponse> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn read(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: u32,
-            _: OpenFlags,
-            _: Option<LockOwner>,
-            _: &mut Vec<u8>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
-        }
-
-        async fn readdir(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: FileHandle,
-            _: u64,
-            _: DirEntListBuilder<'_>,
-        ) -> Result<()> {
-            Err(Errno::ENOSYS)
         }
     }
 
@@ -1346,7 +1220,7 @@ mod tests {
     /// without `Filesystem::open` does
     #[test]
     fn opens_and_releases_succeed_by_default() {
-        let (se, mut kernel) = event_loop(ForgetRecorder(mpsc::channel().0));
+        let (se, mut kernel) = event_loop(Nothing);
         let nothing = (FileHandle(0), FopenFlags::empty());
 
         dispatch(&se, raw_request(fuse_opcode::FUSE_OPEN, 5, &[0]));
@@ -1360,6 +1234,31 @@ mod tests {
             raw_request(fuse_opcode::FUSE_RELEASEDIR, 6, &[0, 0, 0]),
         );
         assert_eq!(reply(&mut kernel), (0, vec![]));
+    }
+
+    /// A filesystem need not implement what it has no use for: the kernel is told that it
+    /// does not, as by a `Filesystem` without the method
+    #[test]
+    fn what_is_not_implemented_is_answered_enosys() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let mut answer = |request| {
+            dispatch(&se, request);
+            reply(&mut kernel)
+        };
+        let not_implemented = (libc::ENOSYS, vec![]);
+
+        // What follows the header of a lookup is the name
+        let name = u64::from_ne_bytes(*b"name\0\0\0\0");
+        let lookup = raw_request(fuse_opcode::FUSE_LOOKUP, 1, &[name]);
+        assert_eq!(answer(lookup), not_implemented);
+        assert_eq!(answer(getattr_request(INodeNo(2))), not_implemented);
+        // fuse_read_in, which both have, is a handle, an offset, a size and flags, then a
+        // lock owner and more flags
+        let read_in = [0, 0, pair(4096, 0), 0, 0];
+        let read = raw_request(fuse_opcode::FUSE_READ, 2, &read_in);
+        assert_eq!(answer(read), not_implemented);
+        let readdir = raw_request(fuse_opcode::FUSE_READDIR, 1, &read_in);
+        assert_eq!(answer(readdir), not_implemented);
     }
 
     #[test]
