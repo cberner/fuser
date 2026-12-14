@@ -7,6 +7,10 @@ Breaking changes:
   filling a `Vec<u8>`. `ReadResponse::new()` takes whatever holds the bytes and keeps it until the
   kernel is answered, so that bytes that exist already, as in a cache or in a buffer pool of the
   filesystem's own, are not copied
+* `AsyncFilesystem` of the experimental async API is declared with the `async fn` of the language
+  instead of the `async-trait` crate, which is no longer a dependency. An implementation drops its
+  `#[async_trait]` attribute and is otherwise unchanged. No future is boxed per call any more, and
+  the trait is no longer dyn compatible
 
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
