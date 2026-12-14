@@ -17,6 +17,9 @@ New features:
   configure the connection through `KernelConfig`, and fail the mount. `destroy()` runs once no
   other method does: when the filesystem is unmounted, the methods of requests that still run are
   dropped, as when interrupted, and forgets, releases and what is uninterruptible are waited for
+* `AsyncFilesystem::lookup()`, `getattr()`, `read()` and `readdir()` have defaults, which answer
+  `ENOSYS` as those of `Filesystem` do, so that an async filesystem implements only the methods
+  it needs
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
