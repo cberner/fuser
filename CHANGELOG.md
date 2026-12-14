@@ -13,6 +13,10 @@ New features:
   answered `EINTR`, so that a process waiting on a slow filesystem can be killed.
   `RequestContext::uninterruptible()` runs what must not be dropped part way. Forgets and
   releases are never interrupted
+* Add `AsyncFilesystem::init()` and `destroy()` to the experimental async API. `init()` can
+  configure the connection through `KernelConfig`, and fail the mount. `destroy()` runs once no
+  other method does: when the filesystem is unmounted, the methods of requests that still run are
+  dropped, as when interrupted, and forgets, releases and what is uninterruptible are waited for
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
