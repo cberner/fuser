@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
@@ -45,8 +46,10 @@ use crate::ReplyEmpty;
 use crate::ReplyEntry;
 use crate::ReplyOpen;
 use crate::ReplyStatfs;
+use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
+use crate::XattrFlags;
 
 pub type Result<T> = std::result::Result<T, Errno>;
 
@@ -376,6 +379,17 @@ fn block_on<O: Send>(runtime: &Runtime, future: impl Future<Output = O> + Send) 
     })
 }
 
+/// Answers a request for the value of an extended attribute, or for the names of them all,
+/// which `data` is. The kernel asks for the length alone by a `size` of 0, and otherwise for
+/// no more than `size` bytes
+fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
+    match u32::try_from(data.len()) {
+        Ok(len) if size == 0 => reply.size(len),
+        Ok(len) if len <= size => reply.data(data),
+        _ => reply.error(Errno::ERANGE),
+    }
+}
+
 /// Adapter to allow running an [`AsyncFilesystem`] with tokio's runtime.
 #[derive(Debug)]
 pub struct TokioAdapter<T: AsyncFilesystem> {
@@ -656,6 +670,78 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
             }
         });
     }
+
+    fn setxattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        position: u32,
+        reply: ReplyEmpty,
+    ) {
+        // Only macOS sends a position, to write its resource fork in parts
+        if position != 0 {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let value = value.to_vec();
+        let flags = XattrFlags::from_bits_retain(flags);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let setxattr = inner.setxattr(&context, ino, &name, &value, flags);
+            match request.run(setxattr).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.getxattr(&context, ino, &name)).await {
+                Ok(value) => reply_xattr(reply, size, &value),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn listxattr(&self, req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.listxattr(&context, ino)).await {
+                Ok(names) => {
+                    // The kernel's list is of the names, each ended by a NUL
+                    let mut list = Vec::new();
+                    for name in &names {
+                        list.extend_from_slice(name.as_bytes());
+                        list.push(0);
+                    }
+                    reply_xattr(reply, size, &list);
+                }
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.removexattr(&context, ino, &name)).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
 }
 
 /// Experimental async API. Expect this to change in the future
@@ -931,10 +1017,90 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
             Err(Errno::ENOSYS)
         }
     }
+
+    /// Set an extended attribute of a file to `value`.
+    ///
+    /// `flags` are those of `setxattr(2)`: with `XATTR_CREATE` an attribute that the file
+    /// has already is answered `EEXIST`, and with `XATTR_REPLACE` one that it lacks is
+    /// answered [`Errno::NO_XATTR`]. Bits that [`XattrFlags`] has no name for are kept.
+    ///
+    /// `value` is the whole of the attribute. macOS can write its resource fork in parts,
+    /// each at a position: that is answered `EINVAL`, without this being called.
+    ///
+    /// The default answers `ENOSYS`, after which the kernel fails every such request itself,
+    /// as not supported.
+    fn setxattr(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        name: &OsStr,
+        _value: &[u8],
+        flags: XattrFlags,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] setxattr(ino: {ino:#x?}, name: {name:?}, flags: {flags:?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Get the value of an extended attribute of a file. One that the file lacks is
+    /// answered [`Errno::NO_XATTR`].
+    ///
+    /// The kernel asks for the value or, to size a buffer for it, for its length alone.
+    /// Either is answered from the value returned here, and a caller whose buffer is too
+    /// small for it gets `ERANGE`.
+    ///
+    /// The default answers `ENOSYS`, as that of [`setxattr`](Self::setxattr) does.
+    fn getxattr(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        name: &OsStr,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        async move {
+            warn!("[Not Implemented] getxattr(ino: {ino:#x?}, name: {name:?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// List the names of the extended attributes of a file, each in full, as `user.comment`
+    /// is.
+    ///
+    /// The kernel asks for the names or for the length of their list, and either is
+    /// answered from the names returned here, as for [`getxattr`](Self::getxattr).
+    ///
+    /// The default answers `ENOSYS`, as that of [`setxattr`](Self::setxattr) does.
+    fn listxattr(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+    ) -> impl Future<Output = Result<Vec<OsString>>> + Send {
+        async move {
+            warn!("[Not Implemented] listxattr(ino: {ino:#x?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Remove an extended attribute of a file. One that the file lacks is answered
+    /// [`Errno::NO_XATTR`].
+    ///
+    /// The default answers `ENOSYS`, as that of [`setxattr`](Self::setxattr) does.
+    fn removexattr(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        name: &OsStr,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] removexattr(ino: {ino:#x?}, name: {name:?})");
+            Err(Errno::ENOSYS)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs::File;
     use std::io::ErrorKind;
     use std::io::Read;
@@ -948,6 +1114,8 @@ mod tests {
     use std::sync::mpsc;
     use std::time::UNIX_EPOCH;
 
+    use zerocopy::FromZeros;
+
     use super::*;
     use crate::Config;
     use crate::InitFlags;
@@ -958,6 +1126,8 @@ mod tests {
     use crate::interrupt::InFlight;
     use crate::ll::fuse_abi;
     use crate::ll::fuse_abi::fuse_opcode;
+    use crate::reply::Reply;
+    use crate::reply::ReplySender;
     use crate::request::RequestWithSender;
     use crate::session::FilesystemHolder;
     use crate::session::SessionEventLoop;
@@ -1298,6 +1468,55 @@ mod tests {
         }
     }
 
+    /// `XATTR_CREATE` as Linux numbers it, by which an `Attributed` sets an attribute only
+    /// if the file lacks it
+    const CREATE: XattrFlags = XattrFlags::from_bits_retain(1);
+
+    /// Keeps the extended attributes of its files, by inode and name
+    #[derive(Default)]
+    struct Attributed(Mutex<BTreeMap<(INodeNo, OsString), Vec<u8>>>);
+
+    impl AsyncFilesystem for Attributed {
+        async fn setxattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            name: &OsStr,
+            value: &[u8],
+            flags: XattrFlags,
+        ) -> Result<()> {
+            let mut attributes = self.0.lock();
+            let key = (ino, name.to_os_string());
+            if flags.contains(CREATE) && attributes.contains_key(&key) {
+                return Err(Errno::EEXIST);
+            }
+            attributes.insert(key, value.to_vec());
+            Ok(())
+        }
+
+        async fn getxattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            name: &OsStr,
+        ) -> Result<Vec<u8>> {
+            let attributes = self.0.lock();
+            let value = attributes.get(&(ino, name.to_os_string()));
+            value.cloned().ok_or(Errno::NO_XATTR)
+        }
+
+        async fn listxattr(&self, _: &RequestContext, ino: INodeNo) -> Result<Vec<OsString>> {
+            let attributes = self.0.lock();
+            let of_the_file = attributes.keys().filter(|(of, _)| *of == ino);
+            Ok(of_the_file.map(|(_, name)| name.clone()).collect())
+        }
+
+        async fn removexattr(&self, _: &RequestContext, ino: INodeNo, name: &OsStr) -> Result<()> {
+            let removed = self.0.lock().remove(&(ino, name.to_os_string()));
+            removed.map(drop).ok_or(Errno::NO_XATTR)
+        }
+    }
+
     #[repr(C, align(8))]
     struct AlignedRequest([u8; 80]);
 
@@ -1337,6 +1556,50 @@ mod tests {
     fn pair(first: u32, second: u32) -> u64 {
         let bytes = [first.to_ne_bytes(), second.to_ne_bytes()].concat();
         u64::from_ne_bytes(bytes.try_into().unwrap())
+    }
+
+    /// The names of two extended attributes, each with the NUL that ends it in a request
+    const NAME: &[u8; 8] = b"user.kv\0";
+    const OTHER_NAME: &[u8; 8] = b"user.b2\0";
+
+    /// A setxattr: fuse_setxattr_in is the length of the value and the flags, to which macOS
+    /// adds a position, and the name and the value follow it
+    fn setxattr_request(
+        ino: INodeNo,
+        name: &[u8; 8],
+        value: &[u8; 8],
+        flags: XattrFlags,
+    ) -> AlignedRequest {
+        let mut words = vec![pair(value.len() as u32, flags.bits() as u32)];
+        if cfg!(target_os = "macos") {
+            words.push(0);
+        }
+        words.extend([u64::from_ne_bytes(*name), u64::from_ne_bytes(*value)]);
+        raw_request(fuse_opcode::FUSE_SETXATTR, ino.0, &words)
+    }
+
+    /// A getxattr of `name`, or a listxattr without one, to be answered with up to `size`
+    /// bytes: fuse_getxattr_in is that size, to which macOS adds a position, and the name
+    /// follows it
+    fn getxattr_request(ino: INodeNo, name: Option<&[u8; 8]>, size: u32) -> AlignedRequest {
+        let mut words = vec![pair(size, 0)];
+        if cfg!(target_os = "macos") {
+            words.push(0);
+        }
+        let opcode = match name {
+            Some(name) => {
+                words.push(u64::from_ne_bytes(*name));
+                fuse_opcode::FUSE_GETXATTR
+            }
+            None => fuse_opcode::FUSE_LISTXATTR,
+        };
+        raw_request(opcode, ino.0, &words)
+    }
+
+    /// A removexattr, which is the name alone
+    fn removexattr_request(ino: INodeNo, name: &[u8; 8]) -> AlignedRequest {
+        let name = [u64::from_ne_bytes(*name)];
+        raw_request(fuse_opcode::FUSE_REMOVEXATTR, ino.0, &name)
     }
 
     /// A connection to the kernel, and the kernel's end of it
@@ -1754,6 +2017,113 @@ mod tests {
         assert_unanswered(&mut kernel);
         let_go.notify_one();
         assert_eq!(reply(&mut kernel), (0, vec![]));
+    }
+
+    /// An extended attribute is read as it was last set, until it is removed
+    #[test]
+    fn an_extended_attribute_is_set_read_and_removed() {
+        let (se, mut kernel) = event_loop(Attributed::default());
+        let mut answer = |request| {
+            dispatch(&se, request);
+            reply(&mut kernel)
+        };
+        let (file, other) = (INodeNo(5), INodeNo(6));
+        let done = (0, vec![]);
+        let lacking = (Errno::NO_XATTR.code(), vec![]);
+        let get = |ino, name| getxattr_request(ino, Some(name), 64);
+
+        let set = setxattr_request(file, NAME, b"a value!", CREATE);
+        assert_eq!(answer(set), done);
+        // The flags reach the filesystem, which refuses by them
+        let set_again = setxattr_request(file, NAME, b"another!", CREATE);
+        assert_eq!(answer(set_again), (libc::EEXIST, vec![]));
+        assert_eq!(answer(get(file, NAME)), (0, b"a value!".to_vec()));
+        let replace = setxattr_request(file, NAME, b"another!", XattrFlags::empty());
+        assert_eq!(answer(replace), done);
+        assert_eq!(answer(get(file, NAME)), (0, b"another!".to_vec()));
+
+        // It is of that file and by that name alone
+        assert_eq!(answer(get(other, NAME)), lacking);
+        assert_eq!(answer(get(file, OTHER_NAME)), lacking);
+        assert_eq!(answer(removexattr_request(other, NAME)), lacking);
+        assert_eq!(answer(removexattr_request(file, OTHER_NAME)), lacking);
+
+        assert_eq!(answer(removexattr_request(file, NAME)), done);
+        assert_eq!(answer(get(file, NAME)), lacking);
+    }
+
+    /// The kernel asks for a value, or for the names of a file's attributes, in a buffer of
+    /// some size, and with a size of 0 for how long either is. The filesystem is asked the
+    /// same of each, and the request answered by its size
+    #[test]
+    fn a_value_and_the_names_are_answered_by_the_size_asked_for() {
+        let (se, mut kernel) = event_loop(Attributed::default());
+        let mut answer = |request| {
+            dispatch(&se, request);
+            reply(&mut kernel)
+        };
+        let (file, other) = (INodeNo(5), INodeNo(6));
+        // fuse_getxattr_out is the length and padding
+        let length = |length: u32| (0, pair(length, 0).to_ne_bytes().to_vec());
+        let too_long = (libc::ERANGE, vec![]);
+        for name in [NAME, OTHER_NAME] {
+            let set = setxattr_request(file, name, b"a value!", XattrFlags::empty());
+            assert_eq!(answer(set), (0, vec![]));
+        }
+
+        assert_eq!(answer(getxattr_request(file, Some(NAME), 0)), length(8));
+        let value = (0, b"a value!".to_vec());
+        assert_eq!(answer(getxattr_request(file, Some(NAME), 8)), value);
+        assert_eq!(answer(getxattr_request(file, Some(NAME), 7)), too_long);
+
+        // In the order of the filesystem, each name ended by its NUL
+        let names = (0, [*OTHER_NAME, *NAME].concat());
+        assert_eq!(answer(getxattr_request(file, None, 0)), length(16));
+        assert_eq!(answer(getxattr_request(file, None, 16)), names);
+        assert_eq!(answer(getxattr_request(file, None, 15)), too_long);
+
+        // A file without attributes has an empty list
+        assert_eq!(answer(getxattr_request(other, None, 0)), length(0));
+        assert_eq!(answer(getxattr_request(other, None, 16)), (0, vec![]));
+    }
+
+    /// A filesystem is given the whole of an attribute, and is not asked to set a part of
+    /// one at a position, as macOS can
+    #[test]
+    fn a_setxattr_at_a_position_is_refused() {
+        let adapter = TokioAdapter::new(Attributed::default());
+        let header = fuse_abi::fuse_in_header::new_zeroed();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reply = ReplyEmpty::new(RequestId(0), ReplySender::Capture(sent.clone()));
+        let (request, name) = (Request::ref_cast(&header), OsStr::new("user.kv"));
+
+        adapter.setxattr(request, INodeNo(2), name, b"a part", 0, 1, reply);
+
+        // What is sent starts with fuse_out_header, which is a length and an error
+        let error = i32::from_ne_bytes(sent.lock().unwrap()[4..8].try_into().unwrap());
+        assert_eq!(error, -Errno::EINVAL.code());
+        assert!(adapter.inner.0.lock().is_empty());
+    }
+
+    /// A filesystem without the methods has no extended attributes, as a `Filesystem`
+    /// without them has none
+    #[test]
+    fn extended_attributes_are_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let mut answer = |request| {
+            dispatch(&se, request);
+            reply(&mut kernel)
+        };
+        let file = INodeNo(5);
+        let not_implemented = (libc::ENOSYS, vec![]);
+
+        let set = setxattr_request(file, NAME, b"a value!", XattrFlags::empty());
+        assert_eq!(answer(set), not_implemented);
+        let get = getxattr_request(file, Some(NAME), 64);
+        assert_eq!(answer(get), not_implemented);
+        let list = getxattr_request(file, None, 64);
+        assert_eq!(answer(list), not_implemented);
+        assert_eq!(answer(removexattr_request(file, NAME)), not_implemented);
     }
 
     /// `init` is given what the kernel offers, and what it asks for is what the kernel is
