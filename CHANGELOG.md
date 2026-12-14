@@ -52,6 +52,9 @@ New features:
 * Add `AsyncFilesystem::unlink()`, `rmdir()`, `rename()` and `link()` to the experimental async
   API, with the defaults of `Filesystem`. `rename()` is given the flags of both kinds of rename
   request, and `link()` answers with the `EntryResponse` of the link
+* Add `AsyncFilesystem::fallocate()`, `lseek()` and `copy_file_range()` to the experimental
+  async API, with the defaults of `Filesystem`. `fallocate()` is given its mode as the new
+  `FallocateFlags`, and `lseek()` what it looks for as the new `Whence`
 * Add `AsyncFilesystem::setattr()` to the experimental async API, with the default of
   `Filesystem`. The attributes to change are the fields of a `SetAttr` that are set, and it
   answers with the `AttrResponse` of the file
