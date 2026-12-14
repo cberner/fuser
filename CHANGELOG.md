@@ -36,6 +36,11 @@ New features:
 * Add `AsyncFilesystem::readlink()`, `statfs()` and `access()` to the experimental async API, with
   the defaults of `Filesystem`: `statfs()` describes an empty filesystem, and the other two answer
   `ENOSYS`
+* Add `AsyncFilesystem::setxattr()`, `getxattr()`, `listxattr()` and `removexattr()` to the
+  experimental async API. `getxattr()` returns the value and `listxattr()` the names, and the
+  kernel is answered from them whether it asked for the data or only for its length.
+  `setxattr()` is given its flags as the new `XattrFlags`, and always the whole value: a write at
+  a position within an attribute, which only macOS asks for, is answered `EINVAL`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
