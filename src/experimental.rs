@@ -5,7 +5,9 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::panic::resume_unwind;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -23,6 +25,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
 
+use crate::AccessFlags;
 use crate::Errno;
 use crate::FileAttr;
 use crate::FileHandle;
@@ -41,6 +44,7 @@ use crate::ReplyDirectory;
 use crate::ReplyEmpty;
 use crate::ReplyEntry;
 use crate::ReplyOpen;
+use crate::ReplyStatfs;
 use crate::Request;
 use crate::RequestId;
 
@@ -261,6 +265,51 @@ impl fmt::Debug for ReadResponse {
     }
 }
 
+/// Response from [`AsyncFilesystem::statfs`]
+#[derive(Debug)]
+pub struct StatfsResponse {
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    bsize: u32,
+    namelen: u32,
+    frsize: u32,
+}
+
+impl StatfsResponse {
+    /// The fields of `statvfs(3)`, in the order of [`ReplyStatfs::statfs`]
+    ///
+    /// `blocks` is the size of the filesystem, `bfree` how much of it is free, and `bavail`
+    /// how much of that an unprivileged user may use, each in units of `frsize` bytes
+    /// `files` is the number of inodes, and `ffree` how many of them are free
+    /// `bsize` is the preferred size of a read or write, in bytes
+    /// `namelen` is the greatest length of a file name
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        files: u64,
+        ffree: u64,
+        bsize: u32,
+        namelen: u32,
+        frsize: u32,
+    ) -> Self {
+        Self {
+            blocks,
+            bfree,
+            bavail,
+            files,
+            ffree,
+            bsize,
+            namelen,
+            frsize,
+        }
+    }
+}
+
 /// The requests that can be interrupted, with what tells each that it was
 type Interruptible = Mutex<HashMap<RequestId, Arc<Interrupt>>>;
 
@@ -445,6 +494,17 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         });
     }
 
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.readlink(&context, ino)).await {
+                Ok(target) => reply.data(target.as_os_str().as_bytes()),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
     fn open(
         &self,
         req: &Request,
@@ -549,6 +609,37 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         let inner = self.inner.clone();
         self.spawn(async move {
             match inner.releasedir(ino, fh, flags).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn statfs(&self, req: &Request, ino: INodeNo, reply: ReplyStatfs) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.statfs(&context, ino)).await {
+                Ok(StatfsResponse {
+                    blocks,
+                    bfree,
+                    bavail,
+                    files,
+                    ffree,
+                    bsize,
+                    namelen,
+                    frsize,
+                }) => reply.statfs(blocks, bfree, bavail, files, ffree, bsize, namelen, frsize),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.access(&context, ino, mask)).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
             }
@@ -671,6 +762,20 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         }
     }
 
+    /// Read the target of a symbolic link.
+    ///
+    /// The default answers `ENOSYS`.
+    fn readlink(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+    ) -> impl Future<Output = Result<PathBuf>> + Send {
+        async move {
+            warn!("[Not Implemented] readlink(ino: {ino:#x?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
     /// Open a file.
     ///
     /// The handle in the response is given to every later request on the open file, up to
@@ -783,6 +888,37 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         _flags: OpenFlags,
     ) -> impl Future<Output = Result<()>> + Send {
         async move { Ok(()) }
+    }
+
+    /// Get the statistics of the filesystem, which `statfs(2)` and `df` report. `ino` is
+    /// the inode that was asked about.
+    ///
+    /// The default answers as [`Filesystem::statfs`] does: no blocks and no inodes, blocks of
+    /// 512 bytes, and names of up to 255.
+    fn statfs(
+        &self,
+        _context: &RequestContext,
+        _ino: INodeNo,
+    ) -> impl Future<Output = Result<StatfsResponse>> + Send {
+        async move { Ok(StatfsResponse::new(0, 0, 0, 0, 0, 512, 255, 0)) }
+    }
+
+    /// Check whether the caller may access a file in the ways of `mask`, for `access(2)`
+    /// and `chdir(2)`. Not called when the filesystem is mounted with `default_permissions`,
+    /// where the kernel checks by the file's mode.
+    ///
+    /// The default answers `ENOSYS`, which the kernel takes as leave to allow every access
+    /// without asking again.
+    fn access(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        mask: AccessFlags,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] access(ino: {ino:#x?}, mask: {mask})");
+            Err(Errno::ENOSYS)
+        }
     }
 }
 
@@ -1019,6 +1155,38 @@ mod tests {
         }
     }
 
+    /// The inode that a `Describer` has a link at
+    const LINK: INodeNo = INodeNo(30);
+    /// Where that link leads
+    const TARGET: &str = "where/the link leads";
+
+    /// Answers for `LINK` alone: where it leads, with statistics that count up from 1, and
+    /// that it may be read and searched
+    struct Describer;
+
+    impl AsyncFilesystem for Describer {
+        async fn readlink(&self, _: &RequestContext, ino: INodeNo) -> Result<PathBuf> {
+            if ino != LINK {
+                return Err(Errno::EINVAL);
+            }
+            Ok(PathBuf::from(TARGET))
+        }
+
+        async fn statfs(&self, _: &RequestContext, ino: INodeNo) -> Result<StatfsResponse> {
+            if ino != LINK {
+                return Err(Errno::EIO);
+            }
+            Ok(StatfsResponse::new(1, 2, 3, 4, 5, 6, 7, 8))
+        }
+
+        async fn access(&self, _: &RequestContext, ino: INodeNo, mask: AccessFlags) -> Result<()> {
+            if ino != LINK || mask != AccessFlags::R_OK | AccessFlags::X_OK {
+                return Err(Errno::EACCES);
+            }
+            Ok(())
+        }
+    }
+
     /// What a `Reader` reads from
     const CONTENT: &[u8] = b"content of a file";
 
@@ -1229,6 +1397,17 @@ mod tests {
             .unwrap();
     }
 
+    /// The counts and then the sizes of the next reply, which is to a statfs that succeeded
+    fn statfs_out(kernel: &mut UnixStream) -> ([u64; 5], [u32; 3]) {
+        let (error, body) = reply(kernel);
+        assert_eq!(error, 0);
+        // fuse_kstatfs is blocks, bfree, bavail, files and ffree, then bsize, namelen and
+        // frsize
+        let count = |i: usize| u64::from_ne_bytes(body[8 * i..8 * i + 8].try_into().unwrap());
+        let size = |i: usize| u32::from_ne_bytes(body[40 + 4 * i..44 + 4 * i].try_into().unwrap());
+        (std::array::from_fn(count), std::array::from_fn(size))
+    }
+
     /// The handle and flags of the next reply, which is to an open that succeeded
     fn opened(kernel: &mut UnixStream) -> (FileHandle, FopenFlags) {
         let (error, body) = reply(kernel);
@@ -1353,6 +1532,12 @@ mod tests {
         assert_eq!(answer(read), not_implemented);
         let readdir = raw_request(fuse_opcode::FUSE_READDIR, 1, &read_in);
         assert_eq!(answer(readdir), not_implemented);
+        let readlink = raw_request(fuse_opcode::FUSE_READLINK, 2, &[]);
+        assert_eq!(answer(readlink), not_implemented);
+        // fuse_access_in is the mask and padding
+        let access_in = [pair(libc::R_OK as u32, 0)];
+        let access = raw_request(fuse_opcode::FUSE_ACCESS, 2, &access_in);
+        assert_eq!(answer(access), not_implemented);
     }
 
     /// The kernel is answered with the bytes of what `read` responds with, which is dropped
@@ -1375,6 +1560,49 @@ mod tests {
     #[should_panic(expected = "passthrough")]
     fn open_response_refuses_passthrough() {
         OpenResponse::new(FileHandle(0), FopenFlags::FOPEN_PASSTHROUGH);
+    }
+
+    /// What the kernel asks reaches the filesystem, and what that answers reaches the kernel
+    #[test]
+    fn readlink_statfs_and_access_reach_the_filesystem() {
+        let (se, mut kernel) = event_loop(Describer);
+        let mut answer = |opcode, ino: INodeNo, words: &[u64]| {
+            dispatch(&se, raw_request(opcode, ino.0, words));
+            reply(&mut kernel)
+        };
+        let other = INodeNo(2);
+
+        // A readlink is its header alone, as a statfs is
+        let target = answer(fuse_opcode::FUSE_READLINK, LINK, &[]);
+        assert_eq!(target, (0, TARGET.as_bytes().to_vec()));
+        let no_link = answer(fuse_opcode::FUSE_READLINK, other, &[]);
+        assert_eq!(no_link, (libc::EINVAL, vec![]));
+
+        // fuse_access_in is the mask and padding
+        let allowed = [pair((libc::R_OK | libc::X_OK) as u32, 0)];
+        let refused = [pair(libc::W_OK as u32, 0)];
+        assert_eq!(
+            answer(fuse_opcode::FUSE_ACCESS, LINK, &allowed),
+            (0, vec![])
+        );
+        let not_to_write = answer(fuse_opcode::FUSE_ACCESS, LINK, &refused);
+        assert_eq!(not_to_write, (libc::EACCES, vec![]));
+        let not_other = answer(fuse_opcode::FUSE_ACCESS, other, &allowed);
+        assert_eq!(not_other, (libc::EACCES, vec![]));
+
+        let no_statistics = answer(fuse_opcode::FUSE_STATFS, other, &[]);
+        assert_eq!(no_statistics, (libc::EIO, vec![]));
+        dispatch(&se, raw_request(fuse_opcode::FUSE_STATFS, LINK.0, &[]));
+        assert_eq!(statfs_out(&mut kernel), ([1, 2, 3, 4, 5], [6, 7, 8]));
+    }
+
+    /// A filesystem without `statfs` is an empty one, as one without `Filesystem::statfs` is
+    #[test]
+    fn statfs_succeeds_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+
+        dispatch(&se, raw_request(fuse_opcode::FUSE_STATFS, 1, &[]));
+        assert_eq!(statfs_out(&mut kernel), ([0; 5], [512, 255, 0]));
     }
 
     /// The method of an interrupted request is dropped where it waits, and the kernel told so
