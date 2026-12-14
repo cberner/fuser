@@ -47,6 +47,9 @@ New features:
   API, with the defaults of `Filesystem`. Each answers with the `EntryResponse` of what it made,
   and `create()` with the `OpenResponse` of the open file as well. The permissions and the umask
   are given as the new `Mode`, and `mknod()` is given the type of file to make as a `FileType`
+* Add `AsyncFilesystem::unlink()`, `rmdir()`, `rename()` and `link()` to the experimental async
+  API, with the defaults of `Filesystem`. `rename()` is given the flags of both kinds of rename
+  request, and `link()` answers with the `EntryResponse` of the link
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

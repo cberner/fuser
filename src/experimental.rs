@@ -42,6 +42,7 @@ use crate::LockOwner;
 use crate::Mode;
 use crate::OpenFlags;
 use crate::Owner;
+use crate::RenameFlags;
 use crate::ReplyAttr;
 use crate::ReplyCreate;
 use crate::ReplyData;
@@ -188,8 +189,8 @@ impl DirEntListBuilder<'_> {
 /// A directory entry and the inode it leads to: the response from
 /// [`lookup`](AsyncFilesystem::lookup), which finds one, and from
 /// [`mknod`](AsyncFilesystem::mknod), [`mkdir`](AsyncFilesystem::mkdir),
-/// [`symlink`](AsyncFilesystem::symlink) and [`create`](AsyncFilesystem::create), which make
-/// one
+/// [`symlink`](AsyncFilesystem::symlink), [`create`](AsyncFilesystem::create) and
+/// [`link`](AsyncFilesystem::link), which make one
 #[derive(Debug)]
 pub struct EntryResponse {
     attr_ttl: Duration,
@@ -676,6 +677,71 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         });
     }
 
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.unlink(&context, parent, &name)).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.rmdir(&context, parent, &name)).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn rename(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+        flags: RenameFlags,
+        owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let new_name = new_name.to_os_string();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let rename = inner.rename(&context, parent, &name, new_parent, &new_name, flags, owner);
+            match request.run(rename).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn link(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let new_name = new_name.to_os_string();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let link = inner.link(&context, ino, new_parent, &new_name);
+            reply_entry(reply, request.run(link).await);
+        });
+    }
+
     fn open(
         &self,
         req: &Request,
@@ -1125,6 +1191,92 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
                 umask: {umask:#o}, flags: {flags:#x?}, kill_suid_gid: {kill_suid_gid})"
             );
             Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Remove the entry `name` of `parent`, which is of anything but a directory, as
+    /// `unlink(2)` does. That it was the last name of its inode does not end the inode: the
+    /// kernel may use it until it has forgotten it (see [`forget`](Self::forget)), as it
+    /// does for a process that still has the file open.
+    ///
+    /// The default answers `ENOSYS`.
+    fn unlink(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        name: &OsStr,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] unlink(parent: {parent:#x?}, name: {name:?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Remove the directory `name` of `parent`. One that is not empty is to be answered
+    /// `ENOTEMPTY`. Its inode lives on as [`unlink`](Self::unlink) describes.
+    ///
+    /// The default answers `ENOSYS`.
+    fn rmdir(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        name: &OsStr,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] rmdir(parent: {parent:#x?}, name: {name:?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Rename the entry `name` of `parent` to `new_name` of `new_parent`. Without flags it
+    /// takes the place of an entry of that name, if there is one, as `rename(2)` has it.
+    ///
+    /// `flags` are those of `renameat2(2)` on Linux and of `renamex_np(2)` on macOS: answer
+    /// `EINVAL` to one that is not handled. `owner` is set for `RENAME_WHITEOUT` alone, the
+    /// one rename that makes an inode, and is who that is to belong to: see [`Owner`].
+    ///
+    /// The default answers `ENOSYS`. Answered to a rename with flags, that tells the kernel
+    /// that none are handled: it fails that rename and each later one with flags itself,
+    /// with `EINVAL`.
+    fn rename(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        name: &OsStr,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+        flags: RenameFlags,
+        _owner: Option<Owner>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] rename(parent: {parent:#x?}, name: {name:?}, \
+                new_parent: {new_parent:#x?}, new_name: {new_name:?}, flags: {flags})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Make a hard link: the entry `new_name` of `new_parent`, which leads to the inode
+    /// `ino` as the entries it has already do. The response is that entry, with the
+    /// attributes of the inode, and counts as a [`lookup`](Self::lookup) of it, to be given
+    /// back by a [`forget`](Self::forget).
+    ///
+    /// The default answers `EPERM`, which is what `link(2)` fails with on a filesystem that
+    /// has no hard links.
+    fn link(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+    ) -> impl Future<Output = Result<EntryResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] link(ino: {ino:#x?}, new_parent: {new_parent:#x?}, \
+                new_name: {new_name:?})"
+            );
+            Err(Errno::EPERM)
         }
     }
 
@@ -1681,6 +1833,76 @@ mod tests {
             let file = Made::File(parent, name_made, mode, umask, flags, kill_suid_gid, owner);
             let open = OpenResponse::new(FILE_HANDLE, FopenFlags::FOPEN_DIRECT_IO);
             Ok((self.made(name, file)?, open))
+        }
+    }
+
+    /// What a `Changer` was asked to change
+    #[derive(Debug, PartialEq)]
+    enum Change {
+        Unlink(INodeNo, OsString),
+        Rmdir(INodeNo, OsString),
+        Rename(
+            INodeNo,
+            OsString,
+            INodeNo,
+            OsString,
+            RenameFlags,
+            Option<Owner>,
+        ),
+        Link(INodeNo, INodeNo, OsString),
+    }
+
+    /// A name to rename to, with the NUL that ends it in a request
+    const RENAMED: &[u8; 8] = b"renamed\0";
+
+    /// Sends on what it was asked to change, and says of the name `TAKEN` that it is busy
+    struct Changer(mpsc::Sender<Change>);
+
+    impl Changer {
+        fn change(&self, name: &OsStr, change: Change) -> Result<()> {
+            self.0.send(change).unwrap();
+            if name.as_bytes() == &TAKEN[..7] {
+                return Err(Errno::EBUSY);
+            }
+            Ok(())
+        }
+    }
+
+    impl AsyncFilesystem for Changer {
+        async fn unlink(&self, _: &RequestContext, parent: INodeNo, name: &OsStr) -> Result<()> {
+            self.change(name, Change::Unlink(parent, name.to_os_string()))
+        }
+
+        async fn rmdir(&self, _: &RequestContext, parent: INodeNo, name: &OsStr) -> Result<()> {
+            self.change(name, Change::Rmdir(parent, name.to_os_string()))
+        }
+
+        async fn rename(
+            &self,
+            _: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            new_parent: INodeNo,
+            new_name: &OsStr,
+            flags: RenameFlags,
+            owner: Option<Owner>,
+        ) -> Result<()> {
+            let (from, to) = (name.to_os_string(), new_name.to_os_string());
+            let rename = Change::Rename(parent, from, new_parent, to, flags, owner);
+            self.change(new_name, rename)
+        }
+
+        async fn link(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            new_parent: INodeNo,
+            new_name: &OsStr,
+        ) -> Result<EntryResponse> {
+            let link = Change::Link(ino, new_parent, new_name.to_os_string());
+            self.change(new_name, link)?;
+            let generation = Generation(5);
+            Ok(EntryResponse::new(ATTR_TTL, ENTRY_TTL, ANSWER, generation))
         }
     }
 
@@ -2353,6 +2575,123 @@ mod tests {
         // As symlink(2) fails where there are no symbolic links
         let symlink = answer(fuse_opcode::FUSE_SYMLINK, &[name, name]);
         assert_eq!(symlink, (libc::EPERM, vec![]));
+    }
+
+    /// Each change of the names of a directory reaches its method with what the kernel
+    /// sent, and the kernel is answered that it was made, for a link with the entry that
+    /// leads to the inode, or with why it was not made
+    #[test]
+    fn unlink_rmdir_rename_and_link_reach_the_filesystem() {
+        let (sender, changed) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Changer(sender));
+        let changed = || changed.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (parent, new_parent) = (INodeNo(7), INodeNo(9));
+        let (name, renamed) = (u64::from_ne_bytes(*NEW), u64::from_ne_bytes(*RENAMED));
+        let (new, to) = (|| OsString::from("new.txt"), || OsString::from("renamed"));
+        let done = (0, vec![]);
+
+        // An unlink and an rmdir are the name alone
+        let unlink = raw_request(fuse_opcode::FUSE_UNLINK, parent.0, &[name]);
+        dispatch(&se, unlink);
+        assert_eq!(changed(), Change::Unlink(parent, new()));
+        assert_eq!(reply(&mut kernel), done);
+        let rmdir = raw_request(fuse_opcode::FUSE_RMDIR, parent.0, &[name]);
+        dispatch(&se, rmdir);
+        assert_eq!(changed(), Change::Rmdir(parent, new()));
+        assert_eq!(reply(&mut kernel), done);
+
+        // fuse_rename_in is the directory to rename into, and the two names follow it. It
+        // has no flags, and whoever sent it owns nothing that it makes
+        let rename_in = [new_parent.0, name, renamed];
+        let rename = raw_request(fuse_opcode::FUSE_RENAME, parent.0, &rename_in);
+        dispatch(&se, by_owner(rename));
+        let no_flags = RenameFlags::empty();
+        let plain = Change::Rename(parent, new(), new_parent, to(), no_flags, None);
+        assert_eq!(changed(), plain);
+        assert_eq!(reply(&mut kernel), done);
+
+        // fuse_rename2_in has flags after the directory, the first of which is not to take
+        // the place of what has the name already
+        let no_replace = RenameFlags::from_bits_retain(1);
+        let rename2_in = [new_parent.0, pair(no_replace.bits(), 0), name, renamed];
+        let rename2 = raw_request(fuse_opcode::FUSE_RENAME2, parent.0, &rename2_in);
+        dispatch(&se, by_owner(rename2));
+        let flagged = Change::Rename(parent, new(), new_parent, to(), no_replace, None);
+        assert_eq!(changed(), flagged);
+        assert_eq!(reply(&mut kernel), done);
+
+        // fuse_link_in is the inode to link to, and the request is for the directory that
+        // the link is made in
+        let ino = INodeNo(21);
+        let link = raw_request(fuse_opcode::FUSE_LINK, new_parent.0, &[ino.0, name]);
+        dispatch(&se, link);
+        assert_eq!(changed(), Change::Link(ino, new_parent, new()));
+        let (error, entry_out) = reply(&mut kernel);
+        let answer = (ANSWER.ino, Generation(5), ATTR_TTL, ENTRY_TTL);
+        assert_eq!((error, entry(&entry_out)), (0, answer));
+
+        // What is not changed is answered with the error
+        let taken = u64::from_ne_bytes(*TAKEN);
+        let busy = (libc::EBUSY, vec![]);
+        let requests = [
+            raw_request(fuse_opcode::FUSE_UNLINK, parent.0, &[taken]),
+            raw_request(fuse_opcode::FUSE_RMDIR, parent.0, &[taken]),
+            raw_request(
+                fuse_opcode::FUSE_RENAME,
+                parent.0,
+                &[new_parent.0, name, taken],
+            ),
+            raw_request(fuse_opcode::FUSE_LINK, new_parent.0, &[ino.0, taken]),
+        ];
+        for request in requests {
+            dispatch(&se, request);
+            assert_eq!(reply(&mut kernel), busy);
+        }
+    }
+
+    /// A rename that leaves a whiteout behind makes an inode, so it is told who owns it:
+    /// whoever the request names
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rename_that_leaves_a_whiteout_is_given_its_owner() {
+        let (sender, changed) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Changer(sender));
+        let (parent, new_parent) = (INodeNo(7), INodeNo(9));
+        let (name, renamed) = (u64::from_ne_bytes(*NEW), u64::from_ne_bytes(*RENAMED));
+
+        let whiteout = RenameFlags::RENAME_WHITEOUT;
+        let rename2_in = [new_parent.0, pair(whiteout.bits(), 0), name, renamed];
+        let rename2 = raw_request(fuse_opcode::FUSE_RENAME2, parent.0, &rename2_in);
+        dispatch(&se, by_owner(rename2));
+        let (from, to) = (OsString::from("new.txt"), OsString::from("renamed"));
+        let rename = Change::Rename(parent, from, new_parent, to, whiteout, Some(OWNER));
+        assert_eq!(changed.recv_timeout(Duration::from_secs(10)), Ok(rename));
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+    }
+
+    /// A filesystem without the methods changes no names, as a `Filesystem` without them
+    /// changes none
+    #[test]
+    fn changing_names_is_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let mut answer = |opcode, arguments: &[u64]| {
+            dispatch(&se, raw_request(opcode, 1, arguments));
+            reply(&mut kernel)
+        };
+        let name = u64::from_ne_bytes(*NEW);
+        let not_implemented = (libc::ENOSYS, vec![]);
+
+        let unlink = answer(fuse_opcode::FUSE_UNLINK, &[name]);
+        assert_eq!(unlink, not_implemented);
+        let rmdir = answer(fuse_opcode::FUSE_RMDIR, &[name]);
+        assert_eq!(rmdir, not_implemented);
+        let rename = answer(fuse_opcode::FUSE_RENAME, &[1, name, name]);
+        assert_eq!(rename, not_implemented);
+        let rename2 = answer(fuse_opcode::FUSE_RENAME2, &[1, 0, name, name]);
+        assert_eq!(rename2, not_implemented);
+        // As link(2) fails where there are no hard links
+        let link = answer(fuse_opcode::FUSE_LINK, &[2, name]);
+        assert_eq!(link, (libc::EPERM, vec![]));
     }
 
     /// The kernel is answered with the bytes of what `read` responds with, which is dropped
