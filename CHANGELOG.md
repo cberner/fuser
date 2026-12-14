@@ -14,6 +14,8 @@ Breaking changes:
 * `LookupResponse::new()` of the experimental async API takes two TTLs instead of one, as
   `ReplyEntry::entry_with_ttls()` does: the first is for the attributes and the second for the
   entry. Pass the old TTL as both to keep the old behaviour
+* `LookupResponse` of the experimental async API is renamed `EntryResponse`, as the methods that
+  make an inode answer with it too
 
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
@@ -41,6 +43,10 @@ New features:
   kernel is answered from them whether it asked for the data or only for its length.
   `setxattr()` is given its flags as the new `XattrFlags`, and always the whole value: a write at
   a position within an attribute, which only macOS asks for, is answered `EINVAL`
+* Add `AsyncFilesystem::mknod()`, `mkdir()`, `symlink()` and `create()` to the experimental async
+  API, with the defaults of `Filesystem`. Each answers with the `EntryResponse` of what it made,
+  and `create()` with the `OpenResponse` of the open file as well. The permissions and the umask
+  are given as the new `Mode`, and `mknod()` is given the type of file to make as a `FileType`
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

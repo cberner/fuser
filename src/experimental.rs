@@ -8,6 +8,7 @@ use std::future::poll_fn;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::panic::resume_unwind;
+use std::path::Path;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
@@ -38,8 +39,11 @@ use crate::Generation;
 use crate::INodeNo;
 use crate::KernelConfig;
 use crate::LockOwner;
+use crate::Mode;
 use crate::OpenFlags;
+use crate::Owner;
 use crate::ReplyAttr;
+use crate::ReplyCreate;
 use crate::ReplyData;
 use crate::ReplyDirectory;
 use crate::ReplyEmpty;
@@ -50,6 +54,7 @@ use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
 use crate::XattrFlags;
+use crate::ll::reply::mode_from_kind_and_perm;
 
 pub type Result<T> = std::result::Result<T, Errno>;
 
@@ -180,16 +185,20 @@ impl DirEntListBuilder<'_> {
     }
 }
 
-/// Response from [`AsyncFilesystem::lookup`]
+/// A directory entry and the inode it leads to: the response from
+/// [`lookup`](AsyncFilesystem::lookup), which finds one, and from
+/// [`mknod`](AsyncFilesystem::mknod), [`mkdir`](AsyncFilesystem::mkdir),
+/// [`symlink`](AsyncFilesystem::symlink) and [`create`](AsyncFilesystem::create), which make
+/// one
 #[derive(Debug)]
-pub struct LookupResponse {
+pub struct EntryResponse {
     attr_ttl: Duration,
     entry_ttl: Duration,
     attr: FileAttr,
     generation: Generation,
 }
 
-impl LookupResponse {
+impl EntryResponse {
     /// `attr_ttl` is the time for which the attributes may be cached, before the kernel asks
     /// for them again with [`getattr`](AsyncFilesystem::getattr)
     /// `entry_ttl` is the time for which the kernel may take the name to lead to this inode,
@@ -379,6 +388,45 @@ fn block_on<O: Send>(runtime: &Runtime, future: impl Future<Output = O> + Send) 
     })
 }
 
+/// The permission bits of `mode`, without the type of file that a mode holds too
+fn permissions(mode: u32) -> Mode {
+    Mode::from_bits_truncate(mode as u16)
+}
+
+/// The type of file that `mode` is of, or `None` if it is of no type there is. A mode of no
+/// type at all is a regular file's, as it is for `mknod(2)`
+fn file_type(mode: u32) -> Option<FileType> {
+    // What is left of a mode without its permissions is its type
+    let kind = mode & !u32::from(Mode::all().bits());
+    if kind == 0 {
+        return Some(FileType::RegularFile);
+    }
+    let kinds = [
+        FileType::NamedPipe,
+        FileType::CharDevice,
+        FileType::BlockDevice,
+        FileType::Directory,
+        FileType::RegularFile,
+        FileType::Symlink,
+        FileType::Socket,
+    ];
+    let is_kind = |of: &FileType| mode_from_kind_and_perm(*of, 0) == kind;
+    kinds.into_iter().find(is_kind)
+}
+
+/// Answers a request with the entry that its method found or made
+fn reply_entry(reply: ReplyEntry, entry: Result<EntryResponse>) {
+    match entry {
+        Ok(EntryResponse {
+            attr_ttl,
+            entry_ttl,
+            attr,
+            generation,
+        }) => reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, generation),
+        Err(e) => reply.error(e),
+    }
+}
+
 /// Answers a request for the value of an extended attribute, or for the names of them all,
 /// which `data` is. The kernel asks for the length alone by a `size` of 0, and otherwise for
 /// no more than `size` bytes
@@ -480,15 +528,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         let name = name.to_os_string();
         let inner = self.inner.clone();
         self.spawn(async move {
-            match request.run(inner.lookup(&context, parent, &name)).await {
-                Ok(LookupResponse {
-                    attr_ttl,
-                    entry_ttl,
-                    attr,
-                    generation,
-                }) => reply.entry_with_ttls(&attr_ttl, &entry_ttl, &attr, generation),
-                Err(e) => reply.error(e),
-            }
+            let lookup = inner.lookup(&context, parent, &name);
+            reply_entry(reply, request.run(lookup).await);
         });
     }
 
@@ -525,6 +566,111 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         self.spawn(async move {
             match request.run(inner.readlink(&context, ino)).await {
                 Ok(target) => reply.data(target.as_os_str().as_bytes()),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let Some(kind) = file_type(mode) else {
+            return reply.error(Errno::EINVAL);
+        };
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let (mode, umask) = (permissions(mode), permissions(umask));
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let mknod = inner.mknod(&context, parent, &name, kind, mode, umask, rdev, owner);
+            reply_entry(reply, request.run(mknod).await);
+        });
+    }
+
+    fn mkdir(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let (mode, umask) = (permissions(mode), permissions(umask));
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let mkdir = inner.mkdir(&context, parent, &name, mode, umask, owner);
+            reply_entry(reply, request.run(mkdir).await);
+        });
+    }
+
+    fn symlink(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let link_name = link_name.to_os_string();
+        let target = target.to_path_buf();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let symlink = inner.symlink(&context, parent, &link_name, &target, owner);
+            reply_entry(reply, request.run(symlink).await);
+        });
+    }
+
+    fn create(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        kill_suid_gid: bool,
+        owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let (mode, umask) = (permissions(mode), permissions(umask));
+        let flags = OpenFlags(flags);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let create = inner.create(
+                &context,
+                parent,
+                &name,
+                mode,
+                umask,
+                flags,
+                kill_suid_gid,
+                owner,
+            );
+            match request.run(create).await {
+                Ok((entry, OpenResponse { file_handle, flags })) => reply.created_with_ttls(
+                    &entry.attr_ttl,
+                    &entry.entry_ttl,
+                    &entry.attr,
+                    entry.generation,
+                    file_handle,
+                    flags,
+                ),
                 Err(e) => reply.error(e),
             }
         });
@@ -818,7 +964,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-    ) -> impl Future<Output = Result<LookupResponse>> + Send {
+    ) -> impl Future<Output = Result<EntryResponse>> + Send {
         async move {
             warn!("[Not Implemented] lookup(parent: {parent:#x?}, name {name:?})");
             Err(Errno::ENOSYS)
@@ -828,7 +974,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Give back lookups of inodes.
     ///
     /// Each successful [`lookup`](Self::lookup) adds one to the kernel's count of lookups of
-    /// that inode, and the kernel may use the inode until it has given all of them back. Each
+    /// that inode, as does each entry that a method which makes one answers with, and the
+    /// kernel may use the inode until it has given all of them back. Each
     /// of `forgets` gives back [`nlookup`](Forget::nlookup) lookups of one inode. A filesystem
     /// that frees inodes subtracts that from its own count, and can free the inode once the
     /// count reaches zero. Subtract rather than free outright: a forget and a lookup of the
@@ -869,6 +1016,114 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     ) -> impl Future<Output = Result<PathBuf>> + Send {
         async move {
             warn!("[Not Implemented] readlink(ino: {ino:#x?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Make a file that is neither a directory nor a symbolic link: a regular file, a fifo,
+    /// a socket or a device, whichever `kind` says, and for a device the one that `rdev`
+    /// numbers. A request for a type of file that there is none of is answered `EINVAL`
+    /// without this being called.
+    ///
+    /// `mode` is the permissions of the file. The kernel has taken the caller's `umask` out
+    /// of it already, unless [`FUSE_DONT_MASK`](crate::InitFlags::FUSE_DONT_MASK) was
+    /// negotiated. `owner` is who the file is to belong to, which is not always the caller:
+    /// see [`Owner`]. The entry answered counts as a [`lookup`](Self::lookup) of the inode,
+    /// to be given back by a [`forget`](Self::forget).
+    ///
+    /// The default answers `ENOSYS`.
+    fn mknod(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        name: &OsStr,
+        kind: FileType,
+        mode: Mode,
+        umask: Mode,
+        rdev: u32,
+        _owner: Owner,
+    ) -> impl Future<Output = Result<EntryResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] mknod(parent: {parent:#x?}, name: {name:?}, kind: {kind:?}, \
+                mode: {mode:#o}, umask: {umask:#o}, rdev: {rdev})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Make a directory. `mode`, `umask` and `owner` are as for [`mknod`](Self::mknod), and
+    /// the entry answered counts as its does.
+    ///
+    /// The default answers `ENOSYS`.
+    fn mkdir(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: Mode,
+        umask: Mode,
+        _owner: Owner,
+    ) -> impl Future<Output = Result<EntryResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] mkdir(parent: {parent:#x?}, name: {name:?}, \
+                mode: {mode:#o}, umask: {umask:#o})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Make a symbolic link named `link_name` that leads to `target`, which is kept as it
+    /// is given and need not exist. `owner` is as for [`mknod`](Self::mknod), and the entry
+    /// answered counts as its does.
+    ///
+    /// The default answers `EPERM`, which is what `symlink(2)` fails with on a filesystem
+    /// that has no symbolic links.
+    fn symlink(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        _owner: Owner,
+    ) -> impl Future<Output = Result<EntryResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] symlink(parent: {parent:#x?}, link_name: {link_name:?}, \
+                target: {target:?})"
+            );
+            Err(Errno::EPERM)
+        }
+    }
+
+    /// Make a regular file and open it, in one step. The response is its entry, as from
+    /// [`mknod`](Self::mknod), and its open file, as from [`open`](Self::open), which is
+    /// released by a [`release`](Self::release) in time.
+    ///
+    /// `flags` are those of the `open(2)` that led here, and `kill_suid_gid` is as
+    /// [`Filesystem::create`] describes. `mode`, `umask` and `owner` are as for
+    /// [`mknod`](Self::mknod).
+    ///
+    /// The default answers `ENOSYS`, after which the kernel makes each file with
+    /// [`mknod`](Self::mknod) and then opens it with [`open`](Self::open), without asking
+    /// again.
+    fn create(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
+        kill_suid_gid: bool,
+        _owner: Owner,
+    ) -> impl Future<Output = Result<(EntryResponse, OpenResponse)>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] create(parent: {parent:#x?}, name: {name:?}, mode: {mode:#o}, \
+                umask: {umask:#o}, flags: {flags:#x?}, kill_suid_gid: {kill_suid_gid})"
+            );
             Err(Errno::ENOSYS)
         }
     }
@@ -1336,6 +1591,99 @@ mod tests {
         }
     }
 
+    /// What a `Maker` was asked to make
+    #[derive(Debug, PartialEq)]
+    enum Made {
+        Node(INodeNo, OsString, FileType, Mode, Mode, u32, Owner),
+        Dir(INodeNo, OsString, Mode, Mode, Owner),
+        Link(INodeNo, OsString, PathBuf, Owner),
+        File(INodeNo, OsString, Mode, Mode, OpenFlags, bool, Owner),
+    }
+
+    /// Two names, each with the NUL that ends it in a request: a `Maker` makes nothing by
+    /// the second
+    const NEW: &[u8; 8] = b"new.txt\0";
+    const TAKEN: &[u8; 8] = b"taken.x\0";
+
+    /// Sends on what it was asked to make, and answers that `ANSWER` was made
+    struct Maker(mpsc::Sender<Made>);
+
+    impl Maker {
+        fn made(&self, name: &OsStr, made: Made) -> Result<EntryResponse> {
+            self.0.send(made).unwrap();
+            if name.as_bytes() == &TAKEN[..7] {
+                return Err(Errno::EEXIST);
+            }
+            let generation = Generation(5);
+            Ok(EntryResponse::new(ATTR_TTL, ENTRY_TTL, ANSWER, generation))
+        }
+    }
+
+    impl AsyncFilesystem for Maker {
+        async fn mknod(
+            &self,
+            _: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            kind: FileType,
+            mode: Mode,
+            umask: Mode,
+            rdev: u32,
+            owner: Owner,
+        ) -> Result<EntryResponse> {
+            let name_made = name.to_os_string();
+            let node = Made::Node(parent, name_made, kind, mode, umask, rdev, owner);
+            self.made(name, node)
+        }
+
+        async fn mkdir(
+            &self,
+            _: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            mode: Mode,
+            umask: Mode,
+            owner: Owner,
+        ) -> Result<EntryResponse> {
+            let dir = Made::Dir(parent, name.to_os_string(), mode, umask, owner);
+            self.made(name, dir)
+        }
+
+        async fn symlink(
+            &self,
+            _: &RequestContext,
+            parent: INodeNo,
+            link_name: &OsStr,
+            target: &Path,
+            owner: Owner,
+        ) -> Result<EntryResponse> {
+            let link = Made::Link(
+                parent,
+                link_name.to_os_string(),
+                target.to_path_buf(),
+                owner,
+            );
+            self.made(link_name, link)
+        }
+
+        async fn create(
+            &self,
+            _: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            mode: Mode,
+            umask: Mode,
+            flags: OpenFlags,
+            kill_suid_gid: bool,
+            owner: Owner,
+        ) -> Result<(EntryResponse, OpenResponse)> {
+            let name_made = name.to_os_string();
+            let file = Made::File(parent, name_made, mode, umask, flags, kill_suid_gid, owner);
+            let open = OpenResponse::new(FILE_HANDLE, FopenFlags::FOPEN_DIRECT_IO);
+            Ok((self.made(name, file)?, open))
+        }
+    }
+
     /// The inode that a `Describer` has a link at
     const LINK: INodeNo = INodeNo(30);
     /// Where that link leads
@@ -1412,13 +1760,8 @@ mod tests {
     struct Finder;
 
     impl AsyncFilesystem for Finder {
-        async fn lookup(
-            &self,
-            _: &RequestContext,
-            _: INodeNo,
-            _: &OsStr,
-        ) -> Result<LookupResponse> {
-            Ok(LookupResponse::new(
+        async fn lookup(&self, _: &RequestContext, _: INodeNo, _: &OsStr) -> Result<EntryResponse> {
+            Ok(EntryResponse::new(
                 ATTR_TTL,
                 ENTRY_TTL,
                 ANSWER,
@@ -1550,6 +1893,19 @@ mod tests {
     /// The interrupt of the request `unique`, which is all that fuse_interrupt_in is
     fn interrupt_request(unique: u64) -> AlignedRequest {
         raw_request(fuse_opcode::FUSE_INTERRUPT, 0, &[unique])
+    }
+
+    /// Whom `by_owner` has a request come from, and so who owns what it makes
+    const OWNER: Owner = Owner {
+        uid: 1000,
+        gid: 100,
+    };
+
+    /// `request` as sent by `OWNER`, whose ids follow the inode in its header
+    fn by_owner(mut request: AlignedRequest) -> AlignedRequest {
+        request.0[24..28].copy_from_slice(&OWNER.uid.to_ne_bytes());
+        request.0[28..32].copy_from_slice(&OWNER.gid.to_ne_bytes());
+        request
     }
 
     /// Two 32-bit fields that share a word of a request's arguments
@@ -1713,17 +2069,25 @@ mod tests {
         (FileHandle(handle), FopenFlags::from_bits_retain(flags))
     }
 
-    /// How long the next reply, which is to a lookup that succeeded, lets the kernel cache
-    /// the attributes and the entry
-    fn cached_for(kernel: &mut UnixStream) -> (Duration, Duration) {
-        let (error, entry_out) = reply(kernel);
-        assert_eq!(error, 0);
+    /// The entry that a reply starts with: its inode and generation, and how long the kernel
+    /// may cache the attributes and the entry
+    fn entry(entry_out: &[u8]) -> (INodeNo, Generation, Duration, Duration) {
         // fuse_entry_out is the inode and its generation, then the seconds of the entry's
         // time and of the attributes', and then the nanoseconds of each
         let seconds = |at: usize| u64::from_ne_bytes(entry_out[at..at + 8].try_into().unwrap());
         let nanos = |at: usize| u32::from_ne_bytes(entry_out[at..at + 4].try_into().unwrap());
         let entry_ttl = Duration::new(seconds(16), nanos(32));
         let attr_ttl = Duration::new(seconds(24), nanos(36));
+        let generation = Generation(seconds(8));
+        (INodeNo(seconds(0)), generation, attr_ttl, entry_ttl)
+    }
+
+    /// How long the next reply, which is to a lookup that succeeded, lets the kernel cache
+    /// the attributes and the entry
+    fn cached_for(kernel: &mut UnixStream) -> (Duration, Duration) {
+        let (error, entry_out) = reply(kernel);
+        assert_eq!(error, 0);
+        let (_, _, attr_ttl, entry_ttl) = entry(&entry_out);
         (attr_ttl, entry_ttl)
     }
 
@@ -1859,6 +2223,136 @@ mod tests {
         let name = u64::from_ne_bytes(*b"name\0\0\0\0");
         dispatch(&se, raw_request(fuse_opcode::FUSE_LOOKUP, 1, &[name]));
         assert_eq!(cached_for(&mut kernel), (ATTR_TTL, ENTRY_TTL));
+    }
+
+    /// Each way to make an inode reaches its method with what the kernel sent, and the
+    /// kernel is answered with the entry of what was made, or with why it was not
+    #[test]
+    fn mknod_mkdir_symlink_and_create_reach_the_filesystem() {
+        let (sender, made) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Maker(sender));
+        let made = || made.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (parent, name) = (INodeNo(7), u64::from_ne_bytes(*NEW));
+        let new = || OsString::from("new.txt");
+        let answer = (ANSWER.ino, Generation(5), ATTR_TTL, ENTRY_TTL);
+        let mode = |bits| Mode::from_bits(bits).unwrap();
+
+        // fuse_mknod_in is the mode and the device, and then the umask. The mode is that of
+        // a fifo, S_IFIFO, with its permissions
+        let mknod_in = [pair(0o010_640, 0x0801), pair(0o027, 0), name];
+        let mknod = raw_request(fuse_opcode::FUSE_MKNOD, parent.0, &mknod_in);
+        dispatch(&se, by_owner(mknod));
+        let (fifo, rw_r) = (FileType::NamedPipe, mode(0o640));
+        assert_eq!(rw_r, Mode::S_IRUSR | Mode::S_IWUSR | Mode::S_IRGRP);
+        let node = Made::Node(parent, new(), fifo, rw_r, mode(0o027), 0x0801, OWNER);
+        assert_eq!(made(), node);
+        let (error, entry_out) = reply(&mut kernel);
+        assert_eq!((error, entry(&entry_out)), (0, answer));
+
+        // fuse_mkdir_in is the mode and the umask. The type of file that a mode can hold,
+        // here that of a directory, S_IFDIR, is none of its permissions
+        let mkdir_in = [pair(0o041_750, 0o022), name];
+        let mkdir = raw_request(fuse_opcode::FUSE_MKDIR, parent.0, &mkdir_in);
+        dispatch(&se, by_owner(mkdir));
+        let dir = Made::Dir(parent, new(), mode(0o1750), mode(0o022), OWNER);
+        assert_eq!(made(), dir);
+        let (error, entry_out) = reply(&mut kernel);
+        assert_eq!((error, entry(&entry_out)), (0, answer));
+
+        // A symlink is the name of the link and then where it leads
+        let symlink_in = [name, u64::from_ne_bytes(*b"to/here\0")];
+        let symlink = raw_request(fuse_opcode::FUSE_SYMLINK, parent.0, &symlink_in);
+        dispatch(&se, by_owner(symlink));
+        let link = Made::Link(parent, new(), PathBuf::from("to/here"), OWNER);
+        assert_eq!(made(), link);
+        let (error, entry_out) = reply(&mut kernel);
+        assert_eq!((error, entry(&entry_out)), (0, answer));
+
+        // fuse_create_in is the flags of open(2) and the mode, which is that of a regular
+        // file, S_IFREG, then the umask and the flags of the request, the first of which is
+        // to clear the suid and sgid bits
+        let flags = OpenFlags(libc::O_WRONLY | libc::O_EXCL);
+        let create_in = [pair(flags.0 as u32, 0o100_600), pair(0o002, 1), name];
+        let create = raw_request(fuse_opcode::FUSE_CREATE, parent.0, &create_in);
+        dispatch(&se, by_owner(create));
+        let (rw, umask) = (mode(0o600), mode(0o002));
+        let file = Made::File(parent, new(), rw, umask, flags, true, OWNER);
+        assert_eq!(made(), file);
+        let (error, created) = reply(&mut kernel);
+        assert_eq!((error, entry(&created)), (0, answer));
+        // The open file follows the entry: fuse_open_out is its handle and its flags
+        let open_out = &created[size_of::<fuse_abi::fuse_entry_out>()..];
+        let handle = FileHandle(u64::from_ne_bytes(open_out[0..8].try_into().unwrap()));
+        let open_flags = u32::from_ne_bytes(open_out[8..12].try_into().unwrap());
+        assert_eq!(handle, FILE_HANDLE);
+        assert_eq!(open_flags, FopenFlags::FOPEN_DIRECT_IO.bits());
+
+        // What is not made is answered with the error
+        let taken = u64::from_ne_bytes(*TAKEN);
+        let mkdir = raw_request(fuse_opcode::FUSE_MKDIR, parent.0, &[0, taken]);
+        dispatch(&se, mkdir);
+        assert_eq!(reply(&mut kernel), (libc::EEXIST, vec![]));
+        let create = raw_request(fuse_opcode::FUSE_CREATE, parent.0, &[0, 0, taken]);
+        dispatch(&se, create);
+        assert_eq!(reply(&mut kernel), (libc::EEXIST, vec![]));
+    }
+
+    /// `mknod` is told the type of file that the mode of the request is of, and is not asked
+    /// for one that there is none of
+    #[test]
+    fn mknod_is_given_the_type_of_file_to_make() {
+        let (sender, made) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Maker(sender));
+        // The type that `mknod` was given for a mode, or the error that the kernel was
+        // answered with if it was not asked
+        let mut asked_for = |mode: u32| {
+            let mknod_in = [pair(mode, 0), 0, u64::from_ne_bytes(*NEW)];
+            dispatch(&se, raw_request(fuse_opcode::FUSE_MKNOD, 1, &mknod_in));
+            let (error, _) = reply(&mut kernel);
+            match made.try_recv() {
+                Ok(Made::Node(_, _, kind, mode, ..)) => Ok((kind, mode.bits())),
+                _ => Err(error),
+            }
+        };
+
+        let kinds = [
+            (0o010_000, FileType::NamedPipe),
+            (0o020_000, FileType::CharDevice),
+            (0o040_000, FileType::Directory),
+            (0o060_000, FileType::BlockDevice),
+            (0o100_000, FileType::RegularFile),
+            (0o120_000, FileType::Symlink),
+            (0o140_000, FileType::Socket),
+            // As mknod(2) takes a mode of no type
+            (0, FileType::RegularFile),
+        ];
+        for (file_type, kind) in kinds {
+            assert_eq!(asked_for(file_type | 0o4755), Ok((kind, 0o4755)));
+        }
+        assert_eq!(asked_for(0o030_644), Err(libc::EINVAL));
+    }
+
+    /// A filesystem without the methods makes nothing, as a `Filesystem` without them makes
+    /// nothing
+    #[test]
+    fn making_an_inode_is_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let mut answer = |opcode, arguments: &[u64]| {
+            dispatch(&se, raw_request(opcode, 1, arguments));
+            reply(&mut kernel)
+        };
+        let name = u64::from_ne_bytes(*NEW);
+        let not_implemented = (libc::ENOSYS, vec![]);
+
+        let mknod = answer(fuse_opcode::FUSE_MKNOD, &[0, 0, name]);
+        assert_eq!(mknod, not_implemented);
+        let mkdir = answer(fuse_opcode::FUSE_MKDIR, &[0, name]);
+        assert_eq!(mkdir, not_implemented);
+        let create = answer(fuse_opcode::FUSE_CREATE, &[0, 0, name]);
+        assert_eq!(create, not_implemented);
+        // As symlink(2) fails where there are no symbolic links
+        let symlink = answer(fuse_opcode::FUSE_SYMLINK, &[name, name]);
+        assert_eq!(symlink, (libc::EPERM, vec![]));
     }
 
     /// The kernel is answered with the bytes of what `read` responds with, which is dropped
