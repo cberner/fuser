@@ -3,16 +3,23 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::future::poll_fn;
+use std::io;
+use std::panic::resume_unwind;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::thread;
 use std::time::Duration;
 
+use log::error;
 use parking_lot::Mutex;
+use tokio::runtime::Handle;
+use tokio::runtime::Runtime;
 use tokio::sync::Notify;
+use tokio::sync::RwLock;
 
 use crate::Errno;
 use crate::FileAttr;
@@ -23,6 +30,7 @@ use crate::FopenFlags;
 use crate::Forget;
 use crate::Generation;
 use crate::INodeNo;
+use crate::KernelConfig;
 use crate::LockOwner;
 use crate::OpenFlags;
 use crate::ReplyAttr;
@@ -261,13 +269,31 @@ impl Drop for InterruptibleRequest {
     }
 }
 
+/// Runs `future` in `runtime` and waits for it. Where this thread is in a runtime already, as
+/// when a session is created in async code, `Runtime::block_on` would panic, and another
+/// thread waits in its place: the error is that of starting it
+fn block_on<O: Send>(runtime: &Runtime, future: impl Future<Output = O> + Send) -> io::Result<O> {
+    if Handle::try_current().is_err() {
+        return Ok(runtime.block_on(future));
+    }
+    thread::scope(|scope| {
+        let waiting = thread::Builder::new()
+            .name("fuser-async".to_string())
+            .spawn_scoped(scope, || runtime.block_on(future))?;
+        Ok(waiting.join().unwrap_or_else(|panic| resume_unwind(panic)))
+    })
+}
+
 /// Adapter to allow running an [`AsyncFilesystem`] with tokio's runtime.
 #[derive(Debug)]
 pub struct TokioAdapter<T: AsyncFilesystem> {
     inner: Arc<T>,
-    runtime: tokio::runtime::Runtime,
+    runtime: Runtime,
     /// The requests whose methods are running, but for forgets and releases
     interruptible: Arc<Interruptible>,
+    /// Held for reading by each task that runs a method, and for writing by `destroy`, which
+    /// waits for them all that way
+    running: Arc<RwLock<()>>,
 }
 
 impl<T: AsyncFilesystem> TokioAdapter<T> {
@@ -279,7 +305,20 @@ impl<T: AsyncFilesystem> TokioAdapter<T> {
                 .build()
                 .unwrap(),
             interruptible: Arc::default(),
+            running: Arc::default(),
         }
+    }
+
+    /// Runs `method` in a task that `destroy` waits for
+    fn spawn(&self, method: impl Future<Output = ()> + Send + 'static) {
+        // Taken before the handler returns: `destroy` follows the handlers, but not the
+        // tasks they start. Never refused, as only `destroy` holds it for writing, and no
+        // handler runs once that is called
+        let running = self.running.clone().try_read_owned();
+        self.runtime.spawn(async move {
+            let _running = running;
+            method.await;
+        });
     }
 
     /// The context of `req`, which can be interrupted from now on: before its handler
@@ -299,6 +338,27 @@ impl<T: AsyncFilesystem> TokioAdapter<T> {
 }
 
 impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        block_on(&self.runtime, self.inner.init(config))?
+    }
+
+    fn destroy(&self) {
+        // The filesystem is unmounted, so that no process waits for the requests that still
+        // run: their methods are dropped, as when interrupted. No request is passed on once
+        // this is called, nor an interrupt
+        for interrupt in self.interruptible.lock().values() {
+            interrupt.interrupt();
+        }
+        let destroyed = block_on(&self.runtime, async {
+            // Once what is never dropped has completed
+            let _no_task = self.running.write().await;
+            self.inner.destroy().await;
+        });
+        if let Err(error) = destroyed {
+            error!("Failed to run destroy(): {error}");
+        }
+    }
+
     fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<()> {
         // One that is not found cannot be interrupted, was answered, or is yet to be recorded
         // by its handler: see `interruptible`
@@ -313,7 +373,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         let (context, request) = self.interruptible(req);
         let name = name.to_os_string();
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             match request.run(inner.lookup(&context, parent, &name)).await {
                 Ok(LookupResponse {
                     ttl,
@@ -327,7 +387,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             inner.forget(&[Forget::new(ino, nlookup)]).await;
         });
     }
@@ -336,7 +396,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         // The request's buffer is reused once this returns
         let forgets = nodes.to_vec();
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             inner.forget(&forgets).await;
         });
     }
@@ -344,7 +404,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             match request.run(inner.getattr(&context, ino, fh)).await {
                 Ok(GetAttrResponse { ttl, attr }) => reply.attr(&ttl, &attr),
                 Err(e) => reply.error(e),
@@ -362,7 +422,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     ) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let open = inner.open(&context, ino, flags, kill_suid_gid);
             match request.run(open).await {
                 Ok(OpenResponse { file_handle, flags }) => reply.opened(file_handle, flags),
@@ -382,7 +442,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         reply: ReplyEmpty,
     ) {
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             match inner.release(ino, fh, flags, lock_owner, flush).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
@@ -403,7 +463,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     ) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let mut buf = vec![];
             let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner, &mut buf);
             match request.run(read).await {
@@ -423,7 +483,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     ) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             let builder = DirEntListBuilder {
                 entries: &mut reply,
             };
@@ -438,7 +498,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             match request.run(inner.opendir(&context, ino, flags)).await {
                 Ok(OpenResponse { file_handle, flags }) => reply.opened(file_handle, flags),
                 Err(e) => reply.error(e),
@@ -455,7 +515,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         reply: ReplyEmpty,
     ) {
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
+        self.spawn(async move {
             match inner.releasedir(ino, fh, flags).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
@@ -483,6 +543,31 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait AsyncFilesystem: Send + Sync + 'static {
+    /// Initialize the filesystem, before any other method is called.
+    ///
+    /// `config` says what the kernel offers, and is where to ask for capabilities and to set
+    /// the limits of the connection. An error fails the mount, and is returned to whoever
+    /// was mounting it, as from [`Session::new`](crate::Session::new). There is no
+    /// [`RequestContext`], because the kernel names no caller for it.
+    ///
+    /// The default does nothing.
+    async fn init(&self, _config: &mut KernelConfig) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Clean up the filesystem, once it is unmounted or its session ends. Called exactly
+    /// once, when [`Filesystem::destroy`] is.
+    ///
+    /// No other method runs while it does or after it. Requests that are still running by
+    /// then have their methods dropped, as [interrupted requests](Self#interrupted-requests)
+    /// do, and what is never dropped is completed first: forgets, releases, and what runs
+    /// within [`RequestContext::uninterruptible`]. Tasks that the filesystem spawned itself
+    /// are its own to stop, for which this is the place. It must not access the mountpoint,
+    /// which is being unmounted.
+    ///
+    /// The default does nothing.
+    async fn destroy(&self) {}
+
     async fn lookup(
         &self,
         context: &RequestContext,
@@ -614,19 +699,24 @@ mod tests {
     use std::fs::File;
     use std::io::ErrorKind;
     use std::io::Read;
+    use std::io::Write;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::OnceLock;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
     use std::time::UNIX_EPOCH;
 
     use super::*;
+    use crate::Config;
     use crate::InitFlags;
+    use crate::Session;
     use crate::SessionACL;
     use crate::channel::Channel;
     use crate::dev_fuse::DevFuse;
     use crate::interrupt::InFlight;
+    use crate::ll::fuse_abi;
     use crate::ll::fuse_abi::fuse_opcode;
     use crate::request::RequestWithSender;
     use crate::session::FilesystemHolder;
@@ -803,6 +893,7 @@ mod tests {
     enum Event {
         Started,
         Dropped,
+        Destroyed,
     }
 
     /// The inode whose `getattr` waits until it is dropped, as that of the root does
@@ -909,6 +1000,11 @@ mod tests {
             Err(Errno::EIO)
         }
 
+        async fn destroy(&self) {
+            // Nobody listens once a test has ended
+            let _ = self.events.send(Event::Destroyed);
+        }
+
         async fn release(
             &self,
             _: INodeNo,
@@ -920,6 +1016,91 @@ mod tests {
             self.send(Event::Started);
             self.let_go.notified().await;
             Ok(())
+        }
+
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            _: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+            _: &mut Vec<u8>,
+        ) -> Result<()> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn readdir(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            _: DirEntListBuilder<'_>,
+        ) -> Result<()> {
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// What the kernel offers a filesystem in `handshake`
+    const OFFERED: InitFlags = InitFlags::FUSE_ASYNC_READ.union(InitFlags::FUSE_POSIX_LOCKS);
+
+    /// Asks for POSIX locks when it is initialized, unless that is to fail, and sends on what
+    /// the kernel offered it when it is destroyed
+    struct LockAsker {
+        init_fails: bool,
+        /// Kept by `init`
+        offered: OnceLock<InitFlags>,
+        destroyed: mpsc::Sender<Option<InitFlags>>,
+    }
+
+    impl LockAsker {
+        fn new(init_fails: bool) -> (Self, mpsc::Receiver<Option<InitFlags>>) {
+            let (destroyed, received) = mpsc::channel();
+            let asker = Self {
+                init_fails,
+                offered: OnceLock::new(),
+                destroyed,
+            };
+            (asker, received)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncFilesystem for LockAsker {
+        async fn init(&self, config: &mut KernelConfig) -> io::Result<()> {
+            if self.init_fails {
+                return Err(io::Error::from_raw_os_error(libc::EACCES));
+            }
+            self.offered.set(config.capabilities()).unwrap();
+            config
+                .add_capabilities(InitFlags::FUSE_POSIX_LOCKS)
+                .map_err(|_| io::Error::from_raw_os_error(libc::ENOTSUP))
+        }
+
+        async fn destroy(&self) {
+            // Nobody listens once a test has ended
+            let _ = self.destroyed.send(self.offered.get().copied());
+        }
+
+        async fn lookup(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: &OsStr,
+        ) -> Result<LookupResponse> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<GetAttrResponse> {
+            Err(Errno::ENOSYS)
         }
 
         async fn read(
@@ -989,13 +1170,45 @@ mod tests {
         u64::from_ne_bytes(bytes.try_into().unwrap())
     }
 
-    /// An event loop that serves `fs`, and the kernel's end of its connection
-    fn event_loop<T: AsyncFilesystem>(fs: T) -> (SessionEventLoop<TokioAdapter<T>>, UnixStream) {
+    /// A connection to the kernel, and the kernel's end of it
+    fn connection() -> (Channel, UnixStream) {
         let (kernel, device) = UnixStream::pair().unwrap();
         kernel
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
+        (ch, kernel)
+    }
+
+    /// A session that serves `fs`, if the kernel's FUSE_INIT led to one, and the kernel's end
+    /// of its connection, where FUSE_INIT is answered
+    fn handshake<T: AsyncFilesystem>(fs: T) -> (io::Result<Session<TokioAdapter<T>>>, UnixStream) {
+        let (ch, mut kernel) = connection();
+        // fuse_init_in is the kernel's version, then its readahead and what it offers
+        let version = pair(
+            fuse_abi::FUSE_KERNEL_VERSION,
+            fuse_abi::FUSE_KERNEL_MINOR_VERSION,
+        );
+        let offer = pair(0, OFFERED.bits() as u32);
+        let init = raw_request(fuse_opcode::FUSE_INIT, 0, &[version, offer]);
+        kernel.write_all(&init.0[..56]).unwrap();
+        let adapter = TokioAdapter::new(fs);
+        let session = Session::from_channel(adapter, ch, SessionACL::All, Config::default());
+        (session, kernel)
+    }
+
+    /// The capabilities in the next reply, which is to a FUSE_INIT that succeeded
+    fn negotiated(kernel: &mut UnixStream) -> InitFlags {
+        let (error, init_out) = reply(kernel);
+        assert_eq!(error, 0);
+        // fuse_init_out is the version, the readahead, and then the capabilities
+        let flags = u32::from_ne_bytes(init_out[12..16].try_into().unwrap());
+        InitFlags::from_bits_retain(flags.into())
+    }
+
+    /// An event loop that serves `fs`, and the kernel's end of its connection
+    fn event_loop<T: AsyncFilesystem>(fs: T) -> (SessionEventLoop<TokioAdapter<T>>, UnixStream) {
+        let (ch, kernel) = connection();
         let se = SessionEventLoop {
             thread_name: "test".to_string(),
             in_flight: Arc::new(InFlight::new([ch.sender()])),
@@ -1248,15 +1461,137 @@ mod tests {
         assert_eq!(reply(&mut kernel), (0, vec![]));
     }
 
+    /// `init` is given what the kernel offers, and what it asks for is what the kernel is
+    /// answered. What it keeps is there for the methods that follow
+    #[test]
+    fn init_negotiates_the_connection() {
+        let (fs, destroyed) = LockAsker::new(false);
+        let (session, mut kernel) = handshake(fs);
+        let session = session.unwrap();
+        // Not asked for by default
+        assert!(negotiated(&mut kernel).contains(InitFlags::FUSE_POSIX_LOCKS));
+        drop(session);
+        let offered = destroyed.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(offered, Some(OFFERED));
+    }
+
+    /// The error of an `init` that fails is the one that whoever mounts the filesystem gets
+    #[test]
+    fn an_error_of_init_fails_the_mount() {
+        let (fs, _destroyed) = LockAsker::new(true);
+        let (session, mut kernel) = handshake(fs);
+        let error = session.err().expect("init failed");
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(reply(&mut kernel), (libc::EACCES, vec![]));
+    }
+
+    /// A session may be created, and may end, on a thread that is running async code of its
+    /// own, where tokio lets no thread wait for a future
+    #[test]
+    fn init_and_destroy_run_in_async_code() {
+        let (fs, destroyed) = LockAsker::new(false);
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (session, mut kernel) = outer.block_on(async { handshake(fs) });
+        let session = session.unwrap();
+        assert!(negotiated(&mut kernel).contains(InitFlags::FUSE_POSIX_LOCKS));
+        outer.block_on(async { session.filesystem.destroy() });
+        let offered = destroyed.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(offered, Some(OFFERED));
+    }
+
+    /// When the filesystem is destroyed, nothing waits for a request that still runs: its
+    /// method is dropped where it waits
+    #[test]
+    fn destroy_drops_the_requests_that_still_run() {
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(fs);
+        let event = || events.recv_timeout(Duration::from_secs(10));
+
+        dispatch(&se, getattr_request(WAITS));
+        assert_eq!(event(), Ok(Event::Started));
+        // As when the session ends
+        let filesystem = se.filesystem.clone();
+        let destroying = thread::spawn(move || filesystem.destroy());
+        let dropped = event();
+        // Should the method not have been dropped, so that the test fails rather than hangs
+        let_go.notify_one();
+        let destroyed = event();
+        destroying.join().unwrap();
+
+        assert_eq!(dropped, Ok(Event::Dropped));
+        assert_eq!(destroyed, Ok(Event::Destroyed));
+        assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
+    }
+
+    /// Destroys a `Waiter` while the method of `request` waits where it is not dropped, and
+    /// returns the reply to it: the filesystem is destroyed only once the method was let go
+    fn reply_before_destroy(request: AlignedRequest) -> (i32, Vec<u8>) {
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(fs);
+        let event = || events.recv_timeout(Duration::from_secs(10));
+
+        dispatch(&se, request);
+        assert_eq!(event(), Ok(Event::Started));
+        // As when the session ends
+        let filesystem = se.filesystem.clone();
+        let destroying = thread::spawn(move || filesystem.destroy());
+        let waited_for = events.recv_timeout(Duration::from_millis(200));
+        let_go.notify_one();
+        let destroyed = event();
+        destroying.join().unwrap();
+
+        assert_eq!(waited_for, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(destroyed, Ok(Event::Destroyed));
+        reply(&mut kernel)
+    }
+
+    /// A release is completed before the filesystem is destroyed
+    #[test]
+    fn destroy_waits_for_a_release() {
+        let release = raw_request(fuse_opcode::FUSE_RELEASE, 5, &[0, 0, 0]);
+        assert_eq!(reply_before_destroy(release), (0, vec![]));
+    }
+
+    /// What is uninterruptible is completed before the filesystem is destroyed, and a method
+    /// that returns after it answers the request itself
+    #[test]
+    fn destroy_waits_for_what_is_uninterruptible() {
+        let (error, attr_out) = reply_before_destroy(getattr_request(ANSWERS));
+        assert_eq!(error, 0);
+        // fuse_attr_out is how long the attributes are valid, then the attributes, inode first
+        assert_eq!(attr_out[16..24], ANSWERS.0.to_ne_bytes());
+    }
+
+    /// A filesystem that is mounted is initialized with what the kernel offers, and
+    /// destroyed when it is unmounted
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mounted_filesystem_is_initialized_and_destroyed() {
+        use std::mem::ManuallyDrop;
+
+        let (fs, destroyed) = LockAsker::new(false);
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let bg = Session::new(TokioAdapter::new(fs), tmp.path(), &Config::default())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        let offered = destroyed.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(offered.unwrap().contains(InitFlags::FUSE_POSIX_LOCKS));
+    }
+
     /// A thread that waits for a request of a mounted filesystem is signalled: the kernel
     /// interrupts the request, and the thread's system call fails with `EINTR`
     #[cfg(target_os = "linux")]
     #[test]
     fn a_signal_interrupts_a_request_of_a_mounted_filesystem() {
         use std::mem::ManuallyDrop;
-
-        use crate::Config;
-        use crate::Session;
 
         extern "C" fn on_signal(_: libc::c_int) {}
 
