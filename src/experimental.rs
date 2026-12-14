@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::thread;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use log::error;
 use log::warn;
@@ -28,6 +29,7 @@ use tokio::sync::Notify;
 use tokio::sync::RwLock;
 
 use crate::AccessFlags;
+use crate::BsdFileFlags;
 use crate::Errno;
 use crate::FileAttr;
 use crate::FileHandle;
@@ -54,6 +56,7 @@ use crate::ReplyStatfs;
 use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
+use crate::TimeOrNow;
 use crate::XattrFlags;
 use crate::ll::reply::mode_from_kind_and_perm;
 
@@ -221,17 +224,48 @@ impl EntryResponse {
     }
 }
 
-/// Response from [`AsyncFilesystem::lookup`]
+/// The attributes of a file: the response from [`AsyncFilesystem::getattr`], which reads
+/// them, and from [`AsyncFilesystem::setattr`], which changes them
 #[derive(Debug)]
-pub struct GetAttrResponse {
+pub struct AttrResponse {
     ttl: Duration,
     attr: FileAttr,
 }
 
-impl GetAttrResponse {
+impl AttrResponse {
     pub fn new(ttl: Duration, attr: FileAttr) -> Self {
         Self { ttl, attr }
     }
+}
+
+/// What a [`setattr`](AsyncFilesystem::setattr) is to change of a file's attributes: each
+/// one that is set here, and no other
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SetAttr {
+    /// The permissions, as `chmod(2)` changes them
+    pub mode: Option<Mode>,
+    /// The owning user, as `chown(2)` changes it
+    pub uid: Option<u32>,
+    /// The owning group, as `chown(2)` changes it
+    pub gid: Option<u32>,
+    /// The size, as `truncate(2)` changes it: what the file holds beyond it is cut off, and
+    /// what it gains reads as zeros
+    pub size: Option<u64>,
+    /// The time of the last access, as `utimensat(2)` changes it
+    pub atime: Option<TimeOrNow>,
+    /// The time of the last modification, as `utimensat(2)` changes it
+    pub mtime: Option<TimeOrNow>,
+    /// The time of the last change of the inode. The kernel sets it only where it keeps the
+    /// times of a file itself, as with the `FUSE_WRITEBACK_CACHE` capability of Linux
+    pub ctime: Option<SystemTime>,
+    /// The time of creation (macOS only)
+    pub crtime: Option<SystemTime>,
+    /// The time of the last change of the attributes (macOS only)
+    pub chgtime: Option<SystemTime>,
+    /// The time of the last backup (macOS only)
+    pub bkuptime: Option<SystemTime>,
+    /// The flags of `chflags(2)` (macOS only)
+    pub flags: Option<BsdFileFlags>,
 }
 
 /// Response from [`AsyncFilesystem::open`] and [`AsyncFilesystem::opendir`]
@@ -555,7 +589,50 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         let inner = self.inner.clone();
         self.spawn(async move {
             match request.run(inner.getattr(&context, ino, fh)).await {
-                Ok(GetAttrResponse { ttl, attr }) => reply.attr(&ttl, &attr),
+                Ok(AttrResponse { ttl, attr }) => reply.attr(&ttl, &attr),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn setattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
+        fh: Option<FileHandle>,
+        crtime: Option<SystemTime>,
+        chgtime: Option<SystemTime>,
+        bkuptime: Option<SystemTime>,
+        flags: Option<BsdFileFlags>,
+        kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let changes = SetAttr {
+            mode: mode.map(permissions),
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+            ctime,
+            crtime,
+            chgtime,
+            bkuptime,
+            flags,
+        };
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let setattr = inner.setattr(&context, ino, changes, fh, kill_suid_gid);
+            match request.run(setattr).await {
+                Ok(AttrResponse { ttl, attr }) => reply.attr(&ttl, &attr),
                 Err(e) => reply.error(e),
             }
         });
@@ -963,7 +1040,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 /// runs on the threads of a runtime:
 ///
 /// ```
-/// # use fuser::experimental::{AsyncFilesystem, GetAttrResponse, RequestContext, Result};
+/// # use fuser::experimental::{AsyncFilesystem, AttrResponse, RequestContext, Result};
 /// # use fuser::{Errno, FileHandle, INodeNo};
 /// struct Empty;
 ///
@@ -973,7 +1050,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 ///         _context: &RequestContext,
 ///         _ino: INodeNo,
 ///         _file_handle: Option<FileHandle>,
-///     ) -> Result<GetAttrResponse> {
+///     ) -> Result<AttrResponse> {
 ///         Err(Errno::ENOENT)
 ///     }
 /// }
@@ -1065,9 +1142,36 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         _context: &RequestContext,
         ino: INodeNo,
         file_handle: Option<FileHandle>,
-    ) -> impl Future<Output = Result<GetAttrResponse>> + Send {
+    ) -> impl Future<Output = Result<AttrResponse>> + Send {
         async move {
             warn!("[Not Implemented] getattr(ino: {ino:#x?}, fh: {file_handle:#x?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Change attributes of a file, and respond with all of its attributes as they then
+    /// are, as [`getattr`](Self::getattr) does.
+    ///
+    /// `changes` has a value for each attribute to change, and for no other: see
+    /// [`SetAttr`]. `file_handle` is the open file that the change was asked of, where the
+    /// kernel names one, as it does for `ftruncate(2)`. `kill_suid_gid` asks for the suid
+    /// and sgid bits of the file to be cleared as well, as [`Filesystem::setattr`]
+    /// describes.
+    ///
+    /// The default answers `ENOSYS`.
+    fn setattr(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        changes: SetAttr,
+        file_handle: Option<FileHandle>,
+        kill_suid_gid: bool,
+    ) -> impl Future<Output = Result<AttrResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] setattr(ino: {ino:#x?}, changes: {changes:?}, \
+                fh: {file_handle:?}, kill_suid_gid: {kill_suid_gid})"
+            );
             Err(Errno::ENOSYS)
         }
     }
@@ -1531,6 +1635,7 @@ mod tests {
     use crate::channel::Channel;
     use crate::dev_fuse::DevFuse;
     use crate::interrupt::InFlight;
+    use crate::ll::flags::fattr_flags::FattrFlags;
     use crate::ll::fuse_abi;
     use crate::ll::fuse_abi::fuse_opcode;
     use crate::reply::Reply;
@@ -1701,7 +1806,7 @@ mod tests {
             context: &RequestContext,
             ino: INodeNo,
             _: Option<FileHandle>,
-        ) -> Result<GetAttrResponse> {
+        ) -> Result<AttrResponse> {
             let caller = self.caller.load(Ordering::SeqCst);
             if ino == INodeNo::ROOT && context.process_id() != caller {
                 return Err(Errno::EIO);
@@ -1714,7 +1819,7 @@ mod tests {
                     })
                     .await;
                 if ino == ANSWERS {
-                    return Ok(GetAttrResponse::new(Duration::ZERO, ANSWER));
+                    return Ok(AttrResponse::new(Duration::ZERO, ANSWER));
                 }
             } else {
                 self.send(Event::Started);
@@ -1740,6 +1845,30 @@ mod tests {
             self.send(Event::Started);
             self.let_go.notified().await;
             Ok(())
+        }
+    }
+
+    /// The inode whose attributes a `Setter` does not change
+    const READ_ONLY: INodeNo = INodeNo(50);
+
+    /// Sends on what each `setattr` was called with, and answers with `ANSWER`
+    struct Setter(mpsc::Sender<(INodeNo, SetAttr, Option<FileHandle>, bool)>);
+
+    impl AsyncFilesystem for Setter {
+        async fn setattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            changes: SetAttr,
+            file_handle: Option<FileHandle>,
+            kill_suid_gid: bool,
+        ) -> Result<AttrResponse> {
+            let asked = (ino, changes, file_handle, kill_suid_gid);
+            self.0.send(asked).unwrap();
+            if ino == READ_ONLY {
+                return Err(Errno::EROFS);
+            }
+            Ok(AttrResponse::new(ATTR_TTL, ANSWER))
         }
     }
 
@@ -2083,7 +2212,7 @@ mod tests {
     }
 
     #[repr(C, align(8))]
-    struct AlignedRequest([u8; 80]);
+    struct AlignedRequest([u8; 168]);
 
     impl AlignedRequest {
         fn unique(&self) -> u64 {
@@ -2096,7 +2225,7 @@ mod tests {
         // Even, as the kernel numbers requests
         static UNIQUE: AtomicU64 = AtomicU64::new(2);
         let len = 40 + 8 * words.len();
-        let mut data = AlignedRequest([0; 80]);
+        let mut data = AlignedRequest([0; 168]);
         data.0[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
         data.0[4..8].copy_from_slice(&(opcode as u32).to_ne_bytes());
         data.0[8..16].copy_from_slice(&UNIQUE.fetch_add(2, Ordering::Relaxed).to_ne_bytes());
@@ -2110,6 +2239,31 @@ mod tests {
     /// A `getattr` of `ino`: fuse_getattr_in is flags and a handle, neither of them set
     fn getattr_request(ino: INodeNo) -> AlignedRequest {
         raw_request(fuse_opcode::FUSE_GETATTR, ino.0, &[0, 0])
+    }
+
+    /// A setattr of `ino` in which only the fields that `valid` names count, though each
+    /// has a value. fuse_setattr_in is which are valid, a handle, a size and a lock owner,
+    /// the seconds of three times and then their nanoseconds, a mode, a user and a group,
+    /// to which macOS adds three more times and flags
+    fn setattr_request(ino: INodeNo, valid: FattrFlags) -> AlignedRequest {
+        let mut words = vec![
+            pair(valid.bits(), 0),
+            FILE_HANDLE.0,
+            4096,
+            0,
+            5,
+            6,
+            7,
+            pair(50, 60),
+            // The mode is that of a regular file, S_IFREG, with its permissions
+            pair(70, 0o100_640),
+            pair(0, 1000),
+            pair(100, 0),
+        ];
+        if cfg!(target_os = "macos") {
+            words.extend([0; 5]);
+        }
+        raw_request(fuse_opcode::FUSE_SETATTR, ino.0, &words)
     }
 
     /// The interrupt of the request `unique`, which is all that fuse_interrupt_in is
@@ -2434,6 +2588,8 @@ mod tests {
         let access_in = [pair(libc::R_OK as u32, 0)];
         let access = raw_request(fuse_opcode::FUSE_ACCESS, 2, &access_in);
         assert_eq!(answer(access), not_implemented);
+        let setattr = setattr_request(INodeNo(2), FattrFlags::FATTR_SIZE);
+        assert_eq!(answer(setattr), not_implemented);
     }
 
     /// The attributes of a lookup are cached for one time and its entry for another
@@ -2445,6 +2601,79 @@ mod tests {
         let name = u64::from_ne_bytes(*b"name\0\0\0\0");
         dispatch(&se, raw_request(fuse_opcode::FUSE_LOOKUP, 1, &[name]));
         assert_eq!(cached_for(&mut kernel), (ATTR_TTL, ENTRY_TTL));
+    }
+
+    /// A setattr reaches the filesystem with the changes that the kernel marked as ones to
+    /// make, and no others, and the kernel is answered with the attributes that the file
+    /// then has, or with why they were not changed
+    #[test]
+    fn setattr_is_given_the_changes_to_make() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Setter(sender));
+        let ino = INodeNo(6);
+        let mut asked = |ino: INodeNo, valid: FattrFlags| {
+            dispatch(&se, setattr_request(ino, valid));
+            let asked = asked.recv_timeout(Duration::from_secs(10)).unwrap();
+            (asked, reply(&mut kernel))
+        };
+        let at = |seconds, nanos| UNIX_EPOCH + Duration::new(seconds, nanos);
+
+        // Everything that every kernel can ask to change, of an open file
+        let all = FattrFlags::FATTR_MODE
+            | FattrFlags::FATTR_UID
+            | FattrFlags::FATTR_GID
+            | FattrFlags::FATTR_SIZE
+            | FattrFlags::FATTR_ATIME
+            | FattrFlags::FATTR_MTIME
+            | FattrFlags::FATTR_CTIME
+            | FattrFlags::FATTR_FH
+            | FattrFlags::FATTR_KILL_SUIDGID;
+        let changes = SetAttr {
+            mode: Some(Mode::S_IRUSR | Mode::S_IWUSR | Mode::S_IRGRP),
+            uid: Some(1000),
+            gid: Some(100),
+            size: Some(4096),
+            atime: Some(TimeOrNow::SpecificTime(at(5, 50))),
+            mtime: Some(TimeOrNow::SpecificTime(at(6, 60))),
+            ctime: Some(at(7, 70)),
+            ..SetAttr::default()
+        };
+        let (given, (error, attr_out)) = asked(ino, all);
+        assert_eq!(given, (ino, changes, Some(FILE_HANDLE), true));
+        // fuse_attr_out is how long the attributes are valid, in seconds and then
+        // nanoseconds, and after padding the attributes, inode first
+        assert_eq!(error, 0);
+        let seconds = u64::from_ne_bytes(attr_out[0..8].try_into().unwrap());
+        let nanos = u32::from_ne_bytes(attr_out[8..12].try_into().unwrap());
+        assert_eq!(Duration::new(seconds, nanos), ATTR_TTL);
+        assert_eq!(attr_out[16..24], ANSWER.ino.0.to_ne_bytes());
+
+        // A time to be set to the present has no value
+        let now = FattrFlags::FATTR_ATIME
+            | FattrFlags::FATTR_ATIME_NOW
+            | FattrFlags::FATTR_MTIME
+            | FattrFlags::FATTR_MTIME_NOW;
+        let changes = SetAttr {
+            atime: Some(TimeOrNow::Now),
+            mtime: Some(TimeOrNow::Now),
+            ..SetAttr::default()
+        };
+        let (given, _) = asked(ino, now);
+        assert_eq!(given, (ino, changes, None, false));
+
+        // What the kernel did not mark is not a change, whatever its field holds
+        let changes = SetAttr {
+            size: Some(4096),
+            ..SetAttr::default()
+        };
+        let (given, _) = asked(ino, FattrFlags::FATTR_SIZE);
+        assert_eq!(given, (ino, changes, None, false));
+        let (given, _) = asked(ino, FattrFlags::empty());
+        assert_eq!(given, (ino, SetAttr::default(), None, false));
+
+        // What is not changed is answered with the error
+        let (_, answer) = asked(READ_ONLY, FattrFlags::FATTR_MODE);
+        assert_eq!(answer, (libc::EROFS, vec![]));
     }
 
     /// Each way to make an inode reaches its method with what the kernel sent, and the

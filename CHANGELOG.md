@@ -16,6 +16,8 @@ Breaking changes:
   entry. Pass the old TTL as both to keep the old behaviour
 * `LookupResponse` of the experimental async API is renamed `EntryResponse`, as the methods that
   make an inode answer with it too
+* `GetAttrResponse` of the experimental async API is renamed `AttrResponse`, as `setattr()`
+  answers with it too
 
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
@@ -50,6 +52,9 @@ New features:
 * Add `AsyncFilesystem::unlink()`, `rmdir()`, `rename()` and `link()` to the experimental async
   API, with the defaults of `Filesystem`. `rename()` is given the flags of both kinds of rename
   request, and `link()` answers with the `EntryResponse` of the link
+* Add `AsyncFilesystem::setattr()` to the experimental async API, with the default of
+  `Filesystem`. The attributes to change are the fields of a `SetAttr` that are set, and it
+  answers with the `AttrResponse` of the file
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
