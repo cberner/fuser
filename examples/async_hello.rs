@@ -15,9 +15,9 @@ use fuser::MountOption;
 use fuser::OpenFlags;
 use fuser::experimental;
 use fuser::experimental::AsyncFilesystem;
+use fuser::experimental::AttrResponse;
 use fuser::experimental::DirEntListBuilder;
 use fuser::experimental::EntryResponse;
-use fuser::experimental::GetAttrResponse;
 use fuser::experimental::ReadResponse;
 use fuser::experimental::RequestContext;
 use fuser::experimental::TokioAdapter;
@@ -97,10 +97,10 @@ impl AsyncFilesystem for HelloFS {
         _context: &RequestContext,
         ino: INodeNo,
         _file_handle: Option<FileHandle>,
-    ) -> experimental::Result<GetAttrResponse> {
+    ) -> experimental::Result<AttrResponse> {
         match ino.0 {
-            1 => Ok(GetAttrResponse::new(TTL, HELLO_DIR_ATTR)),
-            2 => Ok(GetAttrResponse::new(TTL, HELLO_TXT_ATTR)),
+            1 => Ok(AttrResponse::new(TTL, HELLO_DIR_ATTR)),
+            2 => Ok(AttrResponse::new(TTL, HELLO_TXT_ATTR)),
             _ => Err(Errno::ENOENT),
         }
     }
