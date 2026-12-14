@@ -83,6 +83,7 @@ impl AsyncFilesystem for HelloFS {
         if parent == INodeNo::ROOT && name.to_str() == Some("hello.txt") {
             Ok(LookupResponse::new(
                 TTL,
+                TTL,
                 HELLO_TXT_ATTR,
                 fuser::Generation(0),
             ))
