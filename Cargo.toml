@@ -36,7 +36,7 @@ ref-cast = "1.0.27"
 serde = { version = "1.0.229", features = ["std", "derive"], optional = true }
 smallvec = "1.16.6"
 async-trait = { version = "0.1.92", optional = true }
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread"], optional = true }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync"], optional = true }
 zerocopy = { version = "0.8.64", features = ["derive"] }
 nix = { version = "0.32.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
 

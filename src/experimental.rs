@@ -1,8 +1,18 @@
 #![allow(missing_docs, missing_debug_implementations)]
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 use crate::Errno;
 use crate::FileAttr;
@@ -26,12 +36,38 @@ use crate::RequestId;
 
 pub type Result<T> = std::result::Result<T, Errno>;
 
+/// Whether a request was interrupted, as its [`RequestContext`] and the adapter running it share
+#[derive(Debug, Default)]
+struct Interrupt {
+    interrupted: AtomicBool,
+    /// Wakes what waits for it to be
+    notify: Notify,
+    /// How many futures of [`RequestContext::uninterruptible`] are running
+    uninterruptible: AtomicUsize,
+}
+
+impl Interrupt {
+    fn interrupt(&self) {
+        self.interrupted.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    async fn interrupted(&self) {
+        // Created before the check, so that it is woken by an interrupt that comes after it
+        let notified = self.notify.notified();
+        if !self.interrupted.load(Ordering::SeqCst) {
+            notified.await;
+        }
+    }
+}
+
 /// Standard request context for all filesystem operations
 pub struct RequestContext {
     uid: Option<u32>,
     gid: Option<u32>,
     pid: u32,
     request_id: RequestId,
+    interrupt: Arc<Interrupt>,
 }
 
 impl RequestContext {
@@ -41,6 +77,7 @@ impl RequestContext {
             gid,
             pid,
             request_id,
+            interrupt: Arc::default(),
         }
     }
 
@@ -64,6 +101,28 @@ impl RequestContext {
     /// The unique ID of the request
     pub fn request_id(&self) -> RequestId {
         self.request_id
+    }
+
+    /// Runs `future`, during which the method is not dropped, even if the request is
+    /// interrupted.
+    ///
+    /// For what must not be left half done, such as a change made in several steps. An
+    /// interrupt that comes meanwhile is not lost: the method is dropped where it next waits
+    /// once `future` has completed, unless it returns first, when the request is answered as
+    /// it would have been. The process waiting for the request cannot be killed while `future`
+    /// runs, so it is best kept short.
+    pub async fn uninterruptible<F: Future>(&self, future: F) -> F::Output {
+        struct Running<'a>(&'a AtomicUsize);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let running = &self.interrupt.uninterruptible;
+        running.fetch_add(1, Ordering::Relaxed);
+        // Kept until after the await: dropped once `future` has completed, or with it
+        let _running = Running(running);
+        future.await
     }
 }
 
@@ -161,11 +220,54 @@ impl OpenResponse {
     }
 }
 
+/// The requests that can be interrupted, with what tells each that it was
+type Interruptible = Mutex<HashMap<RequestId, Arc<Interrupt>>>;
+
+/// A request that can be interrupted, until this is dropped
+struct InterruptibleRequest {
+    interruptible: Arc<Interruptible>,
+    request_id: RequestId,
+    interrupt: Arc<Interrupt>,
+}
+
+impl InterruptibleRequest {
+    /// Runs `method` until it returns, or until the request is interrupted and nothing of
+    /// `method` is uninterruptible, when it is dropped and `EINTR` returned in its place. The
+    /// request cannot be interrupted afterwards
+    async fn run<O>(self, method: impl Future<Output = Result<O>>) -> Result<O> {
+        let mut method = pin!(method);
+        let mut interrupted = pin!(self.interrupt.interrupted());
+        let mut was_interrupted = false;
+        poll_fn(|cx| {
+            if let Poll::Ready(output) = method.as_mut().poll(cx) {
+                return Poll::Ready(output);
+            }
+            was_interrupted = was_interrupted || interrupted.as_mut().poll(cx).is_ready();
+            // Only `method`, polled just now, changes how much of it is uninterruptible
+            let uninterruptible = self.interrupt.uninterruptible.load(Ordering::Relaxed);
+            if was_interrupted && uninterruptible == 0 {
+                Poll::Ready(Err(Errno::EINTR))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+impl Drop for InterruptibleRequest {
+    fn drop(&mut self) {
+        self.interruptible.lock().remove(&self.request_id);
+    }
+}
+
 /// Adapter to allow running an [`AsyncFilesystem`] with tokio's runtime.
 #[derive(Debug)]
 pub struct TokioAdapter<T: AsyncFilesystem> {
     inner: Arc<T>,
     runtime: tokio::runtime::Runtime,
+    /// The requests whose methods are running, but for forgets and releases
+    interruptible: Arc<Interruptible>,
 }
 
 impl<T: AsyncFilesystem> TokioAdapter<T> {
@@ -176,17 +278,43 @@ impl<T: AsyncFilesystem> TokioAdapter<T> {
                 .enable_all()
                 .build()
                 .unwrap(),
+            interruptible: Arc::default(),
         }
+    }
+
+    /// The context of `req`, which can be interrupted from now on: before its handler
+    /// returns, so that an interrupt read sooner, which is passed on again then, finds it
+    fn interruptible(&self, req: &Request) -> (RequestContext, InterruptibleRequest) {
+        let context = RequestContext::from(req);
+        let request = InterruptibleRequest {
+            interruptible: self.interruptible.clone(),
+            request_id: context.request_id,
+            interrupt: context.interrupt.clone(),
+        };
+        self.interruptible
+            .lock()
+            .insert(context.request_id, context.interrupt.clone());
+        (context, request)
     }
 }
 
 impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> {
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<()> {
+        // One that is not found cannot be interrupted, was answered, or is yet to be recorded
+        // by its handler: see `interruptible`
+        let interrupt = self.interruptible.lock().get(&unique).cloned();
+        if let Some(interrupt) = interrupt {
+            interrupt.interrupt();
+        }
+        Ok(())
+    }
+
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let context: RequestContext = req.into();
+        let (context, request) = self.interruptible(req);
         let name = name.to_os_string();
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
-            match inner.lookup(&context, parent, &name).await {
+            match request.run(inner.lookup(&context, parent, &name)).await {
                 Ok(LookupResponse {
                     ttl,
                     attr,
@@ -214,10 +342,10 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        let context: RequestContext = req.into();
+        let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
-            match inner.getattr(&context, ino, fh).await {
+            match request.run(inner.getattr(&context, ino, fh)).await {
                 Ok(GetAttrResponse { ttl, attr }) => reply.attr(&ttl, &attr),
                 Err(e) => reply.error(e),
             }
@@ -232,10 +360,11 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let context: RequestContext = req.into();
+        let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
-            match inner.open(&context, ino, flags, kill_suid_gid).await {
+            let open = inner.open(&context, ino, flags, kill_suid_gid);
+            match request.run(open).await {
                 Ok(OpenResponse { file_handle, flags }) => reply.opened(file_handle, flags),
                 Err(e) => reply.error(e),
             }
@@ -272,14 +401,12 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let context: RequestContext = req.into();
+        let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
             let mut buf = vec![];
-            match inner
-                .read(&context, ino, fh, offset, size, flags, lock_owner, &mut buf)
-                .await
-            {
+            let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner, &mut buf);
+            match request.run(read).await {
                 Ok(()) => reply.data(&buf),
                 Err(e) => reply.error(e),
             }
@@ -294,13 +421,14 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let context: RequestContext = req.into();
+        let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
             let builder = DirEntListBuilder {
                 entries: &mut reply,
             };
-            match inner.readdir(&context, ino, fh, offset, builder).await {
+            let readdir = inner.readdir(&context, ino, fh, offset, builder);
+            match request.run(readdir).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
             }
@@ -308,10 +436,10 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let context: RequestContext = req.into();
+        let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.runtime.spawn(async move {
-            match inner.opendir(&context, ino, flags).await {
+            match request.run(inner.opendir(&context, ino, flags)).await {
                 Ok(OpenResponse { file_handle, flags }) => reply.opened(file_handle, flags),
                 Err(e) => reply.error(e),
             }
@@ -337,6 +465,21 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 }
 
 /// Experimental async API. Expect this to change in the future
+///
+/// # Interrupted requests
+///
+/// The kernel interrupts a request when the process waiting for it is signalled, as by Ctrl-C
+/// or `kill`. The future of the method handling that request is then dropped, at the `.await`
+/// where it waits or the next one it reaches, and the request is answered `EINTR`, which is
+/// what the process's system call fails with if the signal did not end it. A method that
+/// waits for something slow therefore needs no code of its own for its caller to be
+/// interruptible.
+///
+/// What a method did before it was dropped stays done, as with any future that is dropped. A
+/// part that must not be left half done runs within [`RequestContext::uninterruptible`].
+///
+/// [`forget`](Self::forget), [`release`](Self::release) and [`releasedir`](Self::releasedir)
+/// are never interrupted, as the kernel asks for each only once.
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait AsyncFilesystem: Send + Sync + 'static {
@@ -469,12 +612,14 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
+    use std::io::ErrorKind;
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicU32;
     use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
+    use std::time::UNIX_EPOCH;
 
     use super::*;
     use crate::InitFlags;
@@ -653,22 +798,189 @@ mod tests {
         }
     }
 
+    /// What a `Waiter` did
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Started,
+        Dropped,
+    }
+
+    /// The inode whose `getattr` waits until it is dropped, as that of the root does
+    const WAITS: INodeNo = INodeNo(20);
+    /// The inode whose `getattr` waits to be let go where it cannot be dropped, and answers
+    const ANSWERS: INodeNo = INodeNo(21);
+    /// The inode whose `getattr` waits to be let go where it cannot be dropped, and then as
+    /// that of `WAITS` does
+    const WAITS_AFTER: INodeNo = INodeNo(22);
+
+    const ANSWER: FileAttr = FileAttr {
+        ino: ANSWERS,
+        size: 0,
+        blocks: 0,
+        atime: UNIX_EPOCH,
+        mtime: UNIX_EPOCH,
+        ctime: UNIX_EPOCH,
+        crtime: UNIX_EPOCH,
+        kind: FileType::RegularFile,
+        perm: 0o644,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 512,
+        flags: 0,
+    };
+
+    /// Sends on that it was dropped
+    struct OnDrop(mpsc::Sender<Event>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            // Nobody listens once a test has failed
+            let _ = self.0.send(Event::Dropped);
+        }
+    }
+
+    /// Its `getattr` waits, in the way of the inode asked for, and its `release` to be let go.
+    /// Sends on what each does
+    struct Waiter {
+        events: mpsc::Sender<Event>,
+        /// Ends one wait: of what is uninterruptible; of a `release`; or of a `getattr` that
+        /// is to be dropped, with an error, so that a test of one that is not fails rather
+        /// than hangs
+        let_go: Arc<Notify>,
+        /// The thread whose requests for the root wait, where the filesystem is mounted:
+        /// others fail
+        caller: Arc<AtomicU32>,
+    }
+
+    impl Waiter {
+        fn new() -> (Self, mpsc::Receiver<Event>) {
+            let (events, received) = mpsc::channel();
+            let waiter = Self {
+                events,
+                let_go: Arc::default(),
+                caller: Arc::default(),
+            };
+            (waiter, received)
+        }
+
+        fn send(&self, event: Event) {
+            self.events.send(event).unwrap();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncFilesystem for Waiter {
+        async fn lookup(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: &OsStr,
+        ) -> Result<LookupResponse> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn getattr(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<GetAttrResponse> {
+            let caller = self.caller.load(Ordering::SeqCst);
+            if ino == INodeNo::ROOT && context.process_id() != caller {
+                return Err(Errno::EIO);
+            }
+            if ino == ANSWERS || ino == WAITS_AFTER {
+                context
+                    .uninterruptible(async {
+                        self.send(Event::Started);
+                        self.let_go.notified().await;
+                    })
+                    .await;
+                if ino == ANSWERS {
+                    return Ok(GetAttrResponse::new(Duration::ZERO, ANSWER));
+                }
+            } else {
+                self.send(Event::Started);
+            }
+            let _dropped = OnDrop(self.events.clone());
+            self.let_go.notified().await;
+            Err(Errno::EIO)
+        }
+
+        async fn release(
+            &self,
+            _: INodeNo,
+            _: FileHandle,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+            _: bool,
+        ) -> Result<()> {
+            self.send(Event::Started);
+            self.let_go.notified().await;
+            Ok(())
+        }
+
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            _: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+            _: &mut Vec<u8>,
+        ) -> Result<()> {
+            Err(Errno::ENOSYS)
+        }
+
+        async fn readdir(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            _: DirEntListBuilder<'_>,
+        ) -> Result<()> {
+            Err(Errno::ENOSYS)
+        }
+    }
+
     #[repr(C, align(8))]
     struct AlignedRequest([u8; 80]);
 
+    impl AlignedRequest {
+        fn unique(&self) -> u64 {
+            u64::from_ne_bytes(self.0[8..16].try_into().unwrap())
+        }
+    }
+
     /// A request for `nodeid` with the arguments `words`, as the kernel would send it
     fn raw_request(opcode: fuse_opcode, nodeid: u64, words: &[u64]) -> AlignedRequest {
-        static UNIQUE: AtomicU64 = AtomicU64::new(1);
+        // Even, as the kernel numbers requests
+        static UNIQUE: AtomicU64 = AtomicU64::new(2);
         let len = 40 + 8 * words.len();
         let mut data = AlignedRequest([0; 80]);
         data.0[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
         data.0[4..8].copy_from_slice(&(opcode as u32).to_ne_bytes());
-        data.0[8..16].copy_from_slice(&UNIQUE.fetch_add(1, Ordering::Relaxed).to_ne_bytes());
+        data.0[8..16].copy_from_slice(&UNIQUE.fetch_add(2, Ordering::Relaxed).to_ne_bytes());
         data.0[16..24].copy_from_slice(&nodeid.to_ne_bytes());
         for (i, word) in words.iter().enumerate() {
             data.0[40 + 8 * i..48 + 8 * i].copy_from_slice(&word.to_ne_bytes());
         }
         data
+    }
+
+    /// A `getattr` of `ino`: fuse_getattr_in is flags and a handle, neither of them set
+    fn getattr_request(ino: INodeNo) -> AlignedRequest {
+        raw_request(fuse_opcode::FUSE_GETATTR, ino.0, &[0, 0])
+    }
+
+    /// The interrupt of the request `unique`, which is all that fuse_interrupt_in is
+    fn interrupt_request(unique: u64) -> AlignedRequest {
+        raw_request(fuse_opcode::FUSE_INTERRUPT, 0, &[unique])
     }
 
     /// Two 32-bit fields that share a word of a request's arguments
@@ -718,6 +1030,22 @@ mod tests {
         let mut body = vec![0; len - header.len()];
         kernel.read_exact(&mut body).unwrap();
         (-error, body)
+    }
+
+    /// No request is answered for a while: long enough for one that was interrupted, and is
+    /// dropped for it, to be
+    fn assert_unanswered(kernel: &mut UnixStream) {
+        kernel
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let unanswered = kernel.read(&mut [0; 16]).unwrap_err();
+        assert!(matches!(
+            unanswered.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ));
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
     }
 
     /// The handle and flags of the next reply, which is to an open that succeeded
@@ -825,5 +1153,175 @@ mod tests {
     #[should_panic(expected = "passthrough")]
     fn open_response_refuses_passthrough() {
         OpenResponse::new(FileHandle(0), FopenFlags::FOPEN_PASSTHROUGH);
+    }
+
+    /// The method of an interrupted request is dropped where it waits, and the kernel told so
+    #[test]
+    fn an_interrupted_request_is_dropped_and_answered_eintr() {
+        let (fs, events) = Waiter::new();
+        let (se, mut kernel) = event_loop(fs);
+        let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let getattr = getattr_request(WAITS);
+        let unique = getattr.unique();
+        dispatch(&se, getattr);
+        assert_eq!(event(), Event::Started);
+        dispatch(&se, interrupt_request(unique));
+        assert_eq!(event(), Event::Dropped);
+        assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
+    }
+
+    /// The kernel sends an interrupt as soon as its request was read, so that another event
+    /// loop may read it before the request is passed to its method
+    #[test]
+    fn an_interrupt_read_before_its_request_reaches_it() {
+        let (fs, events) = Waiter::new();
+        let (se, mut kernel) = event_loop(fs);
+        let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let getattr = getattr_request(WAITS);
+        dispatch(&se, interrupt_request(getattr.unique()));
+        dispatch(&se, getattr);
+        assert_eq!(event(), Event::Started);
+        assert_eq!(event(), Event::Dropped);
+        assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
+    }
+
+    /// What is uninterruptible is not dropped where it waits, and a method that returns after
+    /// it answers the request itself
+    #[test]
+    fn what_is_uninterruptible_is_not_dropped() {
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(fs);
+        let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let getattr = getattr_request(ANSWERS);
+        let unique = getattr.unique();
+        dispatch(&se, getattr);
+        assert_eq!(event(), Event::Started);
+        dispatch(&se, interrupt_request(unique));
+        assert_unanswered(&mut kernel);
+        let_go.notify_one();
+        let (error, attr_out) = reply(&mut kernel);
+        assert_eq!(error, 0);
+        // fuse_attr_out is how long the attributes are valid, then the attributes, inode first
+        assert_eq!(attr_out[16..24], ANSWERS.0.to_ne_bytes());
+    }
+
+    /// An interrupt that comes for what is uninterruptible is not lost: the method is dropped
+    /// where it next waits
+    #[test]
+    fn an_interrupt_drops_the_method_once_nothing_is_uninterruptible() {
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(fs);
+        let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let getattr = getattr_request(WAITS_AFTER);
+        let unique = getattr.unique();
+        dispatch(&se, getattr);
+        assert_eq!(event(), Event::Started);
+        dispatch(&se, interrupt_request(unique));
+        // The method is polled meanwhile, so that the interrupt is one kept for later
+        assert_unanswered(&mut kernel);
+        let_go.notify_one();
+        assert_eq!(event(), Event::Dropped);
+        assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
+    }
+
+    /// The kernel sends no second release, so that one is not dropped part way
+    #[test]
+    fn a_release_is_not_interrupted() {
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(fs);
+
+        let release = raw_request(fuse_opcode::FUSE_RELEASE, 5, &[0, 0, 0]);
+        let unique = release.unique();
+        dispatch(&se, release);
+        let started = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(started, Event::Started);
+        dispatch(&se, interrupt_request(unique));
+        assert_unanswered(&mut kernel);
+        let_go.notify_one();
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+    }
+
+    /// A thread that waits for a request of a mounted filesystem is signalled: the kernel
+    /// interrupts the request, and the thread's system call fails with `EINTR`
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_interrupts_a_request_of_a_mounted_filesystem() {
+        use std::mem::ManuallyDrop;
+
+        use crate::Config;
+        use crate::Session;
+
+        extern "C" fn on_signal(_: libc::c_int) {}
+
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let caller_tid = fs.caller.clone();
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let bg = Session::new(TokioAdapter::new(fs), &mountpoint, &Config::default())
+            .unwrap()
+            .spawn()
+            .unwrap();
+
+        // A handled signal without SA_RESTART interrupts the wait for the reply
+        // SAFETY: the handler does nothing, so it is async-signal-safe
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+
+        let caller = std::thread::spawn({
+            let caller_tid = caller_tid.clone();
+            move || {
+                // The test runner may have inherited the signal blocked
+                // SAFETY: only changes this thread's signal mask
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGUSR1);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                }
+                caller_tid.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
+                std::fs::metadata(&mountpoint)
+            }
+        });
+        let started = events.recv_timeout(Duration::from_secs(10));
+        // SAFETY: plain syscall, signalling a thread of this process
+        let signalled = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                libc::getpid(),
+                caller_tid.load(Ordering::SeqCst),
+                libc::SIGUSR1,
+            )
+        };
+        let dropped = events.recv_timeout(Duration::from_secs(10));
+        // Should the request not have been interrupted, so that the test fails rather than hangs
+        let_go.notify_one();
+        let result = caller.join().unwrap();
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        assert_eq!(started, Ok(Event::Started));
+        assert_eq!(signalled, 0);
+        assert_eq!(dropped, Ok(Event::Dropped));
+        assert_eq!(
+            result
+                .expect_err("the request was interrupted")
+                .raw_os_error(),
+            Some(libc::EINTR)
+        );
     }
 }
