@@ -30,6 +30,7 @@ use serde::Serialize;
 
 pub use crate::access_flags::AccessFlags;
 pub use crate::bsd_file_flags::BsdFileFlags;
+pub use crate::fallocate_flags::FallocateFlags;
 pub use crate::forget::Forget;
 pub use crate::ll::Errno;
 pub use crate::ll::Generation;
@@ -83,6 +84,7 @@ use crate::session::MIN_WRITE_SIZE;
 pub use crate::session::Session;
 pub use crate::session::SessionACL;
 pub use crate::session::SessionUnmounter;
+pub use crate::whence::Whence;
 pub use crate::xattr_flags::XattrFlags;
 
 mod access_flags;
@@ -92,6 +94,7 @@ mod dev_fuse;
 /// Experimental APIs
 #[cfg(feature = "experimental")]
 pub mod experimental;
+mod fallocate_flags;
 mod forget;
 mod interrupt;
 mod ll;
@@ -108,6 +111,7 @@ mod request;
 mod request_param;
 mod session;
 mod time;
+mod whence;
 mod xattr_flags;
 
 /// We generally support async reads

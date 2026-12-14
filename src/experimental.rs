@@ -31,7 +31,9 @@ use tokio::sync::RwLock;
 
 use crate::AccessFlags;
 use crate::BsdFileFlags;
+use crate::CopyFileRangeFlags;
 use crate::Errno;
+use crate::FallocateFlags;
 use crate::FileAttr;
 use crate::FileHandle;
 use crate::FileType;
@@ -52,6 +54,7 @@ use crate::ReplyData;
 use crate::ReplyDirectory;
 use crate::ReplyEmpty;
 use crate::ReplyEntry;
+use crate::ReplyLseek;
 use crate::ReplyOpen;
 use crate::ReplyStatfs;
 use crate::ReplyWrite;
@@ -59,6 +62,7 @@ use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
 use crate::TimeOrNow;
+use crate::Whence;
 use crate::WriteFlags;
 use crate::XattrFlags;
 use crate::ll::reply::mode_from_kind_and_perm;
@@ -491,6 +495,24 @@ fn file_type(mode: u32) -> Option<FileType> {
     ];
     let is_kind = |of: &FileType| mode_from_kind_and_perm(*of, 0) == kind;
     kinds.into_iter().find(is_kind)
+}
+
+/// The `whence` of an lseek request, unless it is of neither kind that a filesystem is asked
+/// about
+fn seek_whence(whence: i32) -> Option<Whence> {
+    match whence {
+        libc::SEEK_DATA => Some(Whence::Data),
+        libc::SEEK_HOLE => Some(Whence::Hole),
+        _ => None,
+    }
+}
+
+/// The longest copy that one `copy_file_range` request is passed on for. The reply holds the
+/// number of bytes copied in 32 bits, and an older kernel may ask for more than that. Newer
+/// kernels cut the length to this themselves: the largest multiple of the page size that the
+/// reply can hold
+fn max_copy_len() -> u64 {
+    u64::from(u32::MAX) & !(page_size::get() as u64 - 1)
 }
 
 /// Answers a request with the entry that its method found or made
@@ -1162,6 +1184,87 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         self.spawn(async move {
             match request.run(inner.removexattr(&context, ino, &name)).await {
                 Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn fallocate(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let mode = FallocateFlags::from_bits_retain(mode);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let fallocate = inner.fallocate(&context, ino, fh, offset, length, mode);
+            match request.run(fallocate).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn lseek(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: i64,
+        whence: i32,
+        reply: ReplyLseek,
+    ) {
+        // As the kernel answers a whence that it does not know
+        let Some(whence) = seek_whence(whence) else {
+            return reply.error(Errno::EINVAL);
+        };
+        // There is neither data nor a hole before the start of a file
+        let Ok(offset) = u64::try_from(offset) else {
+            return reply.error(Errno::ENXIO);
+        };
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let lseek = inner.lseek(&context, ino, fh, offset, whence);
+            match request.run(lseek).await.map(i64::try_from) {
+                Ok(Ok(offset)) => reply.offset(offset),
+                Ok(Err(_)) => reply.error(Errno::EOVERFLOW),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn copy_file_range(
+        &self,
+        req: &Request,
+        ino_in: INodeNo,
+        fh_in: FileHandle,
+        offset_in: u64,
+        ino_out: INodeNo,
+        fh_out: FileHandle,
+        offset_out: u64,
+        len: u64,
+        flags: CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        let (context, request) = self.interruptible(req);
+        // No more is copied than the reply can report. The caller asks again for the rest
+        let len = len.min(max_copy_len());
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let copy = inner.copy_file_range(
+                &context, ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, flags,
+            );
+            match request.run(copy).await {
+                // More than `len` is a mistake of the filesystem, which the kernel answers
+                // with `EIO`. It is not to wrap around into a count that looks valid
+                Ok(copied) => reply.written(u32::try_from(copied).unwrap_or(u32::MAX)),
                 Err(e) => reply.error(e),
             }
         });
@@ -1841,6 +1944,101 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         async move {
             warn!("[Not Implemented] removexattr(ino: {ino:#x?}, name: {name:?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Allocate space for the `length` bytes at `offset` of an open file, for `fallocate(2)`
+    /// and `posix_fallocate(3)`.
+    ///
+    /// With no flag in `mode`, the range is allocated, so that a later write to it cannot
+    /// fail for lack of space, and the file grows if the range ends past its size. The flags
+    /// of `mode` change this: they can keep the size as it is, or ask for the range to be
+    /// deallocated or zeroed instead. See [`FallocateFlags`].
+    ///
+    /// The default answers `ENOSYS`. The kernel then stops asking, and fails every
+    /// `fallocate(2)` on the filesystem with `EOPNOTSUPP`.
+    fn fallocate(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: FallocateFlags,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] fallocate(ino: {ino:#x?}, fh: {file_handle}, \
+                offset: {offset}, length: {length}, mode: {mode:?})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Find where the data or the holes of an open file are, for an `lseek(2)` with
+    /// `SEEK_DATA` or `SEEK_HOLE`.
+    ///
+    /// `whence` says which of the two to search for, and the search starts at `offset`: see
+    /// [`Whence`] for what each one answers. Respond with the offset that was found, or
+    /// with `ENXIO` if there is none, which is always the case when `offset` is at or past
+    /// the end of the file.
+    ///
+    /// The kernel answers the other kinds of `lseek(2)` itself, so this is not called for
+    /// them.
+    ///
+    /// The default answers `ENOSYS`. The kernel then stops asking, and treats every file as
+    /// data from start to end, with no holes.
+    fn lseek(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        offset: u64,
+        whence: Whence,
+    ) -> impl Future<Output = Result<u64>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] lseek(ino: {ino:#x?}, fh: {file_handle}, \
+                offset: {offset}, whence: {whence:?})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Copy `len` bytes from one open file to another, for `copy_file_range(2)`, so that
+    /// the data does not have to pass through the kernel.
+    ///
+    /// The bytes are read at `offset_in` of the file `ino_in`, and written at `offset_out`
+    /// of the file `ino_out`, which may be the same file. Respond with the number of bytes
+    /// that were copied. That may be fewer than `len`, for example when the source ends
+    /// first: the caller then asks again for the rest.
+    ///
+    /// `len` is never more than about 4 GiB, which is the most that the reply to the kernel
+    /// can report. fuser cuts a longer request down to that, so that no more is copied than
+    /// the caller is told of.
+    ///
+    /// The default answers `ENOSYS`. The kernel then stops asking, and copies by reading
+    /// from one file and writing to the other.
+    fn copy_file_range(
+        &self,
+        _context: &RequestContext,
+        ino_in: INodeNo,
+        file_handle_in: FileHandle,
+        offset_in: u64,
+        ino_out: INodeNo,
+        file_handle_out: FileHandle,
+        offset_out: u64,
+        len: u64,
+        flags: CopyFileRangeFlags,
+    ) -> impl Future<Output = Result<u64>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] copy_file_range(ino_in: {ino_in:#x?}, \
+                fh_in: {file_handle_in}, offset_in: {offset_in}, ino_out: {ino_out:#x?}, \
+                fh_out: {file_handle_out}, offset_out: {offset_out}, len: {len}, \
+                flags: {flags:?})"
+            );
             Err(Errno::ENOSYS)
         }
     }
@@ -2571,6 +2769,86 @@ mod tests {
         async fn removexattr(&self, _: &RequestContext, ino: INodeNo, name: &OsStr) -> Result<()> {
             let removed = self.0.lock().remove(&(ino, name.to_os_string()));
             removed.map(drop).ok_or(Errno::NO_XATTR)
+        }
+    }
+
+    /// What a `Ranger` was asked to do to a range of a file
+    #[derive(Debug, PartialEq)]
+    enum Ranged {
+        Fallocate(INodeNo, FileHandle, u64, u64, FallocateFlags),
+        Lseek(INodeNo, FileHandle, u64, Whence),
+        Copy(
+            (INodeNo, FileHandle, u64),
+            (INodeNo, FileHandle, u64),
+            u64,
+            CopyFileRangeFlags,
+        ),
+    }
+
+    /// The inode that a `Ranger` does nothing to
+    const FIXED: INodeNo = INodeNo(60);
+    /// The offset that a `Ranger` claims to have copied more from than it was asked to
+    const MISCOUNTED: u64 = 1 << 40;
+
+    /// Sends on what it was asked to do to a range. Data or a hole is found at twice the
+    /// offset, and all that it is asked to copy is copied
+    struct Ranger(mpsc::Sender<Ranged>);
+
+    impl Ranger {
+        fn range(&self, ino: INodeNo, ranged: Ranged) -> Result<()> {
+            self.0.send(ranged).unwrap();
+            if ino == FIXED {
+                return Err(Errno::EPERM);
+            }
+            Ok(())
+        }
+    }
+
+    impl AsyncFilesystem for Ranger {
+        async fn fallocate(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            offset: u64,
+            length: u64,
+            mode: FallocateFlags,
+        ) -> Result<()> {
+            let fallocate = Ranged::Fallocate(ino, file_handle, offset, length, mode);
+            self.range(ino, fallocate)
+        }
+
+        async fn lseek(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            offset: u64,
+            whence: Whence,
+        ) -> Result<u64> {
+            self.range(ino, Ranged::Lseek(ino, file_handle, offset, whence))?;
+            Ok(offset.saturating_mul(2))
+        }
+
+        async fn copy_file_range(
+            &self,
+            _: &RequestContext,
+            ino_in: INodeNo,
+            file_handle_in: FileHandle,
+            offset_in: u64,
+            ino_out: INodeNo,
+            file_handle_out: FileHandle,
+            offset_out: u64,
+            len: u64,
+            flags: CopyFileRangeFlags,
+        ) -> Result<u64> {
+            let from = (ino_in, file_handle_in, offset_in);
+            let to = (ino_out, file_handle_out, offset_out);
+            self.range(ino_in, Ranged::Copy(from, to, len, flags))?;
+            if offset_in == MISCOUNTED {
+                return Ok((1 << 32) + 1);
+            }
+            Ok(len)
         }
     }
 
@@ -3677,6 +3955,145 @@ mod tests {
         let list = getxattr_request(file, None, 64);
         assert_eq!(answer(list), not_implemented);
         assert_eq!(answer(removexattr_request(file, NAME)), not_implemented);
+    }
+
+    /// fuse_fallocate_in is the handle, the offset, the length and the mode
+    fn fallocate_request(ino: INodeNo, offset: u64, length: u64, mode: u32) -> AlignedRequest {
+        let fallocate_in = [FILE_HANDLE.0, offset, length, pair(mode, 0)];
+        raw_request(fuse_opcode::FUSE_FALLOCATE, ino.0, &fallocate_in)
+    }
+
+    /// fuse_lseek_in is the handle, the offset and the whence
+    fn lseek_request(ino: INodeNo, offset: i64, whence: i32) -> AlignedRequest {
+        let lseek_in = [FILE_HANDLE.0, offset as u64, pair(whence as u32, 0)];
+        raw_request(fuse_opcode::FUSE_LSEEK, ino.0, &lseek_in)
+    }
+
+    /// fuse_copy_file_range_in is the handle and the offset to copy from, the inode, the
+    /// handle and the offset to copy to, the length and the flags. What it copies to is
+    /// inode 8, by `DIR_HANDLE` at 8192
+    fn copy_request(ino: INodeNo, offset: u64, len: u64, flags: u64) -> AlignedRequest {
+        let copy_in = [FILE_HANDLE.0, offset, 8, DIR_HANDLE.0, 8192, len, flags];
+        raw_request(fuse_opcode::FUSE_COPY_FILE_RANGE, ino.0, &copy_in)
+    }
+
+    /// An fallocate, an lseek of each kind and a copy reach their methods with what the
+    /// kernel sent, and the kernel is answered with what was found or copied, or why not
+    #[test]
+    fn fallocate_lseek_and_copy_file_range_reach_the_filesystem() {
+        let (sender, ranged) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Ranger(sender));
+        let ranged = || ranged.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ino = INodeNo(6);
+
+        // FALLOC_FL_KEEP_SIZE and FALLOC_FL_PUNCH_HOLE
+        dispatch(&se, fallocate_request(ino, 4096, 1024, 3));
+        let mode = FallocateFlags::from_bits_retain(3);
+        let fallocate = Ranged::Fallocate(ino, FILE_HANDLE, 4096, 1024, mode);
+        assert_eq!(ranged(), fallocate);
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+
+        // fuse_lseek_out is the offset that was found
+        for (raw, whence) in [
+            (libc::SEEK_DATA, Whence::Data),
+            (libc::SEEK_HOLE, Whence::Hole),
+        ] {
+            dispatch(&se, lseek_request(ino, 2048, raw));
+            assert_eq!(ranged(), Ranged::Lseek(ino, FILE_HANDLE, 2048, whence));
+            assert_eq!(reply(&mut kernel), (0, 4096_u64.to_ne_bytes().to_vec()));
+        }
+
+        // fuse_write_out is how much was copied
+        dispatch(&se, copy_request(ino, 512, 100, 0));
+        let from = (ino, FILE_HANDLE, 512);
+        let to = (INodeNo(8), DIR_HANDLE, 8192);
+        let copy = Ranged::Copy(from, to, 100, CopyFileRangeFlags::empty());
+        assert_eq!(ranged(), copy);
+        let copied = pair(100, 0).to_ne_bytes().to_vec();
+        assert_eq!(reply(&mut kernel), (0, copied));
+
+        // What is not done is answered with the error
+        let requests = [
+            fallocate_request(FIXED, 0, 1, 0),
+            lseek_request(FIXED, 0, libc::SEEK_DATA),
+            copy_request(FIXED, 0, 1, 0),
+        ];
+        for request in requests {
+            dispatch(&se, request);
+            ranged();
+            assert_eq!(reply(&mut kernel), (libc::EPERM, vec![]));
+        }
+    }
+
+    /// An lseek of another kind, or from before the start of the file, is answered without
+    /// the filesystem being asked
+    #[test]
+    fn an_lseek_that_has_no_answer_is_not_passed_on() {
+        let (sender, ranged) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Ranger(sender));
+        let ino = INodeNo(6);
+
+        dispatch(&se, lseek_request(ino, 0, libc::SEEK_END));
+        assert_eq!(reply(&mut kernel), (libc::EINVAL, vec![]));
+        dispatch(&se, lseek_request(ino, -1, libc::SEEK_HOLE));
+        assert_eq!(reply(&mut kernel), (libc::ENXIO, vec![]));
+        // The next thing that the filesystem is asked is this
+        dispatch(&se, lseek_request(ino, 1, libc::SEEK_HOLE));
+        let asked = ranged.recv_timeout(Duration::from_secs(10));
+        assert_eq!(asked, Ok(Ranged::Lseek(ino, FILE_HANDLE, 1, Whence::Hole)));
+        assert_eq!(reply(&mut kernel), (0, 2_u64.to_ne_bytes().to_vec()));
+    }
+
+    /// An offset that is too large for the kernel is an error. A copy is not asked for
+    /// beyond what the reply can report, so that no more is copied than the kernel is told
+    #[test]
+    fn what_a_reply_has_no_room_for_is_not_sent() {
+        let (sender, ranged) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Ranger(sender));
+        let ino = INodeNo(6);
+        let mut copied = |offset: u64, len: u64| {
+            dispatch(&se, copy_request(ino, offset, len, 0));
+            let asked = match ranged.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Ranged::Copy(_, _, len, _) => len,
+                other => panic!("not a copy: {other:?}"),
+            };
+            let (error, written) = reply(&mut kernel);
+            let written = u32::from_ne_bytes(written[0..4].try_into().unwrap());
+            (asked, error, written)
+        };
+        // The most that a reply can hold, in whole pages
+        let most = u32::MAX - (page_size::get() as u32 - 1);
+        assert_eq!(most as usize % page_size::get(), 0);
+
+        // As a kernel that does not cut the length itself may ask
+        assert_eq!(copied(0, 1 << 33), (u64::from(most), 0, most));
+        assert_eq!(copied(0, u64::from(u32::MAX)), (u64::from(most), 0, most));
+        // What fits is asked for as it is
+        assert_eq!(copied(0, u64::from(most)), (u64::from(most), 0, most));
+        assert_eq!(copied(0, 4096), (4096, 0, 4096));
+        // A count of more than was asked for does not wrap around
+        assert_eq!(copied(MISCOUNTED, 4096), (4096, 0, u32::MAX));
+
+        dispatch(&se, lseek_request(ino, i64::MAX, libc::SEEK_DATA));
+        assert_eq!(reply(&mut kernel), (libc::EOVERFLOW, vec![]));
+    }
+
+    /// A filesystem without the methods does nothing to a range, as a `Filesystem` without
+    /// them does nothing
+    #[test]
+    fn changing_a_range_is_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let mut answer = |request| {
+            dispatch(&se, request);
+            reply(&mut kernel)
+        };
+        let ino = INodeNo(6);
+        let not_implemented = (libc::ENOSYS, vec![]);
+
+        assert_eq!(answer(fallocate_request(ino, 0, 1, 0)), not_implemented);
+        let lseek = lseek_request(ino, 0, libc::SEEK_DATA);
+        assert_eq!(answer(lseek), not_implemented);
+        assert_eq!(answer(copy_request(ino, 0, 1, 0)), not_implemented);
     }
 
     /// `init` is given what the kernel offers, and what it asks for is what the kernel is
