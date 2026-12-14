@@ -16,8 +16,8 @@ use fuser::OpenFlags;
 use fuser::experimental;
 use fuser::experimental::AsyncFilesystem;
 use fuser::experimental::DirEntListBuilder;
+use fuser::experimental::EntryResponse;
 use fuser::experimental::GetAttrResponse;
-use fuser::experimental::LookupResponse;
 use fuser::experimental::ReadResponse;
 use fuser::experimental::RequestContext;
 use fuser::experimental::TokioAdapter;
@@ -79,9 +79,9 @@ impl AsyncFilesystem for HelloFS {
         _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-    ) -> experimental::Result<LookupResponse> {
+    ) -> experimental::Result<EntryResponse> {
         if parent == INodeNo::ROOT && name.to_str() == Some("hello.txt") {
-            Ok(LookupResponse::new(
+            Ok(EntryResponse::new(
                 TTL,
                 TTL,
                 HELLO_TXT_ATTR,
