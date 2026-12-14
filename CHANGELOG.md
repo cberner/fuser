@@ -56,8 +56,8 @@ New features:
   `Filesystem`. The attributes to change are the fields of a `SetAttr` that are set, and it
   answers with the `AttrResponse` of the file
 * Add `AsyncFilesystem::write()`, `flush()`, `fsync()` and `fsyncdir()` to the experimental async
-  API, with the defaults of `Filesystem`. `write()` is given the data as a `Vec<u8>` of its own,
-  to keep without copying it, and answers with how many bytes it wrote
+  API, with the defaults of `Filesystem`. `write()` is given the data as a `WriteData`, which
+  derefs to the bytes and is the filesystem's to keep, and answers with how many bytes it wrote
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside

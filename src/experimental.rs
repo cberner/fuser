@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 use std::panic::resume_unwind;
 use std::path::Path;
@@ -320,6 +321,47 @@ impl fmt::Debug for ReadResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadResponse")
             .field("len", &self.data().len())
+            .finish()
+    }
+}
+
+/// The data of a write request, as [`AsyncFilesystem::write`] is given it. It derefs to the
+/// bytes.
+///
+/// It is owned, so that it can outlive the call: it can be sent to a task that writes it
+/// out, or given to [`ReadResponse::new`] to answer a read with. Its buffer may be one that
+/// fuser uses again once this is dropped, and may be larger than the data, so copy out what
+/// is kept for long.
+pub struct WriteData {
+    data: Vec<u8>,
+}
+
+impl WriteData {
+    fn copy_of(data: &[u8]) -> Self {
+        Self {
+            data: data.to_vec(),
+        }
+    }
+}
+
+impl Deref for WriteData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl AsRef<[u8]> for WriteData {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl fmt::Debug for WriteData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteData")
+            .field("len", &self.len())
             .finish()
     }
 }
@@ -895,7 +937,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
     ) {
         let (context, request) = self.interruptible(req);
         // The request's buffer is read into again once this returns
-        let data = data.to_vec();
+        let data = WriteData::copy_of(data);
         let inner = self.inner.clone();
         self.spawn(async move {
             let write = inner.write(
@@ -1542,8 +1584,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
 
     /// Write `data` at `offset` of an open file, and respond with how many bytes of it were
     /// written: all of them, unless there is an error. [`Filesystem::write`] says when
-    /// fewer may be. `data` is the filesystem's to keep, as in a cache of its own, without
-    /// copying it.
+    /// fewer may be. `data` derefs to the bytes, and is the filesystem's to keep beyond the
+    /// call: see [`WriteData`].
     ///
     /// `write_flags` has [`FUSE_WRITE_CACHE`](WriteFlags::FUSE_WRITE_CACHE) for a write that
     /// the kernel makes from its page cache, some time after the `write(2)` that it is for:
@@ -1557,7 +1599,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         ino: INodeNo,
         file_handle: FileHandle,
         offset: u64,
-        data: Vec<u8>,
+        data: WriteData,
         write_flags: WriteFlags,
         flags: OpenFlags,
         lock_owner: Option<LockOwner>,
@@ -2341,7 +2383,7 @@ mod tests {
             ino: INodeNo,
             file_handle: FileHandle,
             offset: u64,
-            data: Vec<u8>,
+            data: WriteData,
             write_flags: WriteFlags,
             flags: OpenFlags,
             lock_owner: Option<LockOwner>,
@@ -2350,7 +2392,7 @@ mod tests {
                 ino,
                 file_handle,
                 offset,
-                data,
+                data.to_vec(),
                 write_flags,
                 flags,
                 lock_owner,
@@ -2387,6 +2429,41 @@ mod tests {
             datasync: bool,
         ) -> Result<()> {
             self.store(ino, Stored::Fsyncdir(ino, file_handle, datasync))
+        }
+    }
+
+    /// Keeps the data of a write, and answers the next read with it
+    struct Keeper(Mutex<Option<WriteData>>);
+
+    impl AsyncFilesystem for Keeper {
+        async fn write(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            data: WriteData,
+            _: WriteFlags,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<u32> {
+            let written = data.len() as u32;
+            *self.0.lock() = Some(data);
+            Ok(written)
+        }
+
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: u64,
+            _: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            let kept = self.0.lock().take().ok_or(Errno::EIO)?;
+            Ok(ReadResponse::new(kept))
         }
     }
 
@@ -3327,6 +3404,30 @@ mod tests {
         assert_eq!(fsync, not_implemented);
         let fsyncdir = answer(fuse_opcode::FUSE_FSYNCDIR, &[0, 0]);
         assert_eq!(fsyncdir, not_implemented);
+    }
+
+    /// The data of a write is the filesystem's to keep once the write is answered, and a
+    /// read can be answered with it
+    #[test]
+    fn the_data_of_a_write_outlives_the_write() {
+        let (se, mut kernel) = event_loop(Keeper(Mutex::new(None)));
+        let mut answer = |opcode, arguments: &[u64]| {
+            dispatch(&se, raw_request(opcode, 2, arguments));
+            reply(&mut kernel)
+        };
+
+        let data = b"8 bytes.";
+        let size = pair(data.len() as u32, 0);
+        let write_in = [0, 0, size, 0, 0, u64::from_ne_bytes(*data)];
+        let written = (0, size.to_ne_bytes().to_vec());
+        assert_eq!(answer(fuse_opcode::FUSE_WRITE, &write_in), written);
+        // The request that the data came in is gone by now
+        let read = answer(fuse_opcode::FUSE_READ, &[0, 0, size, 0, 0]);
+        assert_eq!(read, (0, data.to_vec()));
+
+        // It can be shared between tasks as well
+        fn shared<T: Sync>() {}
+        shared::<WriteData>();
     }
 
     #[test]
