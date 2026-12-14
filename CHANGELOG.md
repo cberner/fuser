@@ -8,6 +8,11 @@ New features:
 * Add `AsyncFilesystem::open()`, `release()`, `opendir()` and `releasedir()` to the experimental
   async API, so that an async filesystem can refuse an open, and choose its file handle and
   `FopenFlags`
+* The experimental async API interrupts requests: when the process waiting for a request is
+  signalled, the future of the `AsyncFilesystem` method handling it is dropped, and the request
+  answered `EINTR`, so that a process waiting on a slow filesystem can be killed.
+  `RequestContext::uninterruptible()` runs what must not be dropped part way. Forgets and
+  releases are never interrupted
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
