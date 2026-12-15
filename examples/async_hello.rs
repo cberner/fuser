@@ -13,15 +13,15 @@ use fuser::INodeNo;
 use fuser::LockOwner;
 use fuser::MountOption;
 use fuser::OpenFlags;
-use fuser::experimental;
-use fuser::experimental::AsyncFilesystem;
-use fuser::experimental::AttrResponse;
-use fuser::experimental::DirEntList;
-use fuser::experimental::DirEntListBuilder;
-use fuser::experimental::EntryResponse;
-use fuser::experimental::ReadResponse;
-use fuser::experimental::RequestContext;
-use fuser::experimental::TokioAdapter;
+use fuser::asynchronous;
+use fuser::asynchronous::AsyncAdapter;
+use fuser::asynchronous::AsyncFilesystem;
+use fuser::asynchronous::AttrResponse;
+use fuser::asynchronous::DirEntList;
+use fuser::asynchronous::DirEntListBuilder;
+use fuser::asynchronous::EntryResponse;
+use fuser::asynchronous::ReadResponse;
+use fuser::asynchronous::RequestContext;
 
 use crate::common::args::CommonArgs;
 
@@ -80,7 +80,7 @@ impl AsyncFilesystem for HelloFS {
         _context: &RequestContext,
         parent: INodeNo,
         name: &OsStr,
-    ) -> experimental::Result<EntryResponse> {
+    ) -> asynchronous::Result<EntryResponse> {
         if parent == INodeNo::ROOT && name.to_str() == Some("hello.txt") {
             Ok(EntryResponse::new(
                 TTL,
@@ -98,7 +98,7 @@ impl AsyncFilesystem for HelloFS {
         _context: &RequestContext,
         ino: INodeNo,
         _file_handle: Option<FileHandle>,
-    ) -> experimental::Result<AttrResponse> {
+    ) -> asynchronous::Result<AttrResponse> {
         match ino.0 {
             1 => Ok(AttrResponse::new(TTL, HELLO_DIR_ATTR)),
             2 => Ok(AttrResponse::new(TTL, HELLO_TXT_ATTR)),
@@ -115,7 +115,7 @@ impl AsyncFilesystem for HelloFS {
         _size: u32,
         _flags: OpenFlags,
         _lock: Option<LockOwner>,
-    ) -> experimental::Result<ReadResponse> {
+    ) -> asynchronous::Result<ReadResponse> {
         if ino.0 == 2 {
             // Lent as it is, without a copy
             let content = &HELLO_TXT_CONTENT.as_bytes()[offset as usize..];
@@ -132,7 +132,7 @@ impl AsyncFilesystem for HelloFS {
         _file_handle: FileHandle,
         offset: u64,
         mut builder: DirEntListBuilder,
-    ) -> experimental::Result<DirEntList> {
+    ) -> asynchronous::Result<DirEntList> {
         if ino != INodeNo::ROOT {
             return Err(Errno::ENOENT);
         }
@@ -161,7 +161,7 @@ fn main() {
     cfg.mount_options
         .extend([MountOption::RO, MountOption::FSName("hello".to_string())]);
     fuser::mount(
-        TokioAdapter::new(HelloFS),
+        AsyncAdapter::new(HelloFS),
         &args.common_args.mount_point,
         &cfg,
     )

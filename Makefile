@@ -27,7 +27,8 @@ xfstests:
 	 --memory=2g --kernel-memory=200m \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests bash -c "cd /code/fuser && ./xfstests.sh"
 
-# The same suite and the same image, with the filesystem served through the async API
+# The same suite and the same image, with the filesystem served through the async API. Built
+# without the tokio feature, its methods run on the session's thread
 xfstests_async:
 	docker build -t fuser:xfstests -f xfstests.Dockerfile .
 	# The permissions are those of xfstests, for the same reasons
@@ -36,7 +37,17 @@ xfstests_async:
 	 --memory=2g --kernel-memory=200m -e FUSER_API_OPTIONS=--async \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests bash -c "cd /code/fuser && ./xfstests.sh"
 
-pjdfs_tests: pjdfs_tests_fuse2 pjdfs_tests_fuse3 pjdfs_tests_pure pjdfs_tests_async
+# The same suite through the async API, built with the tokio feature: the methods of the
+# filesystem run as tasks of a tokio runtime
+xfstests_tokio:
+	docker build --build-arg BUILD_FEATURES='--features=tokio' -t fuser:xfstests-tokio -f xfstests.Dockerfile .
+	# The permissions are those of xfstests, for the same reasons
+	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --cap-add IPC_OWNER --cap-add SYS_PACCT \
+	 --cap-add LINUX_IMMUTABLE --device /dev/fuse --security-opt apparmor:unconfined \
+	 --memory=2g --kernel-memory=200m -e FUSER_API_OPTIONS=--async \
+	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests-tokio bash -c "cd /code/fuser && ./xfstests.sh"
+
+pjdfs_tests: pjdfs_tests_fuse2 pjdfs_tests_fuse3 pjdfs_tests_pure pjdfs_tests_async pjdfs_tests_tokio
 
 pjdfs_tests_fuse2:
 	docker build --build-arg BUILD_FEATURES='--features=libfuse2' -t fuser:pjdfs-2 -f pjdfs.Dockerfile .
@@ -57,13 +68,22 @@ pjdfs_tests_pure:
 	 -v "$(shell pwd)/logs:/code/logs" fuser:pjdfs-pure bash -c "cd /code/fuser && ./pjdfs.sh"
 
 # The same suite and the same image as pjdfs_tests_pure, with the filesystem served through
-# the async API
+# the async API. Built without the tokio feature, its methods run on the session's thread
 pjdfs_tests_async:
 	docker build --build-arg BUILD_FEATURES='' -t fuser:pjdfs-pure -f pjdfs.Dockerfile .
 	# Additional permissions are needed to be able to mount FUSE
 	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --device /dev/fuse --security-opt apparmor:unconfined \
 	 -e FUSER_API_OPTIONS=--async \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:pjdfs-pure bash -c "cd /code/fuser && ./pjdfs.sh"
+
+# The same suite through the async API, built with the tokio feature: the methods of the
+# filesystem run as tasks of a tokio runtime
+pjdfs_tests_tokio:
+	docker build --build-arg BUILD_FEATURES='--features=tokio' -t fuser:pjdfs-tokio -f pjdfs.Dockerfile .
+	# Additional permissions are needed to be able to mount FUSE
+	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --device /dev/fuse --security-opt apparmor:unconfined \
+	 -e FUSER_API_OPTIONS=--async \
+	 -v "$(shell pwd)/logs:/code/logs" fuser:pjdfs-tokio bash -c "cd /code/fuser && ./pjdfs.sh"
 
 mount_tests:
 	docker build -t fuser:mount_tests_libfuse2 -f mount_tests_libfuse2.Dockerfile .
@@ -91,7 +111,7 @@ test_passthrough:
 	sudo tests/test_passthrough.sh target/debug/examples/passthrough
 	sudo tests/test_passthrough.sh target/debug/examples/passthrough_fork
 
-test: pre mount_tests pjdfs_tests xfstests xfstests_async
+test: pre mount_tests pjdfs_tests xfstests xfstests_async xfstests_tokio
 	cargo test
 
 test_macos: pre

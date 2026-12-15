@@ -55,6 +55,7 @@ jobs:
           cargo check --all-targets --target=aarch64-linux-android
           cargo test --all --features=libfuse,${{ matrix.features }}
           cargo test --all --features=${{ matrix.features }}
+          cargo test --lib --features tokio asynchronous::
           cargo doc --all --no-deps --features=${{ matrix.features }}
           make test_passthrough
 
@@ -157,7 +158,9 @@ jobs:
         run: INTERACTIVE="" make pre
 
       - name: Unit tests
-        run: cargo test --lib
+        run: |
+          cargo test --lib
+          cargo test --lib --features tokio asynchronous::
 
       # fuser mounts with macFUSE's FSKit backend, whose extensions must be enabled
       - name: Enable macFUSE FSKit extensions
@@ -271,6 +274,7 @@ jobs:
             cargo build --all --all-targets
             cargo doc --all --no-deps
             cargo test --all --all-targets -- --skip=mnt::test::mount_unmount
+            cargo test --lib --features tokio asynchronous::
             sudo cargo run -p fuser-tests -- bsd-mount
             sudo ./tests/bsd_pjdfs.sh
             # Clean up root-owned files so cross-platform-actions rsync teardown doesn't fail
@@ -301,7 +305,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       matrix:
-        test_group: [mount_tests, pjdfs_tests, xfstests, xfstests_async]
+        test_group: [mount_tests, pjdfs_tests, xfstests, xfstests_async, xfstests_tokio]
 
     steps:
       # https://github.com/marketplace/actions/maximize-build-disk-space-only-remove-unwanted-software

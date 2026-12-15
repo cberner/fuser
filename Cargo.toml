@@ -35,7 +35,7 @@ parking_lot = "0.12.5"
 ref-cast = "1.0.27"
 serde = { version = "1.0.229", features = ["std", "derive"], optional = true }
 smallvec = "1.16.6"
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync"], optional = true }
 zerocopy = { version = "0.8.64", features = ["derive"] }
 nix = { version = "0.32.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
 
@@ -46,6 +46,8 @@ rmp-serde = "1.3.1"
 serde = { version = "1.0.229", features = ["std", "derive"] }
 tempfile = "3.27.0"
 nix = { version = "0.32.0", features = ["poll", "fs", "ioctl"] }
+# The locks of the examples and of the tests of the async API, which need no runtime
+tokio = { version = "1.54.1", features = ["sync"] }
 
 [build-dependencies]
 pkg-config = "0.3.34"
@@ -59,6 +61,9 @@ libfuse = []
 libfuse2 = ["libfuse"]
 libfuse3 = ["libfuse"]
 serializable = ["serde"]
+# Run the methods of an `AsyncFilesystem` as tasks of a tokio runtime. Without it, each runs on
+# the session thread that read its request
+tokio = ["dep:tokio"]
 
 [[example]]
 name = "async_hello"
@@ -83,3 +88,7 @@ name = "passthrough"
 
 [[example]]
 name = "passthrough_fork"
+
+[package.metadata.docs.rs]
+# For `AsyncAdapter::with_runtime()`, which only exists with it
+features = ["tokio"]

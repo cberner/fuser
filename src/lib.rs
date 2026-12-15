@@ -89,12 +89,12 @@ pub use crate::whence::Whence;
 pub use crate::xattr_flags::XattrFlags;
 
 mod access_flags;
+/// The async API: [`asynchronous::AsyncFilesystem`], and the [`asynchronous::AsyncAdapter`] that
+/// serves one
+pub mod asynchronous;
 mod bsd_file_flags;
 mod channel;
 mod dev_fuse;
-/// The async API: [`experimental::AsyncFilesystem`], and the [`experimental::TokioAdapter`] that
-/// serves one
-pub mod experimental;
 mod fallocate_flags;
 mod forget;
 mod interrupt;
