@@ -43,6 +43,9 @@ New features:
 * Add `AsyncFilesystem::readlink()`, `statfs()` and `access()` to the experimental async API, with
   the defaults of `Filesystem`: `statfs()` describes an empty filesystem, and the other two answer
   `ENOSYS`
+* Add `AsyncFilesystem::poll()`, `ioctl()`, `bmap()` and, on macOS, `setvolname()` to the
+  experimental async API, with the defaults of `Filesystem`. `poll()` is given a `PollNotifier`
+  only when something waits for the file, and `ioctl()` answers with an `IoctlResponse`
 * Add `AsyncFilesystem::setxattr()`, `getxattr()`, `listxattr()` and `removexattr()` to the
   experimental async API. `getxattr()` returns the value and `listxattr()` the names, and the
   kernel is answered from them whether it asked for the data or only for its length.
