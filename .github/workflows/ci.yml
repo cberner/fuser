@@ -55,7 +55,6 @@ jobs:
           cargo check --all-targets --target=aarch64-linux-android
           cargo test --all --features=libfuse,${{ matrix.features }}
           cargo test --all --features=${{ matrix.features }}
-          cargo test --lib --features experimental experimental::
           cargo doc --all --no-deps --features=${{ matrix.features }}
           make test_passthrough
 
@@ -302,7 +301,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       matrix:
-        test_group: [mount_tests, pjdfs_tests, xfstests]
+        test_group: [mount_tests, pjdfs_tests, xfstests, xfstests_async]
 
     steps:
       # https://github.com/marketplace/actions/maximize-build-disk-space-only-remove-unwanted-software

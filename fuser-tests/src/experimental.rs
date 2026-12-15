@@ -1,4 +1,4 @@
-//! Experimental mount tests
+//! Mount tests of the async API
 
 use std::fmt::Write;
 
@@ -26,28 +26,13 @@ pub(crate) async fn run_experimental_tests(libfuse: Libfuse) -> anyhow::Result<(
     fuse_conf_write_user_allow_other().await?;
 
     // Tests without libfuse feature (pure Rust implementation)
-    run_test(&[Feature::Experimental], Unmount::Manual, Fusermount::False).await?;
-    run_test(
-        &[Feature::Experimental],
-        Unmount::Auto,
-        libfuse.fusermount(),
-    )
-    .await?;
-    test_no_user_allow_other(&[Feature::Experimental], &libfuse).await?;
+    run_test(&[], Unmount::Manual, Fusermount::False).await?;
+    run_test(&[], Unmount::Auto, libfuse.fusermount()).await?;
+    test_no_user_allow_other(&[], &libfuse).await?;
 
     // Tests with libfuse
-    run_test(
-        &[libfuse.feature(), Feature::Experimental],
-        Unmount::Manual,
-        Fusermount::False,
-    )
-    .await?;
-    run_test(
-        &[libfuse.feature(), Feature::Experimental],
-        Unmount::Auto,
-        libfuse.fusermount(),
-    )
-    .await?;
+    run_test(&[libfuse.feature()], Unmount::Manual, Fusermount::False).await?;
+    run_test(&[libfuse.feature()], Unmount::Auto, libfuse.fusermount()).await?;
 
     if let Libfuse::Libfuse3 = libfuse {
         run_allow_root_test().await?;
@@ -156,9 +141,9 @@ async fn test_no_user_allow_other(features: &[Feature], libfuse: &Libfuse) -> an
 
     let simple_exe = cargo_build_example("simple", features).await?;
 
-    // Run the simple example as fusertestnoallow
+    // Run the simple example as fusertestnoallow, through the async API
     let run_command = format!(
-        "{} --auto-unmount -vvv --data-dir {} --mount-point {}",
+        "{} --async --auto-unmount -vvv --data-dir {} --mount-point {}",
         simple_exe.display(),
         data_dir.path().display(),
         mount_dir.path().display()
@@ -193,8 +178,7 @@ async fn run_allow_root_test() -> anyhow::Result<()> {
     let mount_dir = CanonicalTempDir::for_user("fusertest1").await?;
     eprintln!("Mount dir: {}", mount_dir.path().display());
 
-    let async_hello_exe =
-        cargo_build_example("async_hello", &[Feature::Libfuse3, Feature::Experimental]).await?;
+    let async_hello_exe = cargo_build_example("async_hello", &[Feature::Libfuse3]).await?;
 
     // Run the async_hello example as fusertest1 with --allow-root
     let run_command = format!(

@@ -13,7 +13,9 @@ export RUST_BACKTRACE=1
 DATA_DIR=$(mktemp --directory)
 DIR=$(mktemp --directory)
 
-fuser -vvv --auto-unmount --suid --data-dir $DATA_DIR --mount-point $DIR > /code/logs/mount.log 2>&1 &
+# FUSER_API_OPTIONS says which API serves the filesystem. Empty, it is `Filesystem`. `--async`
+# is the async API
+fuser -vvv --auto-unmount --suid $FUSER_API_OPTIONS --data-dir $DATA_DIR --mount-point $DIR > /code/logs/mount.log 2>&1 &
 FUSE_PID=$!
 sleep 0.5
 

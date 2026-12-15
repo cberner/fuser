@@ -3,6 +3,9 @@
 ## Unreleased
 
 Breaking changes:
+* The `experimental` feature is removed, and the async API of `fuser::experimental` is part of
+  every build. Remove `"experimental"` from the features of a dependency on fuser. `tokio`, which
+  the feature turned on, is now a dependency of every build
 * `AsyncFilesystem::read()` of the experimental async API returns a `ReadResponse` instead of
   filling a `Vec<u8>`. `ReadResponse::new()` takes whatever holds the bytes and keeps it until the
   kernel is answered, so that bytes that exist already, as in a cache or in a buffer pool of the

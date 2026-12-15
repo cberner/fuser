@@ -13,7 +13,6 @@ pub struct Forget {
 }
 
 impl Forget {
-    #[cfg(feature = "experimental")]
     pub(crate) fn new(ino: INodeNo, nlookup: u64) -> Self {
         Self {
             inner: fuse_forget_one {
