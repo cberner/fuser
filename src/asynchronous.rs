@@ -580,6 +580,10 @@ impl ReadResponse {
     /// shares or lends bytes that exist already, without a copy of them: an `Arc<[u8]>`, a
     /// `&'static [u8]`, or a buffer from a pool of the filesystem's own, which goes back to
     /// the pool when dropped.
+    ///
+    /// `data` may hold more bytes than the read asked for, such as all of the file from the
+    /// offset of the read on. The kernel is then answered with as many as it asked for,
+    /// from the start of `data`.
     pub fn new(data: impl AsRef<[u8]> + Send + 'static) -> Self {
         Self {
             data: Box::new(data),
@@ -1584,7 +1588,11 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         self.spawn(async move {
             let read = inner.read(&context, ino, fh, offset, size, flags, lock_owner);
             match request.run(read).await {
-                Ok(response) => reply.data(response.data()),
+                Ok(response) => {
+                    // The kernel refuses a reply that holds more than it asked for
+                    let data = response.data();
+                    reply.data(&data[..data.len().min(size as usize)]);
+                }
                 Err(e) => reply.error(e),
             }
         });
@@ -2586,6 +2594,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Read `size` bytes at `offset` of an open file. [`Filesystem::read`] says what a
     /// shorter read means. The response takes the bytes from wherever the filesystem has
     /// them: see [`ReadResponse::new`].
+    ///
+    /// A response may hold more than `size` bytes. Only the first `size` of them are sent
+    /// to the kernel, which refuses a longer reply.
     ///
     /// The default answers `ENOSYS`.
     fn read(
@@ -3977,6 +3988,78 @@ mod tests {
                 _dropped: OnDrop(self.0.clone()),
             };
             Ok(ReadResponse::new(held))
+        }
+    }
+
+    /// What is left of a file from an offset on
+    struct Rest {
+        file: Arc<[u8]>,
+        offset: usize,
+    }
+
+    impl AsRef<[u8]> for Rest {
+        fn as_ref(&self) -> &[u8] {
+            &self.file[self.offset..]
+        }
+    }
+
+    /// Has one file, by every name. Its `read` lends all of the file from the offset on,
+    /// however little was asked for
+    struct Lender(Arc<[u8]>);
+
+    impl Lender {
+        fn file(&self) -> FileAttr {
+            FileAttr {
+                size: self.0.len() as u64,
+                ..ANSWER
+            }
+        }
+    }
+
+    impl AsyncFilesystem for Lender {
+        async fn lookup(&self, _: &RequestContext, _: INodeNo, _: &OsStr) -> Result<EntryResponse> {
+            Ok(EntryResponse::new(
+                ATTR_TTL,
+                ENTRY_TTL,
+                self.file(),
+                Generation(0),
+            ))
+        }
+
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            let root = FileAttr {
+                ino: INodeNo::ROOT,
+                kind: FileType::Directory,
+                ..ANSWER
+            };
+            let attr = if ino == INodeNo::ROOT {
+                root
+            } else {
+                self.file()
+            };
+            Ok(AttrResponse::new(ATTR_TTL, attr))
+        }
+
+        async fn read(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            _: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            let rest = Rest {
+                file: self.0.clone(),
+                offset: (offset as usize).min(self.0.len()),
+            };
+            Ok(ReadResponse::new(rest))
         }
     }
 
@@ -5437,6 +5520,25 @@ mod tests {
         assert_eq!(reply(&mut kernel), (0, b"a fi".to_vec()));
         let dropped = received.recv_timeout(Duration::from_secs(10));
         assert_eq!(dropped, Ok(Event::Dropped));
+    }
+
+    /// A `read` may respond with more bytes than were asked for. The kernel is answered with
+    /// as many as it asked for, as it refuses a longer reply
+    #[test]
+    fn a_read_is_answered_with_no_more_than_was_asked_for() {
+        let (se, mut kernel) = event_loop(Lender(CONTENT.into()));
+        let mut read = |offset, size| {
+            // fuse_read_in is a handle, an offset, a size and flags, then a lock owner and
+            // more flags
+            let read_in = [0, offset, pair(size, 0), 0, 0];
+            dispatch(&se, raw_request(fuse_opcode::FUSE_READ, 2, &read_in));
+            reply(&mut kernel)
+        };
+
+        assert_eq!(read(11, 4), (0, b"a fi".to_vec()));
+        // Less is left of the file than was asked for
+        assert_eq!(read(11, 4096), (0, b"a file".to_vec()));
+        assert_eq!(read(11, 0), (0, vec![]));
     }
 
     /// A write, a flush and the two kinds of fsync reach their methods with what the kernel
@@ -7146,6 +7248,30 @@ mod tests {
 
         let offered = destroyed.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(offered.unwrap().contains(InitFlags::FUSE_POSIX_LOCKS));
+    }
+
+    /// A file that is larger than one read is read whole from a mounted filesystem whose
+    /// `read` responds with all the rest of the file each time
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_is_read_whole_where_each_read_responds_with_all_the_rest() {
+        use std::mem::ManuallyDrop;
+
+        // More than the kernel asks for in one read
+        let content: Arc<[u8]> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let lender = AsyncAdapter::new(Lender(content.clone()));
+        let bg = Session::new(lender, tmp.path(), &Config::default())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let read = std::fs::read(tmp.path().join("file"));
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        let read = read.unwrap();
+        assert_eq!(read.len(), content.len());
+        assert!(read == *content);
     }
 
     /// Has `SIGUSR1` handled by a handler that does nothing, without `SA_RESTART`: sent to a

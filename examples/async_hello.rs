@@ -117,7 +117,8 @@ impl AsyncFilesystem for HelloFS {
         _lock: Option<LockOwner>,
     ) -> asynchronous::Result<ReadResponse> {
         if ino.0 == 2 {
-            // Lent as it is, without a copy
+            // All of the file from `offset` on, lent as it is, without a copy. The kernel is
+            // sent no more of it than the `size` it asked for
             let content = &HELLO_TXT_CONTENT.as_bytes()[offset as usize..];
             Ok(ReadResponse::new(content))
         } else {

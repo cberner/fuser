@@ -98,6 +98,9 @@ New features:
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
   the crate. It is renamed from `ForgetOne` to `Forget`, and its `nodeid()` to `ino()`
+* `AsyncFilesystem::read()` may respond with more bytes than were asked for, such as all of the
+  file from the offset on. The kernel is sent as many as it asked for. Such a read used to fail
+  with `EIO`
 
 ## 0.20.0 - 2026-12-13
 
