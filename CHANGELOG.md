@@ -41,6 +41,9 @@ New features:
   configure the connection through `KernelConfig`, and fail the mount. `destroy()` runs once no
   other method does: when the filesystem is unmounted, the methods of requests that still run are
   dropped, as when interrupted, and forgets, releases and what is uninterruptible are waited for
+* Add `TokioAdapter::with_runtime()` to the experimental async API, which runs the filesystem on
+  a tokio runtime of the caller's instead of one that the adapter starts. A `TokioAdapter` can
+  now be dropped in async code, where it used to panic
 * `AsyncFilesystem::lookup()`, `getattr()`, `read()` and `readdir()` have defaults, which answer
   `ENOSYS` as those of `Filesystem` do, so that an async filesystem implements only the methods
   it needs
