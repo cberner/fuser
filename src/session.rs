@@ -67,7 +67,9 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// The spawned session this thread runs, or 0. Set on the session's background
-    /// thread and inherited by its worker threads, which run the filesystem callbacks
+    /// thread and inherited by its worker threads, which run the filesystem callbacks.
+    /// Also set on a thread of an async runtime while it runs a method of the session's
+    /// filesystem: see `in_session`
     static CURRENT_SESSION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -79,6 +81,23 @@ pub(crate) fn current_session() -> u64 {
 /// Has this thread, which runs filesystem callbacks, count as one of the session `id`'s own
 pub(crate) fn set_current_session(id: u64) {
     CURRENT_SESSION.set(id);
+}
+
+/// Runs `callback` with this thread counting as one of the session `id`'s own, and as what
+/// it was before once `callback` has returned or panicked. For a callback of the filesystem
+/// that runs on a thread that is not the session's, such as one of an async runtime
+#[cfg(feature = "tokio")]
+pub(crate) fn in_session<O>(id: u64, callback: impl FnOnce() -> O) -> O {
+    struct Restore(u64);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT_SESSION.set(self.0);
+        }
+    }
+
+    let _restore = Restore(CURRENT_SESSION.replace(id));
+    callback()
 }
 
 /// The minimum write size the kernel will honor: process_init_reply() in the
@@ -775,9 +794,10 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
 /// which guarantees that `Filesystem::destroy` has run when drop returns. The
 /// session's own threads, which run the filesystem callbacks and `destroy`, cannot
 /// wait for it to end: dropped there, it unmounts and leaves the session to end on
-/// its own, and `join` and `umount_and_join` return an error. Waiting can still
-/// deadlock if the dropping thread holds something `destroy` or a callback in
-/// progress needs, such as a lock. For a session created via
+/// its own, and `join` and `umount_and_join` return an error. The same goes for a
+/// method of an [`AsyncFilesystem`](crate::asynchronous::AsyncFilesystem), whichever
+/// thread runs it. Waiting can still deadlock if the dropping thread holds something
+/// `destroy` or a callback in progress needs, such as a lock. For a session created via
 /// `Session::from_fd` there is no mount to remove, so dropping cannot end the
 /// session and leaves its thread detached; end the session externally and use
 /// `join` to wait for it instead. The thread is likewise left detached, with a

@@ -899,8 +899,10 @@ fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
 /// one as a task of a tokio runtime
 #[cfg(feature = "tokio")]
 mod executor {
+    use std::future::poll_fn;
     use std::io;
     use std::panic::resume_unwind;
+    use std::pin::pin;
     use std::sync::Arc;
     use std::thread;
 
@@ -909,6 +911,8 @@ mod executor {
     use tokio::sync::RwLock;
 
     use crate::Errno;
+    use crate::session::current_session;
+    use crate::session::in_session;
 
     #[derive(Debug)]
     pub(super) struct Executor {
@@ -957,9 +961,15 @@ mod executor {
             // tasks they start. Never refused, as only `finish` holds it for writing, and no
             // handler runs once that is called
             let running = self.running.clone().try_read_owned();
+            // The session whose thread this is: the one that the method is run for
+            let session = current_session();
             self.runtime.spawn(async move {
                 let _running = running;
-                method.await;
+                let mut method = pin!(method);
+                // A thread of the runtime counts as one of the session's own while it runs
+                // the method. A `BackgroundSession` that the method drops or joins then
+                // does not wait for the session, which waits for the method in turn
+                poll_fn(|context| in_session(session, || method.as_mut().poll(context))).await;
             });
         }
 
@@ -3348,6 +3358,8 @@ mod tests {
     use zerocopy::FromZeros;
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::BackgroundSession;
     use crate::Config;
     use crate::InitFlags;
     use crate::Session;
@@ -6954,6 +6966,77 @@ mod tests {
         assert!(threads.try_recv().is_err());
     }
 
+    /// Sends which session the thread that runs its `getattr` counts as one of: when the
+    /// method starts, and when it runs on after a wait
+    #[cfg(feature = "tokio")]
+    struct SessionTeller(mpsc::Sender<u64>);
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for SessionTeller {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            self.0.send(crate::session::current_session()).unwrap();
+            tokio::task::yield_now().await;
+            self.0.send(crate::session::current_session()).unwrap();
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// A thread of the runtime counts as one of the session's own while it runs a method
+    /// that the session asked for, and as what it was before whenever it does not
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn a_thread_of_the_runtime_counts_as_the_sessions_only_while_it_runs_a_method() {
+        use crate::session::current_session;
+        use crate::session::set_current_session;
+
+        // No session that is spawned is given these
+        const SESSION: u64 = u64::MAX;
+        const OTHER: u64 = u64::MAX - 1;
+
+        // Runs its tasks on the thread that blocks on it, which is this one
+        let given = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (sessions, told) = mpsc::channel();
+        let adapter = AsyncAdapter::with_runtime(SessionTeller(sessions), given.handle().clone());
+        let (se, mut kernel) = event_loop_with(adapter);
+        // The request is read on a thread of the session
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                set_current_session(SESSION);
+                dispatch(&se, getattr_request(INodeNo::ROOT));
+            });
+        });
+
+        let before = current_session();
+        set_current_session(OTHER);
+        let mut in_the_method = vec![];
+        let mut out_of_it = vec![];
+        given.block_on(async {
+            // Takes turns with the method on this thread, until the method has returned
+            for _ in 0..100 {
+                if in_the_method.len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                in_the_method.extend(told.try_iter());
+                out_of_it.push(current_session());
+            }
+        });
+        let after = current_session();
+        set_current_session(before);
+
+        assert_eq!(in_the_method, [SESSION, SESSION]);
+        assert_eq!(out_of_it, vec![OTHER; out_of_it.len()]);
+        assert_eq!(after, OTHER);
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+    }
+
     /// Sends on the thread that runs each of its `init`, its `getattr` and its `destroy`
     #[cfg(not(feature = "tokio"))]
     struct ThreadTeller(mpsc::Sender<thread::ThreadId>);
@@ -7415,5 +7498,137 @@ mod tests {
         assert_eq!(meanwhile, Err(mpsc::RecvTimeoutError::Timeout));
         assert_eq!(closed, 0, "close(2) failed: {error}");
         assert_eq!(releasing, Ok(Event::Started));
+    }
+
+    /// What a `SelfEnding` reports
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, PartialEq)]
+    enum Ending {
+        /// Its session was ended, which failed with this kind of error if with any
+        Ended(Option<ErrorKind>),
+        Destroyed,
+    }
+
+    /// Holds the session that serves it, and ends it as `end` says when a directory is
+    /// released. The kernel waits for no `releasedir`, so that no process is left to wait
+    /// for one that never returns
+    #[cfg(target_os = "linux")]
+    struct SelfEnding {
+        session: Arc<Mutex<Option<BackgroundSession>>>,
+        end: fn(BackgroundSession) -> io::Result<()>,
+        endings: mpsc::Sender<Ending>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl AsyncFilesystem for SelfEnding {
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            let directory = FileAttr {
+                ino,
+                kind: FileType::Directory,
+                ..ANSWER
+            };
+            Ok(AttrResponse::new(ATTR_TTL, directory))
+        }
+
+        async fn releasedir(&self, _: INodeNo, _: FileHandle, _: OpenFlags) -> Result<()> {
+            let session = self.session.lock().take();
+            if let Some(session) = session {
+                let failed = (self.end)(session).err();
+                let _ = self
+                    .endings
+                    .send(Ending::Ended(failed.map(|error| error.kind())));
+            }
+            Ok(())
+        }
+
+        async fn destroy(&self) {
+            let _ = self.endings.send(Ending::Destroyed);
+        }
+    }
+
+    /// Mounts a `SelfEnding` and has a directory of it released. Returns what the filesystem
+    /// then reports: that `end` returned, and that the filesystem was destroyed. `None` is
+    /// what it did not report in time
+    #[cfg(target_os = "linux")]
+    fn end_in_a_method(end: fn(BackgroundSession) -> io::Result<()>) -> [Option<Ending>; 2] {
+        use std::mem::ManuallyDrop;
+
+        let (endings, reported) = mpsc::channel();
+        let session = Arc::new(Mutex::new(None));
+        let fs = SelfEnding {
+            session: session.clone(),
+            end,
+            endings,
+        };
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        let bg = Session::new(AsyncAdapter::new(fs), &mountpoint, &Config::default())
+            .unwrap()
+            .spawn()
+            .unwrap();
+        *session.lock() = Some(bg);
+
+        // Released once it is closed
+        drop(File::open(&mountpoint).unwrap());
+        let reports = [(); 2].map(|()| reported.recv_timeout(Duration::from_secs(10)).ok());
+        if reports[1].is_some() {
+            ManuallyDrop::into_inner(tmp);
+        } else {
+            // A session that waits for itself may never have unmounted, and nothing else does
+            let _ = nix::mount::umount2(&mountpoint, nix::mount::MntFlags::MNT_DETACH);
+        }
+        reports
+    }
+
+    /// A method drops the session that serves its filesystem. The drop does not wait for
+    /// the session to end, as the session waits for the method. The session ends once the
+    /// method has returned
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_that_is_dropped_in_a_method_is_not_waited_for() {
+        let reports = end_in_a_method(|session| {
+            drop(session);
+            Ok(())
+        });
+        assert_eq!(
+            reports,
+            [Some(Ending::Ended(None)), Some(Ending::Destroyed)]
+        );
+    }
+
+    /// A method cannot wait for the session that serves its filesystem to end, as the
+    /// session waits for the method. `join` fails at once, and the session that it was
+    /// given is dropped, which unmounts the filesystem
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn join_in_a_method_fails_and_does_not_wait() {
+        let reports = end_in_a_method(BackgroundSession::join);
+        assert_eq!(
+            reports,
+            [
+                Some(Ending::Ended(Some(ErrorKind::Deadlock))),
+                Some(Ending::Destroyed)
+            ]
+        );
+    }
+
+    /// As `join` does, `umount_and_join` fails at once in a method. The filesystem is
+    /// unmounted all the same
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn umount_and_join_in_a_method_fails_and_does_not_wait() {
+        let reports = end_in_a_method(BackgroundSession::umount_and_join);
+        assert_eq!(
+            reports,
+            [
+                Some(Ending::Ended(Some(ErrorKind::Deadlock))),
+                Some(Ending::Destroyed)
+            ]
+        );
     }
 }

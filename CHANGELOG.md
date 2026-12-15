@@ -101,6 +101,11 @@ Bug fixes:
 * `AsyncFilesystem::read()` may respond with more bytes than were asked for, such as all of the
   file from the offset on. The kernel is sent as many as it asked for. Such a read used to fail
   with `EIO`
+* A method of an `AsyncFilesystem` that runs as a tokio task may drop the `BackgroundSession` of
+  its own filesystem. The drop does not wait for the session, which ends once the method has
+  returned, and `join()` and `umount_and_join()` fail there with a `Deadlock` error, as in a
+  callback of a `Filesystem`. All three used to wait for the session, which waits for the
+  method: they stalled for seconds, or never returned
 
 ## 0.20.0 - 2026-12-13
 
