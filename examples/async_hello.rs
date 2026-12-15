@@ -16,6 +16,7 @@ use fuser::OpenFlags;
 use fuser::experimental;
 use fuser::experimental::AsyncFilesystem;
 use fuser::experimental::AttrResponse;
+use fuser::experimental::DirEntList;
 use fuser::experimental::DirEntListBuilder;
 use fuser::experimental::EntryResponse;
 use fuser::experimental::ReadResponse;
@@ -130,8 +131,8 @@ impl AsyncFilesystem for HelloFS {
         ino: INodeNo,
         _file_handle: FileHandle,
         offset: u64,
-        mut builder: DirEntListBuilder<'_>,
-    ) -> experimental::Result<()> {
+        mut builder: DirEntListBuilder,
+    ) -> experimental::Result<DirEntList> {
         if ino != INodeNo::ROOT {
             return Err(Errno::ENOENT);
         }
@@ -148,7 +149,7 @@ impl AsyncFilesystem for HelloFS {
                 break;
             }
         }
-        Ok(())
+        Ok(builder.build())
     }
 }
 

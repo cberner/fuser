@@ -60,6 +60,7 @@ use crate::ReplyBmap;
 use crate::ReplyCreate;
 use crate::ReplyData;
 use crate::ReplyDirectory;
+use crate::ReplyDirectoryPlus;
 use crate::ReplyEmpty;
 use crate::ReplyEntry;
 use crate::ReplyIoctl;
@@ -80,6 +81,8 @@ use crate::Whence;
 use crate::WriteFlags;
 use crate::XattrFlags;
 use crate::channel::ChannelSender;
+use crate::ll::ResponseData;
+use crate::ll::reply;
 use crate::ll::reply::mode_from_kind_and_perm;
 
 pub type Result<T> = std::result::Result<T, Errno>;
@@ -231,11 +234,17 @@ impl From<&Request> for RequestContext {
     }
 }
 
-pub struct DirEntListBuilder<'a> {
-    entries: &'a mut ReplyDirectory,
+/// Collects the entries that [`AsyncFilesystem::readdir`] answers with.
+///
+/// `readdir()` is given a builder that is empty, and that has room for as many bytes of
+/// entries as the kernel asked for. The method adds entries with [`add()`](Self::add),
+/// and then returns the list that [`build()`](Self::build) makes of them.
+#[derive(Debug)]
+pub struct DirEntListBuilder {
+    entries: reply::DirEntList,
 }
 
-impl DirEntListBuilder<'_> {
+impl DirEntListBuilder {
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
@@ -247,7 +256,8 @@ impl DirEntListBuilder<'_> {
         kind: FileType,
         name: T,
     ) -> bool {
-        self.entries.add(ino, offset, kind, name)
+        let entry = reply::DirEntry::new(ino, reply::DirEntOffset(offset), kind, name.as_ref());
+        self.entries.push(&entry)
     }
 
     /// Bytes still available for entries in this reply.
@@ -260,7 +270,82 @@ impl DirEntListBuilder<'_> {
     pub fn remaining_capacity(&self) -> usize {
         self.entries.remaining_capacity()
     }
+
+    /// Makes the list of the entries that were added, for
+    /// [`readdir`](AsyncFilesystem::readdir) to return.
+    #[must_use]
+    pub fn build(self) -> DirEntList {
+        DirEntList(self.entries)
+    }
 }
+
+/// The entries of a directory: the response from [`AsyncFilesystem::readdir`].
+///
+/// [`DirEntListBuilder::build`] makes one.
+#[derive(Debug)]
+pub struct DirEntList(reply::DirEntList);
+
+/// Collects the entries that [`AsyncFilesystem::readdirplus`] answers with.
+///
+/// `readdirplus()` is given a builder that is empty, and that has room for as many bytes
+/// of entries as the kernel asked for. The method adds entries with [`add()`](Self::add),
+/// and then returns the list that [`build()`](Self::build) makes of them.
+#[derive(Debug)]
+pub struct DirEntPlusListBuilder {
+    entries: reply::DirEntPlusList,
+}
+
+impl DirEntPlusListBuilder {
+    /// Adds an entry, with the attributes of its file, to the reply.
+    ///
+    /// `name` is the name of the entry. `entry` is what
+    /// [`lookup`](AsyncFilesystem::lookup) would answer for that name.
+    ///
+    /// `offset` is a number that the filesystem chooses for the entry. When the kernel
+    /// wants the entries that come after this one, it calls
+    /// [`readdirplus`](AsyncFilesystem::readdirplus) again with this number as its
+    /// `offset`.
+    ///
+    /// Returns `true` if the entry did not fit in the reply. The entry was then not added,
+    /// and the filesystem should stop adding entries.
+    #[must_use]
+    pub fn add<T: AsRef<OsStr>>(&mut self, offset: u64, name: T, entry: &EntryResponse) -> bool {
+        self.entries.push(&reply::DirEntryPlus::new(
+            entry.attr.ino,
+            entry.generation,
+            reply::DirEntOffset(offset),
+            name.as_ref(),
+            entry.entry_ttl,
+            (&entry.attr).into(),
+            entry.attr_ttl,
+        ))
+    }
+
+    /// Bytes still available for entries in this reply.
+    ///
+    /// Before any entry is added, this is the size of the buffer that the kernel asked
+    /// for. Each entry takes a fixed header plus its name, rounded up for alignment. A
+    /// filesystem that has to fetch the attributes of each entry can use this number to
+    /// fetch no more than will fit. [`add()`](Self::add) still decides whether a
+    /// particular entry fits.
+    pub fn remaining_capacity(&self) -> usize {
+        self.entries.remaining_capacity()
+    }
+
+    /// Makes the list of the entries that were added, for
+    /// [`readdirplus`](AsyncFilesystem::readdirplus) to return.
+    #[must_use]
+    pub fn build(self) -> DirEntPlusList {
+        DirEntPlusList(self.entries)
+    }
+}
+
+/// The entries of a directory, each with the attributes of its file: the response from
+/// [`AsyncFilesystem::readdirplus`].
+///
+/// [`DirEntPlusListBuilder::build`] makes one.
+#[derive(Debug)]
+pub struct DirEntPlusList(reply::DirEntPlusList);
 
 /// A directory entry and the inode it leads to: the response from
 /// [`lookup`](AsyncFilesystem::lookup), which finds one, and from
@@ -1363,17 +1448,37 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
+        reply: ReplyDirectory,
     ) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let builder = DirEntListBuilder {
-                entries: &mut reply,
-            };
+            let (reply, entries) = reply.into_parts();
+            let builder = DirEntListBuilder { entries };
             let readdir = inner.readdir(&context, ino, fh, offset, builder);
             match request.run(readdir).await {
-                Ok(()) => reply.ok(),
+                Ok(list) => reply.send_ll(&ResponseData::from(list.0)),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn readdirplus(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        reply: ReplyDirectoryPlus,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let (reply, entries) = reply.into_parts();
+            let builder = DirEntPlusListBuilder { entries };
+            let readdirplus = inner.readdirplus(&context, ino, fh, offset, builder);
+            match request.run(readdirplus).await {
+                Ok(list) => reply.send_ll(&ResponseData::from(list.0)),
                 Err(e) => reply.error(e),
             }
         });
@@ -2379,8 +2484,19 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         )
     }
 
-    /// Use the builder to construct a directory listing and then return it.
-    /// Be sure to check if the builder has become full
+    /// Read a directory.
+    ///
+    /// `builder` is empty, and has room for as many bytes of entries as the kernel asked
+    /// for. Add the entries of the directory to it, and stop when
+    /// [`DirEntListBuilder::add`] returns `true`, which says that the reply is full. Then
+    /// return the list that [`DirEntListBuilder::build`] makes. The kernel is sent the
+    /// list that this method returns, and nothing if it returns an error.
+    ///
+    /// `offset` says where to start. It is 0 at the start of the directory. Otherwise it
+    /// is the number that an earlier call gave to `add()` for an entry, and this call
+    /// starts with the entry that comes after that one.
+    ///
+    /// Add nothing once no entries are left: an empty list ends the listing.
     ///
     /// The default answers `ENOSYS`.
     fn readdir(
@@ -2389,10 +2505,80 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         ino: INodeNo,
         file_handle: FileHandle,
         offset: u64,
-        _builder: DirEntListBuilder<'_>,
-    ) -> impl Future<Output = Result<()>> + Send {
+        _builder: DirEntListBuilder,
+    ) -> impl Future<Output = Result<DirEntList>> + Send {
         async move {
             warn!("[Not Implemented] readdir(ino: {ino:#x?}, fh: {file_handle}, offset: {offset})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Read a directory, and get the attributes of each entry along with its name.
+    ///
+    /// This does the work of [`readdir`](Self::readdir) and of a
+    /// [`lookup`](Self::lookup) of every entry, in one request. It helps a program that
+    /// lists a directory and then examines each file in it, as `ls -l` does. The kernel
+    /// then has no need to look up the entries one by one.
+    ///
+    /// `ino`, `file_handle` and `offset` mean what they do for `readdir()`, and `builder`
+    /// is used in the same way. It is empty, and has room for as many bytes of entries as
+    /// the kernel asked for. Add the entries to it, and stop when
+    /// [`DirEntPlusListBuilder::add`] returns `true`, which says that the reply is full.
+    /// Then return the list that [`DirEntPlusListBuilder::build`] makes. The kernel is
+    /// sent the list that this method returns, and nothing if it returns an error.
+    ///
+    /// Add nothing once no entries are left: an empty list ends the listing.
+    ///
+    /// # When the kernel asks for it
+    ///
+    /// The kernel sends this request only if [`init`](Self::init) asked for
+    /// `InitFlags::FUSE_DO_READDIRPLUS`. It then uses this method for every read of a
+    /// directory, and no longer calls `readdir()`.
+    ///
+    /// If `init()` also asked for `InitFlags::FUSE_READDIRPLUS_AUTO`, the kernel chooses
+    /// between the two methods for each read. The filesystem must then implement both.
+    ///
+    /// A filesystem that asks for the capability must implement this method. The kernel
+    /// does not fall back to `readdir()` when this method answers `ENOSYS`: reading the
+    /// directory fails.
+    ///
+    /// Only Linux sends this request. macOS and FreeBSD do not offer the capability, so
+    /// they always use `readdir()`.
+    ///
+    /// # Lookup counts
+    ///
+    /// Each entry that the kernel receives counts as one lookup of its inode, as if
+    /// `lookup()` had answered with it. The kernel gives that lookup back later through
+    /// [`forget`](Self::forget). A filesystem that counts lookups must add one for each
+    /// such entry.
+    ///
+    /// Some entries do not count:
+    ///
+    /// * The entries named `.` and `..` never count.
+    /// * An entry that did not fit, for which `add()` returned `true`, does not count.
+    /// * No entry counts if this method returns an error, or if the request is
+    ///   [interrupted](Self#interrupted-requests). The method then returns no list, so
+    ///   the kernel receives none of the entries, not even those that `add()` accepted.
+    ///
+    /// Because of the last case, count the lookups at a point after which the method can
+    /// neither fail nor be interrupted. The simplest way is to fetch everything first,
+    /// and then to add the entries, count them and return the list without an `.await`
+    /// in between.
+    ///
+    /// The default answers `ENOSYS`.
+    fn readdirplus(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        offset: u64,
+        _builder: DirEntPlusListBuilder,
+    ) -> impl Future<Output = Result<DirEntPlusList>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] readdirplus(ino: {ino:#x?}, fh: {file_handle}, \
+                offset: {offset})"
+            );
             Err(Errno::ENOSYS)
         }
     }
@@ -4370,13 +4556,15 @@ mod tests {
         let lookup = raw_request(fuse_opcode::FUSE_LOOKUP, 1, &[name]);
         assert_eq!(answer(lookup), not_implemented);
         assert_eq!(answer(getattr_request(INodeNo(2))), not_implemented);
-        // fuse_read_in, which both have, is a handle, an offset, a size and flags, then a
-        // lock owner and more flags
+        // fuse_read_in, which all three have, is a handle, an offset, a size and flags, then
+        // a lock owner and more flags
         let read_in = [0, 0, pair(4096, 0), 0, 0];
         let read = raw_request(fuse_opcode::FUSE_READ, 2, &read_in);
         assert_eq!(answer(read), not_implemented);
         let readdir = raw_request(fuse_opcode::FUSE_READDIR, 1, &read_in);
         assert_eq!(answer(readdir), not_implemented);
+        let readdirplus = raw_request(fuse_opcode::FUSE_READDIRPLUS, 1, &read_in);
+        assert_eq!(answer(readdirplus), not_implemented);
         let readlink = raw_request(fuse_opcode::FUSE_READLINK, 2, &[]);
         assert_eq!(answer(readlink), not_implemented);
         // fuse_access_in is the mask and padding
@@ -5616,6 +5804,294 @@ mod tests {
         let (se, mut kernel) = event_loop(Nothing);
         dispatch(&se, named(NEW));
         assert_eq!(reply(&mut kernel), (libc::ENOSYS, vec![]));
+    }
+
+    /// The names that a [`Listing`] lists, in their order. The inode of each is its place in
+    /// the list plus 10
+    const LISTED: [&str; 4] = [".", "..", "file", "a-longer-name"];
+
+    /// What a [`Listing`] was asked for, and the names that fit in its reply
+    type Listed = (INodeNo, FileHandle, u64, Vec<&'static str>);
+
+    /// A directory of [`LISTED`], with the attributes of each
+    struct Listing(mpsc::Sender<Listed>);
+
+    impl Listing {
+        /// What a lookup of the name at `index` would be answered with
+        fn entry(index: usize) -> EntryResponse {
+            let attr = FileAttr {
+                ino: INodeNo(10 + index as u64),
+                size: 100 + index as u64,
+                kind: if index < 2 {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                },
+                ..ANSWER
+            };
+            let attr_ttl = Duration::from_secs(1 + index as u64);
+            EntryResponse::new(attr_ttl, Duration::from_millis(500), attr, Generation(7))
+        }
+    }
+
+    impl AsyncFilesystem for Listing {
+        async fn readdir(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            offset: u64,
+            mut builder: DirEntListBuilder,
+        ) -> Result<DirEntList> {
+            let mut fitted = Vec::new();
+            for (index, name) in LISTED.iter().enumerate().skip(offset as usize) {
+                let attr = Self::entry(index).attr;
+                if builder.add(attr.ino, index as u64 + 1, attr.kind, name) {
+                    break;
+                }
+                fitted.push(*name);
+            }
+            self.0.send((ino, file_handle, offset, fitted)).unwrap();
+            if ino == FAULTY {
+                return Err(Errno::EPERM);
+            }
+            Ok(builder.build())
+        }
+
+        async fn readdirplus(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            offset: u64,
+            mut builder: DirEntPlusListBuilder,
+        ) -> Result<DirEntPlusList> {
+            let mut fitted = Vec::new();
+            for (index, name) in LISTED.iter().enumerate().skip(offset as usize) {
+                if builder.add(index as u64 + 1, name, &Self::entry(index)) {
+                    break;
+                }
+                fitted.push(*name);
+            }
+            self.0.send((ino, file_handle, offset, fitted)).unwrap();
+            if ino == FAULTY {
+                return Err(Errno::EPERM);
+            }
+            Ok(builder.build())
+        }
+    }
+
+    /// One entry of a reply to a readdirplus
+    #[derive(Debug, PartialEq)]
+    struct PlusEntry {
+        name: String,
+        offset: u64,
+        /// The inode and the type of the file, as the entry of the directory has them
+        listed_as: (INodeNo, u32),
+        /// The inode, its generation, and how long the attributes and the entry may be
+        /// cached, as a lookup is answered
+        entry: (INodeNo, Generation, Duration, Duration),
+        size: u64,
+    }
+
+    /// The entry that a [`Listing`] answers with for the name at `index`
+    fn listed(index: usize) -> PlusEntry {
+        let ino = INodeNo(10 + index as u64);
+        let file_type = if index < 2 {
+            libc::DT_DIR
+        } else {
+            libc::DT_REG
+        };
+        let attr_ttl = Duration::from_secs(1 + index as u64);
+        PlusEntry {
+            name: LISTED[index].to_string(),
+            offset: index as u64 + 1,
+            listed_as: (ino, file_type.into()),
+            entry: (ino, Generation(7), attr_ttl, Duration::from_millis(500)),
+            size: 100 + index as u64,
+        }
+    }
+
+    /// The bytes of a fuse_entry_out, which starts each entry of a reply to a readdirplus.
+    /// It is longer on macOS, whose attributes have more fields
+    const ENTRY_OUT: usize = size_of::<fuse_abi::fuse_entry_out>();
+
+    /// The bytes that an entry by the name `name` takes in a reply to a readdirplus: a
+    /// fuse_entry_out, a fuse_dirent of 24 bytes and the name, rounded up to 8 bytes
+    fn plus_entry_size(name: &str) -> usize {
+        (ENTRY_OUT + 24 + name.len()).next_multiple_of(8)
+    }
+
+    /// The entries of a reply to a readdirplus
+    fn plus_entries(mut reply: &[u8]) -> Vec<PlusEntry> {
+        let mut entries = Vec::new();
+        while !reply.is_empty() {
+            let word = |at: usize| u64::from_ne_bytes(reply[at..at + 8].try_into().unwrap());
+            let half = |at: usize| u32::from_ne_bytes(reply[at..at + 4].try_into().unwrap());
+            // The attributes of a fuse_entry_out come after 40 bytes, and start with the
+            // inode and the size. After the fuse_entry_out comes a fuse_dirent: the inode,
+            // the offset, the length of the name and the type. Then comes the name
+            let name_len = half(ENTRY_OUT + 16) as usize;
+            let name = &reply[ENTRY_OUT + 24..ENTRY_OUT + 24 + name_len];
+            let name = String::from_utf8(name.to_vec()).unwrap();
+            entries.push(PlusEntry {
+                offset: word(ENTRY_OUT + 8),
+                listed_as: (INodeNo(word(ENTRY_OUT)), half(ENTRY_OUT + 20)),
+                entry: entry(&reply[..ENTRY_OUT]),
+                size: word(48),
+                name: name.clone(),
+            });
+            reply = &reply[plus_entry_size(&name)..];
+        }
+        entries
+    }
+
+    /// A readdirplus of `ino` from `offset`, with room for `size` bytes of entries.
+    /// fuse_read_in is the handle, the offset, the size and flags, then a lock owner and
+    /// more flags
+    fn readdirplus_request(ino: INodeNo, offset: u64, size: u32) -> AlignedRequest {
+        let read_in = [FILE_HANDLE.0, offset, pair(size, 0), 0, 0];
+        raw_request(fuse_opcode::FUSE_READDIRPLUS, ino.0, &read_in)
+    }
+
+    /// What the kernel asks for reaches the filesystem, and each entry reaches the kernel
+    /// with all that a lookup of it would be answered with
+    #[test]
+    fn readdirplus_reaches_the_filesystem() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Listing(sender));
+        let asked = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut answer = |request| {
+            dispatch(&se, request);
+            let (error, entries) = reply(&mut kernel);
+            (error, plus_entries(&entries))
+        };
+        let directory = INodeNo(5);
+
+        let all = answer(readdirplus_request(directory, 0, 4096));
+        assert_eq!(asked(), (directory, FILE_HANDLE, 0, LISTED.to_vec()));
+        assert_eq!(all, (0, (0..4).map(listed).collect()));
+
+        // Past the last entry there is nothing to add, and the empty reply ends the listing
+        let end = answer(readdirplus_request(directory, 4, 4096));
+        assert_eq!(asked(), (directory, FILE_HANDLE, 4, vec![]));
+        assert_eq!(end, (0, vec![]));
+    }
+
+    /// An entry that does not fit is refused by the builder, and is not sent
+    #[test]
+    fn a_readdirplus_reply_holds_what_fits() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Listing(sender));
+        let fitted = || asked.recv_timeout(Duration::from_secs(10)).unwrap().3;
+        let mut answer = |offset, size: usize| {
+            dispatch(&se, readdirplus_request(INodeNo(5), offset, size as u32));
+            let (error, entries) = reply(&mut kernel);
+            assert_eq!(error, 0);
+            plus_entries(&entries)
+        };
+        let sizes = LISTED.map(plus_entry_size);
+        // The three short names take as much as each other, and the long one takes more
+        assert_eq!(sizes[0], sizes[1]);
+        assert_eq!(sizes[1], sizes[2]);
+        assert!(sizes[3] > sizes[2]);
+
+        // Room for the first two
+        let two = sizes[0] + sizes[1];
+        assert_eq!(answer(0, two), [listed(0), listed(1)]);
+        assert_eq!(fitted(), [".", ".."]);
+        // The kernel goes on from the offset of the last entry it was given. The third
+        // entry fits, and the longer one that follows it no longer does
+        assert_eq!(answer(2, two), [listed(2)]);
+        assert_eq!(fitted(), ["file"]);
+        assert_eq!(answer(3, two), [listed(3)]);
+        assert_eq!(fitted(), ["a-longer-name"]);
+
+        // With room for exactly all four they are all sent, and a byte less leaves the
+        // last one out
+        let all: usize = sizes.iter().sum();
+        assert_eq!(answer(0, all).len(), 4);
+        assert_eq!(fitted(), LISTED);
+        assert_eq!(answer(0, all - 1).len(), 3);
+        assert_eq!(fitted(), LISTED[..3]);
+    }
+
+    /// When the filesystem fails, the kernel is sent its error and none of the entries, not
+    /// even those that the builder accepted
+    #[test]
+    fn a_readdirplus_that_fails_sends_no_entries() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Listing(sender));
+
+        dispatch(&se, readdirplus_request(FAULTY, 0, 4096));
+
+        let asked = asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(asked, (FAULTY, FILE_HANDLE, 0, LISTED.to_vec()));
+        assert_eq!(reply(&mut kernel), (libc::EPERM, vec![]));
+    }
+
+    /// The inode, the offset, the type and the name of each entry of a reply to a readdir.
+    /// An entry is a fuse_dirent of 24 bytes and then the name, rounded up to 8 bytes
+    fn dir_entries(mut reply: &[u8]) -> Vec<(INodeNo, u64, u32, String)> {
+        let mut entries = Vec::new();
+        while !reply.is_empty() {
+            let word = |at: usize| u64::from_ne_bytes(reply[at..at + 8].try_into().unwrap());
+            let half = |at: usize| u32::from_ne_bytes(reply[at..at + 4].try_into().unwrap());
+            let name_len = half(16) as usize;
+            let name = String::from_utf8(reply[24..24 + name_len].to_vec()).unwrap();
+            entries.push((INodeNo(word(0)), word(8), half(20), name));
+            reply = &reply[(24 + name_len).next_multiple_of(8)..];
+        }
+        entries
+    }
+
+    /// A readdir of `ino` from `offset`, with room for `size` bytes of entries
+    fn readdir_request(ino: INodeNo, offset: u64, size: u32) -> AlignedRequest {
+        let read_in = [FILE_HANDLE.0, offset, pair(size, 0), 0, 0];
+        raw_request(fuse_opcode::FUSE_READDIR, ino.0, &read_in)
+    }
+
+    /// The kernel is sent the list that readdir() returns, which holds the entries that
+    /// fitted. When readdir() fails it returns no list, and the kernel is sent no entries
+    #[test]
+    fn readdir_answers_with_the_list_that_it_returns() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Listing(sender));
+        let asked = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut answer = |request| {
+            dispatch(&se, request);
+            let (error, entries) = reply(&mut kernel);
+            (error, dir_entries(&entries))
+        };
+        let directory = INodeNo(5);
+        let expected = |index: usize| {
+            let entry = listed(index);
+            (
+                entry.listed_as.0,
+                entry.offset,
+                entry.listed_as.1,
+                entry.name,
+            )
+        };
+
+        let all = answer(readdir_request(directory, 0, 4096));
+        assert_eq!(asked(), (directory, FILE_HANDLE, 0, LISTED.to_vec()));
+        assert_eq!(all, (0, (0..4).map(expected).collect()));
+
+        // The first three entries take 32 bytes each, so there is room for two of them
+        let two = answer(readdir_request(directory, 0, 64));
+        assert_eq!(asked(), (directory, FILE_HANDLE, 0, vec![".", ".."]));
+        assert_eq!(two, (0, vec![expected(0), expected(1)]));
+
+        // Past the last entry there is nothing to add, and the empty list ends the listing
+        let end = answer(readdir_request(directory, 4, 4096));
+        assert_eq!(asked(), (directory, FILE_HANDLE, 4, vec![]));
+        assert_eq!(end, (0, vec![]));
+
+        // The entries that were added before the failure are not sent
+        let failed = answer(readdir_request(FAULTY, 0, 4096));
+        assert_eq!(asked(), (FAULTY, FILE_HANDLE, 0, LISTED.to_vec()));
+        assert_eq!(failed, (libc::EPERM, vec![]));
     }
 
     /// fuse_fallocate_in is the handle, the offset, the length and the mode

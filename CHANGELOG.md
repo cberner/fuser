@@ -18,6 +18,10 @@ Breaking changes:
   make an inode answer with it too
 * `GetAttrResponse` of the experimental async API is renamed `AttrResponse`, as `setattr()`
   answers with it too
+* `AsyncFilesystem::readdir()` of the experimental async API returns its entries as a
+  `DirEntList`, which the new `DirEntListBuilder::build()` makes, instead of leaving them in the
+  builder. An implementation ends with `Ok(builder.build())` in place of `Ok(())`.
+  `DirEntListBuilder` no longer has a lifetime parameter
 
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
@@ -46,6 +50,10 @@ New features:
 * Add `AsyncFilesystem::poll()`, `ioctl()`, `bmap()` and, on macOS, `setvolname()` to the
   experimental async API, with the defaults of `Filesystem`. `poll()` is given a `PollNotifier`
   only when something waits for the file, and `ioctl()` answers with an `IoctlResponse`
+* Add `AsyncFilesystem::readdirplus()` to the experimental async API, with the default of
+  `Filesystem`. It adds each entry to a `DirEntPlusListBuilder` as an `EntryResponse`, which is
+  what `lookup()` answers with, and returns the `DirEntPlusList` that the builder makes. The
+  async trait now has every operation of `Filesystem`
 * Add `AsyncFilesystem::setxattr()`, `getxattr()`, `listxattr()` and `removexattr()` to the
   experimental async API. `getxattr()` returns the value and `listxattr()` the names, and the
   kernel is answered from them whether it asked for the data or only for its length.
