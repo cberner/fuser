@@ -156,6 +156,8 @@ fuser = "0.15"
 
 To create a new filesystem, implement the trait `fuser::Filesystem`. See the [documentation] for details or the `examples` directory for some basic examples.
 
+A filesystem can also be written with `async fn`: implement the trait `fuser::asynchronous::AsyncFilesystem`, and mount it through `fuser::asynchronous::AsyncAdapter`. With the `tokio` feature, the adapter runs the filesystem on a [tokio] runtime. Without it, fuser does not depend on tokio, and each request is handled on the thread that read it. `examples/async_hello.rs` is a basic example of it.
+
 ## To Do
 
 Most features of libfuse up to 3.10.3 are implemented. Feel free to contribute. See the [list of issues][issues] on GitHub and search the source files for comments containing "`TODO`" or "`FIXME`" to see what's still missing.
@@ -175,6 +177,7 @@ Licensed under [MIT License](LICENSE.md), except for those files in `examples/` 
 Fork, hack, ~~submit pull request~~. Make sure to make it useful for the target audience, keep the project's philosophy and Rust coding standards in mind. For larger or essential changes, you may want to open an issue for discussion first. Also remember to update the [Changelog] if your changes are relevant to the users.
 
 [Rust]: https://rust-lang.org
+[tokio]: https://tokio.rs
 [Homebrew]: https://brew.sh
 [Changelog]: https://keepachangelog.com/en/1.0.0/
 
