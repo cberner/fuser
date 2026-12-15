@@ -45,6 +45,9 @@ New features:
   kernel is answered from them whether it asked for the data or only for its length.
   `setxattr()` is given its flags as the new `XattrFlags`, and always the whole value: a write at
   a position within an attribute, which only macOS asks for, is answered `EINVAL`
+* Add `AsyncFilesystem::getlk()`, `setlk()` and `flock()` to the experimental async API, with the
+  defaults of `Filesystem`. The type of a lock is given as the new `LockType`, and `getlk()`
+  answers with the lock that conflicts, as a `LockResponse`, or with `None`
 * Add `AsyncFilesystem::mknod()`, `mkdir()`, `symlink()` and `create()` to the experimental async
   API, with the defaults of `Filesystem`. Each answers with the `EntryResponse` of what it made,
   and `create()` with the `OpenResponse` of the open file as well. The permissions and the umask
