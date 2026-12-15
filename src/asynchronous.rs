@@ -1,4 +1,54 @@
-#![allow(missing_docs, missing_debug_implementations)]
+//! An async API for writing a filesystem.
+//!
+//! [`AsyncFilesystem`] is the async counterpart of [`Filesystem`]. Its methods are named as
+//! those of `Filesystem` are and do what those do, with these differences:
+//!
+//! * A method is an `async fn` that returns its answer, where a method of `Filesystem` is
+//!   given a reply object to answer with. An error is returned as an [`Errno`].
+//! * A method is given a [`RequestContext`] where one of `Filesystem` is given a [`Request`].
+//! * When the kernel interrupts a request, the future of its method is dropped, and there is
+//!   no `interrupt()` method. [`AsyncFilesystem`] says more about it.
+//! * `forget()` is given all the forgets of a request, and there is no `batch_forget()`.
+//!
+//! # Mounting
+//!
+//! A session serves a [`Filesystem`], and [`AsyncAdapter`] makes one of an
+//! [`AsyncFilesystem`]. The adapter is mounted as any other filesystem is:
+//!
+//! ```no_run
+//! use fuser::asynchronous::{AsyncAdapter, AsyncFilesystem, AttrResponse, RequestContext, Result};
+//! use fuser::{Config, Errno, FileHandle, INodeNo};
+//!
+//! struct Empty;
+//!
+//! impl AsyncFilesystem for Empty {
+//!     async fn getattr(
+//!         &self,
+//!         _context: &RequestContext,
+//!         _ino: INodeNo,
+//!         _file_handle: Option<FileHandle>,
+//!     ) -> Result<AttrResponse> {
+//!         Err(Errno::ENOENT)
+//!     }
+//! }
+//!
+//! fn main() -> std::io::Result<()> {
+//!     fuser::mount(AsyncAdapter::new(Empty), "/mnt/empty", &Config::default())
+//! }
+//! ```
+//!
+//! `examples/async_hello.rs` in the repository is a filesystem with one file in it.
+//!
+//! # The `tokio` feature
+//!
+//! How the adapter runs the methods depends on the `tokio` feature of fuser.
+//!
+//! With the feature, each method runs as a task of a tokio runtime.
+//!
+//! Without the feature, fuser does not depend on tokio, and each method runs on the session
+//! thread that read its request.
+//!
+//! [`AsyncAdapter`] says what else differs between the two.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -83,6 +133,8 @@ use crate::ll::ResponseData;
 use crate::ll::reply;
 use crate::ll::reply::mode_from_kind_and_perm;
 
+/// What a method of [`AsyncFilesystem`] returns: its answer, or the error that the request is
+/// answered with
 pub type Result<T> = std::result::Result<T, Errno>;
 
 /// Whether a request was interrupted, as its [`RequestContext`] and the adapter running it share
@@ -124,7 +176,9 @@ impl Interrupt {
     }
 }
 
-/// Standard request context for all filesystem operations
+/// What a method of [`AsyncFilesystem`] is told of the request that it answers: who makes it,
+/// and which request it is
+#[derive(Debug)]
 pub struct RequestContext {
     uid: Option<u32>,
     gid: Option<u32>,
@@ -373,12 +427,14 @@ pub struct EntryResponse {
 }
 
 impl EntryResponse {
-    /// `attr_ttl` is the time for which the attributes may be cached, before the kernel asks
-    /// for them again with [`getattr`](AsyncFilesystem::getattr)
-    /// `entry_ttl` is the time for which the kernel may take the name to lead to this inode,
-    /// before it asks again with [`lookup`](AsyncFilesystem::lookup)
-    /// `attr` is the attributes of the file
-    /// `generation`
+    /// An entry that leads to the inode with the attributes `attr`.
+    ///
+    /// * `attr_ttl` is the time for which the kernel may cache the attributes, before it asks
+    ///   for them again with [`getattr`](AsyncFilesystem::getattr).
+    /// * `entry_ttl` is the time for which the kernel may take the name to lead to this
+    ///   inode, before it asks again with [`lookup`](AsyncFilesystem::lookup).
+    /// * `generation` tells this inode from one that had its number before it. See
+    ///   [`Generation`] for when that matters.
     pub fn new(
         attr_ttl: Duration,
         entry_ttl: Duration,
@@ -403,6 +459,8 @@ pub struct AttrResponse {
 }
 
 impl AttrResponse {
+    /// The attributes `attr`. `ttl` is the time for which the kernel may cache them, before
+    /// it asks for them again with [`getattr`](AsyncFilesystem::getattr).
     pub fn new(ttl: Duration, attr: FileAttr) -> Self {
         Self { ttl, attr }
     }

@@ -4,6 +4,9 @@
 //! advantage of Rust's architecture. libfuse is used at most to mount and unmount, which
 //! connects to the kernel driver: optionally on Linux and the BSDs, with the `libfuse` feature,
 //! and not at all on macOS.
+//!
+//! A filesystem implements [`Filesystem`]. To write its methods as `async fn`, it implements
+//! [`asynchronous::AsyncFilesystem`] instead: see the [`asynchronous`] module.
 
 #![warn(
     missing_docs,
@@ -89,8 +92,6 @@ pub use crate::whence::Whence;
 pub use crate::xattr_flags::XattrFlags;
 
 mod access_flags;
-/// The async API: [`asynchronous::AsyncFilesystem`], and the [`asynchronous::AsyncAdapter`] that
-/// serves one
 pub mod asynchronous;
 mod bsd_file_flags;
 mod channel;
