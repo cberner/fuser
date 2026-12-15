@@ -22,23 +22,28 @@ use crate::users::assert_can_read_as_user;
 use crate::users::assert_cannot_read_as_user;
 use crate::users::run_as_user_status;
 
-pub(crate) async fn run_experimental_tests(libfuse: Libfuse) -> anyhow::Result<()> {
+pub(crate) async fn run_async_tests(libfuse: Libfuse) -> anyhow::Result<()> {
     fuse_conf_write_user_allow_other().await?;
 
-    // Tests without libfuse feature (pure Rust implementation)
-    run_test(&[], Unmount::Manual, Fusermount::False).await?;
-    run_test(&[], Unmount::Auto, libfuse.fusermount()).await?;
-    test_no_user_allow_other(&[], &libfuse).await?;
+    // Without the tokio feature the methods of the filesystem run on the session's thread,
+    // and with it as tasks of a tokio runtime
+    for executor in [&[][..], &[Feature::Tokio]] {
+        // Tests without libfuse feature (pure Rust implementation)
+        run_test(executor, Unmount::Manual, Fusermount::False).await?;
+        run_test(executor, Unmount::Auto, libfuse.fusermount()).await?;
+        test_no_user_allow_other(executor, &libfuse).await?;
 
-    // Tests with libfuse
-    run_test(&[libfuse.feature()], Unmount::Manual, Fusermount::False).await?;
-    run_test(&[libfuse.feature()], Unmount::Auto, libfuse.fusermount()).await?;
+        // Tests with libfuse
+        let with_libfuse = [executor, &[libfuse.feature()]].concat();
+        run_test(&with_libfuse, Unmount::Manual, Fusermount::False).await?;
+        run_test(&with_libfuse, Unmount::Auto, libfuse.fusermount()).await?;
+    }
 
     if let Libfuse::Libfuse3 = libfuse {
         run_allow_root_test().await?;
     }
 
-    green!("All experimental mount tests passed!");
+    green!("All mount tests of the async API passed!");
     Ok(())
 }
 
@@ -117,15 +122,12 @@ async fn run_test_inner(
 }
 
 async fn test_no_user_allow_other(features: &[Feature], libfuse: &Libfuse) -> anyhow::Result<()> {
-    let description = if features.is_empty() {
-        format!("without libfuse, with {}", libfuse.fusermount())
-    } else {
-        features
-            .iter()
-            .map(|f| format!("with {}", f))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let features_used = crate::features::features_to_flags(features);
+    let description = format!(
+        "{}, without libfuse, with {}",
+        features_used.as_deref().unwrap_or("default features"),
+        libfuse.fusermount()
+    );
     eprintln!(
         "\n=== Running test_no_user_allow_other: {} ===",
         description

@@ -3233,18 +3233,18 @@ mod async_api {
     use fuser::Owner;
     use fuser::RenameFlags;
     use fuser::WriteFlags;
-    use fuser::experimental::AsyncFilesystem;
-    use fuser::experimental::AttrResponse;
-    use fuser::experimental::DirEntList;
-    use fuser::experimental::DirEntListBuilder;
-    use fuser::experimental::EntryResponse;
-    use fuser::experimental::OpenResponse;
-    use fuser::experimental::ReadResponse;
-    use fuser::experimental::RequestContext;
-    use fuser::experimental::Result;
-    use fuser::experimental::SetAttr;
-    use fuser::experimental::StatfsResponse;
-    use fuser::experimental::WriteData;
+    use fuser::asynchronous::AsyncFilesystem;
+    use fuser::asynchronous::AttrResponse;
+    use fuser::asynchronous::DirEntList;
+    use fuser::asynchronous::DirEntListBuilder;
+    use fuser::asynchronous::EntryResponse;
+    use fuser::asynchronous::OpenResponse;
+    use fuser::asynchronous::ReadResponse;
+    use fuser::asynchronous::RequestContext;
+    use fuser::asynchronous::Result;
+    use fuser::asynchronous::SetAttr;
+    use fuser::asynchronous::StatfsResponse;
+    use fuser::asynchronous::WriteData;
     use tokio::sync::Mutex;
 
     use super::AttrChanges;
@@ -3337,10 +3337,10 @@ mod async_api {
             ino: INodeNo,
             _file_handle: Option<FileHandle>,
             _mask: fuser::StatxMask,
-        ) -> Result<fuser::experimental::StatxResponse> {
+        ) -> Result<fuser::asynchronous::StatxResponse> {
             let fs = self.0.lock().await;
             fs.statx(ino)
-                .map(|attr| fuser::experimental::StatxResponse::new(TTL, attr))
+                .map(|attr| fuser::asynchronous::StatxResponse::new(TTL, attr))
         }
 
         async fn setattr(
@@ -3729,10 +3729,10 @@ mod async_api {
             command: u32,
             in_data: &[u8],
             _out_size: u32,
-        ) -> Result<fuser::experimental::IoctlResponse> {
+        ) -> Result<fuser::asynchronous::IoctlResponse> {
             let fs = self.0.lock().await;
             fs.ioctl(ino, command, in_data)
-                .map(|data| fuser::experimental::IoctlResponse::new(0, data))
+                .map(|data| fuser::asynchronous::IoctlResponse::new(0, data))
         }
     }
 }
@@ -4014,7 +4014,7 @@ fn main() {
     let fs = SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap);
     let result = if args.async_api {
         info!("serving through the async API");
-        let fs = fuser::experimental::TokioAdapter::new(async_api::AsyncSimpleFS::new(fs));
+        let fs = fuser::asynchronous::AsyncAdapter::new(async_api::AsyncSimpleFS::new(fs));
         fuser::mount(fs, &args.mount_point, &cfg)
     } else {
         fuser::mount(SyncSimpleFS(fs), &args.mount_point, &cfg)

@@ -11,6 +11,8 @@ pub(crate) enum Feature {
     Libfuse3,
     /// Mount through macOS's own NFS client.
     ExperimentalMacosNfs,
+    /// Run the methods of an async filesystem as tasks of a tokio runtime.
+    Tokio,
 }
 
 impl Feature {
@@ -20,6 +22,7 @@ impl Feature {
             Feature::Libfuse2 => "libfuse2",
             Feature::Libfuse3 => "libfuse3",
             Feature::ExperimentalMacosNfs => "experimental-macos-nfs",
+            Feature::Tokio => "tokio",
         }
     }
 }
