@@ -5,8 +5,6 @@ use std::fmt;
 /// Cargo feature flags for fuser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Feature {
-    /// Experimental async API.
-    Experimental,
     /// Use libfuse2 for mounting.
     Libfuse2,
     /// Use libfuse3 for mounting.
@@ -19,7 +17,6 @@ impl Feature {
     /// Returns the feature name as used in Cargo.toml.
     fn as_str(&self) -> &'static str {
         match self {
-            Feature::Experimental => "experimental",
             Feature::Libfuse2 => "libfuse2",
             Feature::Libfuse3 => "libfuse3",
             Feature::ExperimentalMacosNfs => "experimental-macos-nfs",

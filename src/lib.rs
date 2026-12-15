@@ -92,8 +92,8 @@ mod access_flags;
 mod bsd_file_flags;
 mod channel;
 mod dev_fuse;
-/// Experimental APIs
-#[cfg(feature = "experimental")]
+/// The async API: [`experimental::AsyncFilesystem`], and the [`experimental::TokioAdapter`] that
+/// serves one
 pub mod experimental;
 mod fallocate_flags;
 mod forget;

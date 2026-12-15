@@ -830,7 +830,6 @@ impl ReplyDirectory {
     ///
     /// The async API fills in the list apart from the reply, so that the request can
     /// still be answered with an error when the list is never handed back.
-    #[cfg(feature = "experimental")]
     pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntList) {
         (self.reply, self.data)
     }
@@ -934,7 +933,6 @@ impl ReplyDirectoryPlus {
     ///
     /// The async API fills in the list apart from the reply, so that the request can
     /// still be answered with an error when the list is never handed back.
-    #[cfg(feature = "experimental")]
     pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntPlusList) {
         (self.reply, self.buf)
     }

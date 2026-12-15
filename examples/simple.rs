@@ -4,6 +4,7 @@
 use std::cmp::min;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -16,6 +17,7 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
@@ -33,9 +35,11 @@ use fuser::AccessFlags;
 use fuser::BsdFileFlags;
 use fuser::Config;
 use fuser::Errno;
+use fuser::FileAttr;
 use fuser::FileHandle;
 use fuser::Filesystem;
 use fuser::FopenFlags;
+use fuser::Generation;
 use fuser::INodeNo;
 #[cfg(not(target_os = "macos"))]
 use fuser::InitFlags;
@@ -110,6 +114,11 @@ struct Args {
 
     #[clap(long, default_value_t = 1)]
     n_threads: usize,
+
+    /// Serve the filesystem through the async API instead of through `Filesystem`. The
+    /// filesystem is the same one either way
+    #[clap(long = "async")]
+    async_api: bool,
 
     /// Extra mount option passed through verbatim, e.g. `-o noatime`
     #[clap(short = 'o', long = "option")]
@@ -296,6 +305,29 @@ fn parse_xattr_namespace(key: &[u8]) -> Result<XattrNamespace, Errno> {
     return Err(Errno::ENOTSUP);
 }
 
+/// Who makes a request, which is who this filesystem makes its checks against. Each of fuser's
+/// two APIs says so with a type of its own, and this holds what both of them say
+#[derive(Clone, Copy)]
+struct Caller {
+    /// The user id of the caller. `None` on an idmapped mount, where the kernel names no caller
+    /// and makes the access checks itself
+    uid: Option<u32>,
+    /// The group id of the caller, which is `None` whenever `uid` is
+    gid: Option<u32>,
+    /// The process id of the caller
+    pid: u32,
+}
+
+impl From<&Request> for Caller {
+    fn from(request: &Request) -> Self {
+        Caller {
+            uid: request.uid(),
+            gid: request.gid(),
+            pid: request.pid(),
+        }
+    }
+}
+
 /// Strip suid, and sgid where the kernel would, from a file the caller has just modified.
 ///
 /// Two independent rules decide sgid. The killpriv rule drops it from a group-executable file,
@@ -308,12 +340,13 @@ fn parse_xattr_namespace(key: &[u8]) -> Result<XattrNamespace, Errno> {
 /// The group tested is the one the file has now, not the one a chown in the same request is
 /// about to give it: chgrp'ing a setgid file to a group the caller is in still clears the bit
 /// when the caller was outside the group it is moving away from.
-fn clear_suid_sgid(attr: &mut InodeAttributes, req: &Request, privilege: Privilege) {
+fn clear_suid_sgid(attr: &mut InodeAttributes, caller: &Caller, privilege: Privilege) {
     attr.mode &= !libc::S_ISUID as u16;
 
     let sgid_exec = attr.mode & (libc::S_ISGID | libc::S_IXGRP) as u16
         == (libc::S_ISGID | libc::S_IXGRP) as u16;
-    let outside_group = privilege.lacks_fsetid(req, attr) && caller_outside_group(req, attr.gid);
+    let outside_group =
+        privilege.lacks_fsetid(caller, attr) && caller_outside_group(caller, attr.gid);
     if sgid_exec || outside_group {
         attr.mode &= !libc::S_ISGID as u16;
     }
@@ -332,10 +365,10 @@ enum Privilege {
 }
 
 impl Privilege {
-    fn lacks_fsetid(&self, req: &Request, attr: &InodeAttributes) -> bool {
+    fn lacks_fsetid(&self, caller: &Caller, attr: &InodeAttributes) -> bool {
         match self {
             Privilege::KnownLacking => true,
-            Privilege::Unknown => !has_fsetid(req, attr),
+            Privilege::Unknown => !has_fsetid(caller, attr),
         }
     }
 }
@@ -359,10 +392,10 @@ fn clear_file_capabilities(attr: &mut InodeAttributes) {
 ///
 /// Call this only when a killpriv capability was negotiated: without one the kernel still
 /// removes privileges itself, and clearing here as well would strip bits it had decided to keep
-fn clear_privileges_unprompted(attr: &mut InodeAttributes, req: &Request) {
-    if !has_fsetid(req, attr) {
+fn clear_privileges_unprompted(attr: &mut InodeAttributes, caller: &Caller) {
+    if !has_fsetid(caller, attr) {
         // The capability set has just answered the question, so do not read it a second time
-        clear_suid_sgid(attr, req, Privilege::KnownLacking);
+        clear_suid_sgid(attr, caller, Privilege::KnownLacking);
     }
     clear_file_capabilities(attr);
 }
@@ -372,8 +405,8 @@ fn clear_privileges_unprompted(attr: &mut InodeAttributes, req: &Request) {
 /// True without looking when there is no caller to look at. That happens only on an idmapped
 /// mount, which this filesystem allows only with `default_permissions`, so the kernel has
 /// already made this decision against ids it can map and this one cannot.
-fn may_access(req: &Request, attrs: &InodeAttributes, mask: AccessFlags) -> bool {
-    let (Some(uid), Some(gid)) = (req.uid(), req.gid()) else {
+fn may_access(caller: &Caller, attrs: &InodeAttributes, mask: AccessFlags) -> bool {
+    let (Some(uid), Some(gid)) = (caller.uid, caller.gid) else {
         return true;
     };
     check_access(attrs.uid, attrs.gid, attrs.mode, uid, gid, mask)
@@ -381,13 +414,13 @@ fn may_access(req: &Request, attrs: &InodeAttributes, mask: AccessFlags) -> bool
 
 /// Whether the caller may override an ownership rule, which an unknown caller may: the kernel
 /// has already decided, for the reason in [`may_access`]
-fn caller_is_root(req: &Request) -> bool {
-    req.uid().is_none_or(|uid| uid == 0)
+fn caller_is_root(caller: &Caller) -> bool {
+    caller.uid.is_none_or(|uid| uid == 0)
 }
 
 /// Whether the caller owns an inode, which an unknown caller does, for the same reason
-fn caller_owns(req: &Request, uid: u32) -> bool {
-    req.uid().is_none_or(|caller| caller == uid)
+fn caller_owns(caller: &Caller, uid: u32) -> bool {
+    caller.uid.is_none_or(|caller_uid| caller_uid == uid)
 }
 
 /// Whether the caller is privileged enough to keep a file's setuid and setgid bits through a
@@ -397,15 +430,16 @@ fn caller_owns(req: &Request, uid: u32) -> bool {
 /// reason they do not share: `default_permissions` decides who may act, not whose privileges
 /// survive acting, so nothing has decided this on the filesystem's behalf. A privilege bit
 /// that cannot be shown to have been earned is one to drop.
-fn caller_keeps_privileges(req: &Request) -> bool {
-    req.uid().is_some_and(|uid| uid == 0)
+fn caller_keeps_privileges(caller: &Caller) -> bool {
+    caller.uid.is_some_and(|uid| uid == 0)
 }
 
 /// Whether the caller is outside an inode's group, which an unknown caller is: its own groups
 /// are named in a mapping this filesystem cannot read, so being in the group cannot be shown
-fn caller_outside_group(req: &Request, gid: u32) -> bool {
-    req.gid()
-        .is_none_or(|caller| caller != gid && !get_groups(req.pid()).contains(&gid))
+fn caller_outside_group(caller: &Caller, gid: u32) -> bool {
+    caller
+        .gid
+        .is_none_or(|caller_gid| caller_gid != gid && !get_groups(caller.pid).contains(&gid))
 }
 
 fn creation_gid(parent: &InodeAttributes, gid: u32) -> u32 {
@@ -420,7 +454,7 @@ fn xattr_access_check(
     key: &[u8],
     access_mask: i32,
     inode_attrs: &InodeAttributes,
-    request: &Request,
+    caller: &Caller,
 ) -> Result<(), Errno> {
     // Extended attributes are part of the inode, so both flags cover them: neither an
     // immutable nor an append-only inode accepts a change to one
@@ -430,31 +464,31 @@ fn xattr_access_check(
 
     match parse_xattr_namespace(key)? {
         XattrNamespace::Security => {
-            if access_mask != libc::R_OK && !caller_is_root(request) {
+            if access_mask != libc::R_OK && !caller_is_root(caller) {
                 return Err(Errno::EPERM);
             }
         }
         XattrNamespace::Trusted => {
-            if !caller_is_root(request) {
+            if !caller_is_root(caller) {
                 return Err(Errno::EPERM);
             }
         }
         XattrNamespace::System => {
             if key.eq(b"system.posix_acl_access") {
                 if !may_access(
-                    request,
+                    caller,
                     inode_attrs,
                     AccessFlags::from_bits_retain(access_mask),
                 ) {
                     return Err(Errno::EPERM);
                 }
-            } else if !caller_is_root(request) {
+            } else if !caller_is_root(caller) {
                 return Err(Errno::EPERM);
             }
         }
         XattrNamespace::User => {
             if !may_access(
-                request,
+                caller,
                 inode_attrs,
                 AccessFlags::from_bits_retain(access_mask),
             ) {
@@ -621,6 +655,33 @@ fn write_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
     }
 }
 
+/// What a `setattr()` asks to change, of the attributes that this filesystem changes
+struct AttrChanges {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    size: Option<u64>,
+    atime: Option<TimeOrNow>,
+    mtime: Option<TimeOrNow>,
+}
+
+/// A file or a directory that has been opened: the handle to it, and how the kernel is to treat
+/// what it reads and writes through that handle
+struct Opened {
+    file_handle: FileHandle,
+    flags: FopenFlags,
+}
+
+/// How much the filesystem holds and how much of that is free, which is what `statfs()` asks
+/// for. The blocks are of [`BLOCK_SIZE`] bytes
+struct Capacity {
+    blocks: u64,
+    blocks_free: u64,
+    blocks_available: u64,
+    files: u64,
+    files_free: u64,
+}
+
 // Stores inode metadata data in "$data_dir/inodes" and file contents in "$data_dir/contents"
 // Directory data is stored in the file's contents, as a serialized DirectoryDescriptor
 struct SimpleFS {
@@ -689,6 +750,19 @@ impl SimpleFS {
 
     fn check_file_handle_write(file_handle: u64) -> bool {
         (file_handle & FILE_HANDLE_WRITE_BIT) != 0
+    }
+
+    /// A new handle to a file or a directory that `open()` or `opendir()` has just opened, for
+    /// reading, for writing or for both
+    fn opened(&self, read: bool, write: bool) -> Opened {
+        Opened {
+            file_handle: FileHandle(self.allocate_next_file_handle(read, write)),
+            flags: if self.direct_io {
+                FopenFlags::FOPEN_DIRECT_IO
+            } else {
+                FopenFlags::empty()
+            },
+        }
     }
 
     fn content_path(&self, inode: INodeNo) -> PathBuf {
@@ -893,13 +967,13 @@ impl SimpleFS {
     }
 
     /// `uid` and `gid` are the identity the access check runs against, which a caller holding a
-    /// write file handle deliberately bypasses; `req` is always the real caller
+    /// write file handle deliberately bypasses; `caller` is always the real caller
     /// `enforce_access` says whether the caller's permission still has to be checked. A file
     /// handle that was granted write access carries that permission with it, so a truncate
     /// through one is not checked again even if the mode has changed since
     fn truncate(
         &self,
-        req: &Request,
+        caller: &Caller,
         inode: INodeNo,
         new_length: u64,
         kill_suid_gid: bool,
@@ -917,7 +991,7 @@ impl SimpleFS {
             return Err(Errno::EPERM);
         }
 
-        if enforce_access && !may_access(req, &attrs, AccessFlags::W_OK) {
+        if enforce_access && !may_access(caller, &attrs, AccessFlags::W_OK) {
             return Err(Errno::EACCES);
         }
 
@@ -933,7 +1007,7 @@ impl SimpleFS {
         // Clear SETUID & SETGID on truncate, but only when the kernel asks: under killpriv v2
         // it does so exactly when the caller lacks CAP_FSETID
         if kill_suid_gid {
-            clear_suid_sgid(&mut attrs, req, Privilege::KnownLacking);
+            clear_suid_sgid(&mut attrs, caller, Privilege::KnownLacking);
         }
         clear_file_capabilities(&mut attrs);
 
@@ -952,7 +1026,7 @@ impl SimpleFS {
 
     fn insert_link(
         &self,
-        req: &Request,
+        caller: &Caller,
         parent: INodeNo,
         name: &OsStr,
         inode: INodeNo,
@@ -965,7 +1039,7 @@ impl SimpleFS {
         let mut parent_attrs = self.get_inode(parent)?;
         parent_attrs.check_writable()?;
 
-        if !may_access(req, &parent_attrs, AccessFlags::W_OK) {
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
             return Err(Errno::EACCES);
         }
         let now = time_now();
@@ -981,12 +1055,11 @@ impl SimpleFS {
     }
 }
 
-impl Filesystem for SimpleFS {
-    fn init(
-        &mut self,
-        _req: &Request,
-        #[allow(unused_variables)] config: &mut KernelConfig,
-    ) -> io::Result<()> {
+/// The operations of the filesystem. Each answers with what its reply is to hold, or with the
+/// error to reply with, and none of them knows which of fuser's two APIs the request came
+/// through: [`SyncSimpleFS`] serves them through the one and `AsyncSimpleFS` through the other
+impl SimpleFS {
+    fn init(&mut self, #[allow(unused_variables)] config: &mut KernelConfig) -> io::Result<()> {
         // Refused unless the mount can honor it, so what was asked for is not what is in force.
         // A kernel that does not offer the capability at all refuses it the same way
         // macFUSE has no FUSE_ALLOW_IDMAP
@@ -1086,68 +1159,41 @@ impl Filesystem for SimpleFS {
         Ok(())
     }
 
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, caller: &Caller, parent: INodeNo, name: &OsStr) -> Result<FileAttr, Errno> {
         if name.len() > MAX_NAME_LENGTH as usize {
-            reply.error(Errno::ENAMETOOLONG);
-            return;
+            return Err(Errno::ENAMETOOLONG);
         }
-        let parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
-        if !may_access(_req, &parent_attrs, AccessFlags::X_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        let parent_attrs = self.get_inode(parent)?;
+        if !may_access(caller, &parent_attrs, AccessFlags::X_OK) {
+            return Err(Errno::EACCES);
         }
 
-        match self.lookup_name(parent, name) {
-            Ok(attrs) => reply.entry(
-                &Duration::new(0, 0),
-                &self.file_attr(attrs),
-                fuser::Generation(0),
-            ),
-            Err(error_code) => reply.error(error_code),
-        }
+        let attrs = self.lookup_name(parent, name)?;
+        Ok(self.file_attr(attrs))
     }
 
-    fn forget(&self, _req: &Request, _ino: INodeNo, _nlookup: u64) {}
-
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.get_inode(ino) {
-            Ok(attrs) => reply.attr(&Duration::new(0, 0), &self.file_attr(attrs)),
-            Err(error_code) => reply.error(error_code),
-        }
+    fn getattr(&self, ino: INodeNo) -> Result<FileAttr, Errno> {
+        let attrs = self.get_inode(ino)?;
+        Ok(self.file_attr(attrs))
     }
 
     fn setattr(
         &self,
-        _req: &Request,
+        caller: &Caller,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: AttrChanges,
         fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
         kill_suid_gid: bool,
-        reply: ReplyAttr,
-    ) {
-        let mut attrs = match self.get_inode(ino) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+    ) -> Result<FileAttr, Errno> {
+        let AttrChanges {
+            mode,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+        } = changes;
+        let mut attrs = self.get_inode(ino)?;
 
         // An immutable inode takes no attribute change at all. An append-only one takes only
         // the timestamp updates that writing it produces, not an explicit time, mode or owner
@@ -1157,11 +1203,10 @@ impl Filesystem for SimpleFS {
                     || uid.is_some()
                     || gid.is_some()
                     || size.is_some()
-                    || matches!(_atime, Some(TimeOrNow::SpecificTime(_)))
-                    || matches!(_mtime, Some(TimeOrNow::SpecificTime(_)))))
+                    || matches!(atime, Some(TimeOrNow::SpecificTime(_)))
+                    || matches!(mtime, Some(TimeOrNow::SpecificTime(_)))))
         {
-            reply.error(Errno::EPERM);
-            return;
+            return Err(Errno::EPERM);
         }
 
         // Without a killpriv capability the kernel clears suid and sgid itself, by folding the
@@ -1179,26 +1224,24 @@ impl Filesystem for SimpleFS {
             #[cfg(target_os = "freebsd")]
             {
                 // FreeBSD: sticky bit only valid on directories; otherwise EFTYPE
-                if !caller_is_root(_req)
+                if !caller_is_root(caller)
                     && (mode as u16 & libc::S_ISVTX as u16) != 0
                     && attrs.kind != FileKind::Directory
                 {
-                    reply.error(Errno::EFTYPE);
-                    return;
+                    return Err(Errno::EFTYPE);
                 }
             }
-            if !caller_is_root(_req) && !caller_owns(_req, attrs.uid) {
-                reply.error(Errno::EPERM);
-                return;
+            if !caller_is_root(caller) && !caller_owns(caller, attrs.uid) {
+                return Err(Errno::EPERM);
             }
             // Without caller ids the mount is idmapped and so has default_permissions, under
             // which the kernel's setattr_prepare() has already dropped sgid from the mode if the
             // caller may not set it. Judging again here, with no caller to judge, would drop it
             // from everyone's chmod, root's included
-            let kernel_decided = _req.uid().is_none();
+            let kernel_decided = caller.uid.is_none();
             if !kernel_decided
-                && !caller_keeps_privileges(_req)
-                && caller_outside_group(_req, attrs.gid)
+                && !caller_keeps_privileges(caller)
+                && caller_outside_group(caller, attrs.gid)
             {
                 // If SGID is set and the file belongs to a group that the caller is not part of
                 // then the SGID bit is suppose to be cleared during chmod
@@ -1208,8 +1251,7 @@ impl Filesystem for SimpleFS {
             }
             attrs.last_metadata_changed = time_now();
             self.write_inode(&attrs);
-            reply.attr(&Duration::new(0, 0), &self.file_attr(attrs));
-            return;
+            return Ok(self.file_attr(attrs));
         }
 
         if uid.is_some() || gid.is_some() {
@@ -1217,32 +1259,29 @@ impl Filesystem for SimpleFS {
             if let Some(gid) = gid {
                 // Non-root users can only change gid to a group they're in, which as in Linux's
                 // in_group_p() includes the one they act as
-                if !caller_is_root(_req)
-                    && _req.gid() != Some(gid)
-                    && !get_groups(_req.pid()).contains(&gid)
+                if !caller_is_root(caller)
+                    && caller.gid != Some(gid)
+                    && !get_groups(caller.pid).contains(&gid)
                 {
-                    reply.error(Errno::EPERM);
-                    return;
+                    return Err(Errno::EPERM);
                 }
             }
             if let Some(uid) = uid {
                 // A no-op change by the owner is not an error, unlike any other change of owner
-                let no_op_by_owner = uid == attrs.uid && caller_owns(_req, attrs.uid);
-                if !caller_is_root(_req) && !no_op_by_owner {
-                    reply.error(Errno::EPERM);
-                    return;
+                let no_op_by_owner = uid == attrs.uid && caller_owns(caller, attrs.uid);
+                if !caller_is_root(caller) && !no_op_by_owner {
+                    return Err(Errno::EPERM);
                 }
             }
             // Only owner may change the group
-            if gid.is_some() && !caller_is_root(_req) && !caller_owns(_req, attrs.uid) {
-                reply.error(Errno::EPERM);
-                return;
+            if gid.is_some() && !caller_is_root(caller) && !caller_owns(caller, attrs.uid) {
+                return Err(Errno::EPERM);
             }
 
             // Under killpriv v2 the kernel sends this for every chown of a non-directory, so
             // the filesystem no longer has to work out when the bits should go
             if kill_suid_gid {
-                clear_suid_sgid(&mut attrs, _req, Privilege::Unknown);
+                clear_suid_sgid(&mut attrs, caller, Privilege::Unknown);
             }
             clear_file_capabilities(&mut attrs);
 
@@ -1257,8 +1296,7 @@ impl Filesystem for SimpleFS {
             }
             attrs.last_metadata_changed = time_now();
             self.write_inode(&attrs);
-            reply.attr(&Duration::new(0, 0), &self.file_attr(attrs));
-            return;
+            return Ok(self.file_attr(attrs));
         }
 
         if let Some(size) = size {
@@ -1270,19 +1308,12 @@ impl Filesystem for SimpleFS {
             let enforce_access = match fh {
                 Some(handle) if Self::check_file_handle_write(handle.into()) => false,
                 Some(_) => {
-                    reply.error(Errno::EACCES);
-                    return;
+                    return Err(Errno::EACCES);
                 }
                 None => true,
             };
             // The truncate writes the inode back itself, so carry on from what it wrote
-            attrs = match self.truncate(_req, ino, size, kill_suid_gid, enforce_access) {
-                Ok(attrs) => attrs,
-                Err(error_code) => {
-                    reply.error(error_code);
-                    return;
-                }
-            };
+            attrs = self.truncate(caller, ino, size, kill_suid_gid, enforce_access)?;
             if let Some(mode) = cleared_mode {
                 attrs.mode = mode as u16;
                 self.write_inode(&attrs);
@@ -1290,17 +1321,15 @@ impl Filesystem for SimpleFS {
         }
 
         let now = time_now();
-        if let Some(atime) = _atime {
+        if let Some(atime) = atime {
             debug!("utimens() called with {ino:?}, atime={atime:?}");
 
-            if !caller_owns(_req, attrs.uid) && !caller_is_root(_req) && atime != Now {
-                reply.error(Errno::EPERM);
-                return;
+            if !caller_owns(caller, attrs.uid) && !caller_is_root(caller) && atime != Now {
+                return Err(Errno::EPERM);
             }
 
-            if !caller_owns(_req, attrs.uid) && !may_access(_req, &attrs, AccessFlags::W_OK) {
-                reply.error(Errno::EACCES);
-                return;
+            if !caller_owns(caller, attrs.uid) && !may_access(caller, &attrs, AccessFlags::W_OK) {
+                return Err(Errno::EACCES);
             }
 
             attrs.last_accessed = match atime {
@@ -1310,17 +1339,15 @@ impl Filesystem for SimpleFS {
             attrs.last_metadata_changed = now;
             self.write_inode(&attrs);
         }
-        if let Some(mtime) = _mtime {
+        if let Some(mtime) = mtime {
             debug!("utimens() called with {ino:?}, mtime={mtime:?}");
 
-            if !caller_owns(_req, attrs.uid) && !caller_is_root(_req) && mtime != Now {
-                reply.error(Errno::EPERM);
-                return;
+            if !caller_owns(caller, attrs.uid) && !caller_is_root(caller) && mtime != Now {
+                return Err(Errno::EPERM);
             }
 
-            if !caller_owns(_req, attrs.uid) && !may_access(_req, &attrs, AccessFlags::W_OK) {
-                reply.error(Errno::EACCES);
-                return;
+            if !caller_owns(caller, attrs.uid) && !may_access(caller, &attrs, AccessFlags::W_OK) {
+                return Err(Errno::EACCES);
             }
 
             attrs.last_modified = match mtime {
@@ -1332,11 +1359,10 @@ impl Filesystem for SimpleFS {
         }
 
         let attrs = self.get_inode(ino).unwrap();
-        reply.attr(&Duration::new(0, 0), &self.file_attr(attrs));
-        return;
+        Ok(self.file_attr(attrs))
     }
 
-    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+    fn readlink(&self, ino: INodeNo) -> Result<Vec<u8>, Errno> {
         debug!("readlink() called on {ino:?}");
         let path = self.content_path(ino);
         match File::open(path) {
@@ -1347,25 +1373,21 @@ impl Filesystem for SimpleFS {
                 if let Ok(mut attrs) = self.get_inode(ino) {
                     self.touch_atime(&mut attrs);
                 }
-                reply.data(&buffer);
+                Ok(buffer)
             }
-            _ => {
-                reply.error(Errno::ENOENT);
-            }
+            _ => Err(Errno::ENOENT),
         }
     }
 
     fn mknod(
         &self,
-        _req: &Request,
+        caller: &Caller,
         parent: INodeNo,
         name: &OsStr,
         mut mode: u32,
-        _umask: u32,
         rdev: u32,
         owner: Owner,
-        reply: ReplyEntry,
-    ) {
+    ) -> Result<FileAttr, Errno> {
         let file_type = mode & libc::S_IFMT as u32;
 
         if file_type != libc::S_IFREG as u32
@@ -1377,38 +1399,26 @@ impl Filesystem for SimpleFS {
             && file_type != libc::S_IFSOCK as u32
         {
             warn!("mknod() got a mode with no recognized file type: {mode:o}");
-            reply.error(Errno::EPERM);
-            return;
+            return Err(Errno::EPERM);
         }
 
         if self.lookup_name(parent, name).is_ok() {
-            reply.error(Errno::EEXIST);
-            return;
+            return Err(Errno::EEXIST);
         }
 
-        let mut parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut parent_attrs = self.get_inode(parent)?;
 
-        if let Err(error_code) = parent_attrs.check_writable() {
-            reply.error(error_code);
-            return;
-        }
+        parent_attrs.check_writable()?;
 
-        if !may_access(_req, &parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
         let now = time_now();
         parent_attrs.last_modified = now;
         parent_attrs.last_metadata_changed = now;
         self.write_inode(&parent_attrs);
 
-        if !caller_is_root(_req) {
+        if !caller_is_root(caller) {
             mode &= !(libc::S_ISUID | libc::S_ISGID) as u32;
         }
 
@@ -1416,12 +1426,11 @@ impl Filesystem for SimpleFS {
         {
             let kind = as_file_kind(mode);
             // FreeBSD: sticky bit only valid on directories; otherwise EFTYPE
-            if !caller_is_root(_req)
+            if !caller_is_root(caller)
                 && (mode as u16 & libc::S_ISVTX as u16) != 0
                 && kind != FileKind::Directory
             {
-                reply.error(Errno::EFTYPE);
-                return;
+                return Err(Errno::EFTYPE);
             }
         }
 
@@ -1465,45 +1474,28 @@ impl Filesystem for SimpleFS {
         self.write_directory_content(parent, &entries);
 
         // TODO: implement flags
-        reply.entry(
-            &Duration::new(0, 0),
-            &self.file_attr(attrs),
-            fuser::Generation(0),
-        );
+        Ok(self.file_attr(attrs))
     }
 
     fn mkdir(
         &self,
-        _req: &Request,
+        caller: &Caller,
         parent: INodeNo,
         name: &OsStr,
         mut mode: u32,
-        _umask: u32,
         owner: Owner,
-        reply: ReplyEntry,
-    ) {
+    ) -> Result<FileAttr, Errno> {
         debug!("mkdir() called with {parent:?} {name:?} {mode:o}");
         if self.lookup_name(parent, name).is_ok() {
-            reply.error(Errno::EEXIST);
-            return;
+            return Err(Errno::EEXIST);
         }
 
-        let mut parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut parent_attrs = self.get_inode(parent)?;
 
-        if let Err(error_code) = parent_attrs.check_writable() {
-            reply.error(error_code);
-            return;
-        }
+        parent_attrs.check_writable()?;
 
-        if !may_access(_req, &parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
         let now = time_now();
         parent_attrs.last_modified = now;
@@ -1512,7 +1504,7 @@ impl Filesystem for SimpleFS {
         parent_attrs.hardlinks += 1;
         self.write_inode(&parent_attrs);
 
-        if !caller_is_root(_req) {
+        if !caller_is_root(caller) {
             mode &= !(libc::S_ISUID | libc::S_ISGID) as u32;
         }
         // A directory inherits sgid from its parent so that what is created inside keeps the
@@ -1553,53 +1545,30 @@ impl Filesystem for SimpleFS {
         entries.insert(name.as_bytes().to_vec(), (inode.0, FileKind::Directory));
         self.write_directory_content(parent, &entries);
 
-        reply.entry(
-            &Duration::new(0, 0),
-            &self.file_attr(attrs),
-            fuser::Generation(0),
-        );
+        Ok(self.file_attr(attrs))
     }
 
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink(&self, caller: &Caller, parent: INodeNo, name: &OsStr) -> Result<(), Errno> {
         debug!("unlink() called with {parent:?} {name:?}");
-        let mut attrs = match self.lookup_name(parent, name) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut attrs = self.lookup_name(parent, name)?;
 
-        let mut parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut parent_attrs = self.get_inode(parent)?;
 
-        if let Err(error_code) = parent_attrs
-            .check_removable()
-            .and_then(|()| attrs.check_removable())
-        {
-            reply.error(error_code);
-            return;
-        }
+        parent_attrs.check_removable()?;
+        attrs.check_removable()?;
 
-        if !may_access(_req, &parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
 
         // "Sticky bit" handling. An unknown caller passes it for the reason in may_access:
         // with default_permissions in force the kernel has already applied it
         if parent_attrs.mode & libc::S_ISVTX as u16 != 0
-            && !caller_is_root(_req)
-            && !caller_owns(_req, parent_attrs.uid)
-            && !caller_owns(_req, attrs.uid)
+            && !caller_is_root(caller)
+            && !caller_owns(caller, parent_attrs.uid)
+            && !caller_owns(caller, attrs.uid)
         {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
 
         let now = time_now();
@@ -1616,36 +1585,19 @@ impl Filesystem for SimpleFS {
         entries.remove(name.as_bytes());
         self.write_directory_content(parent, &entries);
 
-        reply.ok();
+        Ok(())
     }
 
-    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, caller: &Caller, parent: INodeNo, name: &OsStr) -> Result<(), Errno> {
         debug!("rmdir() called with {parent:?} {name:?}");
-        let mut attrs = match self.lookup_name(parent, name) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut attrs = self.lookup_name(parent, name)?;
 
-        let mut parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut parent_attrs = self.get_inode(parent)?;
 
         // Ahead of the emptiness check, as Linux tests the flags before it reaches the
         // filesystem at all: an immutable directory refuses the removal whatever is in it
-        if let Err(error_code) = parent_attrs
-            .check_removable()
-            .and_then(|()| attrs.check_removable())
-        {
-            reply.error(error_code);
-            return;
-        }
+        parent_attrs.check_removable()?;
+        attrs.check_removable()?;
 
         // Directories always have a self and parent link
         if self
@@ -1654,23 +1606,20 @@ impl Filesystem for SimpleFS {
             .len()
             > 2
         {
-            reply.error(Errno::ENOTEMPTY);
-            return;
+            return Err(Errno::ENOTEMPTY);
         }
 
-        if !may_access(_req, &parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
 
         // "Sticky bit" handling
         if parent_attrs.mode & libc::S_ISVTX as u16 != 0
-            && !caller_is_root(_req)
-            && !caller_owns(_req, parent_attrs.uid)
-            && !caller_owns(_req, attrs.uid)
+            && !caller_is_root(caller)
+            && !caller_owns(caller, parent_attrs.uid)
+            && !caller_owns(caller, attrs.uid)
         {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
 
         let now = time_now();
@@ -1689,35 +1638,24 @@ impl Filesystem for SimpleFS {
         entries.remove(name.as_bytes());
         self.write_directory_content(parent, &entries);
 
-        reply.ok();
+        Ok(())
     }
 
     fn symlink(
         &self,
-        _req: &Request,
+        caller: &Caller,
         parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
         owner: Owner,
-        reply: ReplyEntry,
-    ) {
+    ) -> Result<FileAttr, Errno> {
         debug!("symlink() called with {parent:?} {link_name:?} {target:?}");
-        let mut parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut parent_attrs = self.get_inode(parent)?;
 
-        if let Err(error_code) = parent_attrs.check_writable() {
-            reply.error(error_code);
-            return;
-        }
+        parent_attrs.check_writable()?;
 
-        if !may_access(_req, &parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
         let now = time_now();
         parent_attrs.last_modified = now;
@@ -1743,11 +1681,7 @@ impl Filesystem for SimpleFS {
             xattrs: BTreeMap::default(),
         };
 
-        if let Err(error_code) = self.insert_link(_req, parent, link_name, inode, FileKind::Symlink)
-        {
-            reply.error(error_code);
-            return;
-        }
+        self.insert_link(caller, parent, link_name, inode, FileKind::Symlink)?;
         self.write_inode(&attrs);
 
         let path = self.content_path(inode);
@@ -1759,81 +1693,55 @@ impl Filesystem for SimpleFS {
             .unwrap();
         file.write_all(target.as_os_str().as_bytes()).unwrap();
 
-        reply.entry(
-            &Duration::new(0, 0),
-            &self.file_attr(attrs),
-            fuser::Generation(0),
-        );
+        Ok(self.file_attr(attrs))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rename(
         &self,
-        _req: &Request,
+        caller: &Caller,
         parent: INodeNo,
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
         owner: Option<Owner>,
-        reply: ReplyEmpty,
-    ) {
+    ) -> Result<(), Errno> {
         debug!(
             "rename() called with: source {parent:?} {name:?}, \
             destination {newparent:?} {newname:?}, flags {flags:#b}",
         );
-        let mut inode_attrs = match self.lookup_name(parent, name) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut inode_attrs = self.lookup_name(parent, name)?;
 
-        let mut parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut parent_attrs = self.get_inode(parent)?;
 
-        if !may_access(_req, &parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
 
         // "Sticky bit" handling
         if parent_attrs.mode & libc::S_ISVTX as u16 != 0
-            && !caller_is_root(_req)
-            && !caller_owns(_req, parent_attrs.uid)
-            && !caller_owns(_req, inode_attrs.uid)
+            && !caller_is_root(caller)
+            && !caller_owns(caller, parent_attrs.uid)
+            && !caller_owns(caller, inode_attrs.uid)
         {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
 
-        let mut new_parent_attrs = match self.get_inode(newparent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut new_parent_attrs = self.get_inode(newparent)?;
 
-        if !may_access(_req, &new_parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &new_parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
 
         // "Sticky bit" handling in new_parent
         if new_parent_attrs.mode & libc::S_ISVTX as u16 != 0 {
             if let Ok(existing_attrs) = self.lookup_name(newparent, newname) {
-                if !caller_is_root(_req)
-                    && !caller_owns(_req, new_parent_attrs.uid)
-                    && !caller_owns(_req, existing_attrs.uid)
+                if !caller_is_root(caller)
+                    && !caller_owns(caller, new_parent_attrs.uid)
+                    && !caller_owns(caller, existing_attrs.uid)
                 {
-                    reply.error(Errno::EACCES);
-                    return;
+                    return Err(Errno::EACCES);
                 }
             }
         }
@@ -1841,18 +1749,11 @@ impl Filesystem for SimpleFS {
         // A rename removes an entry from one directory and creates one in another, so every
         // inode it touches has to allow its side of that
         let destination = self.lookup_name(newparent, newname);
-        if let Err(error_code) = parent_attrs
-            .check_removable()
-            .and_then(|()| inode_attrs.check_removable())
-            .and_then(|()| new_parent_attrs.check_writable())
-            .and_then(|()| {
-                destination
-                    .as_ref()
-                    .map_or(Ok(()), InodeAttributes::check_removable)
-            })
-        {
-            reply.error(error_code);
-            return;
+        parent_attrs.check_removable()?;
+        inode_attrs.check_removable()?;
+        new_parent_attrs.check_writable()?;
+        if let Ok(destination) = &destination {
+            destination.check_removable()?;
         }
 
         // Linux's RENAME_EXCHANGE and macOS's RENAME_SWAP both mean: atomically exchange the
@@ -1880,24 +1781,16 @@ impl Filesystem for SimpleFS {
         // Exchanging and refusing to replace are contradictory: renameat2(2) and
         // renamex_np(2) both reject the combination
         if exchange && no_replace {
-            reply.error(Errno::EINVAL);
-            return;
+            return Err(Errno::EINVAL);
         }
 
         // An exchange leaves nothing behind to white out, so renameat2(2) refuses the pair
         if exchange && whiteout {
-            reply.error(Errno::EINVAL);
-            return;
+            return Err(Errno::EINVAL);
         }
 
         if exchange {
-            let mut new_inode_attrs = match self.lookup_name(newparent, newname) {
-                Ok(attrs) => attrs,
-                Err(error_code) => {
-                    reply.error(error_code);
-                    return;
-                }
-            };
+            let mut new_inode_attrs = self.lookup_name(newparent, newname)?;
 
             let mut entries = self.get_directory_content(newparent).unwrap();
             entries.insert(
@@ -1959,13 +1852,11 @@ impl Filesystem for SimpleFS {
                 self.write_directory_content(INodeNo(new_inode_attrs.inode), &entries);
             }
 
-            reply.ok();
-            return;
+            return Ok(());
         }
 
         if no_replace && self.lookup_name(newparent, newname).is_ok() {
-            reply.error(Errno::EEXIST);
-            return;
+            return Err(Errno::EEXIST);
         }
 
         // Only overwrite an existing directory if it's empty
@@ -1977,8 +1868,7 @@ impl Filesystem for SimpleFS {
                     .len()
                     > 2
             {
-                reply.error(Errno::ENOTEMPTY);
-                return;
+                return Err(Errno::ENOTEMPTY);
             }
         }
 
@@ -1986,10 +1876,9 @@ impl Filesystem for SimpleFS {
         // because that will change the ".." link in it
         if inode_attrs.kind == FileKind::Directory
             && parent != newparent
-            && !may_access(_req, &inode_attrs, AccessFlags::W_OK)
+            && !may_access(caller, &inode_attrs, AccessFlags::W_OK)
         {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
 
         let now = time_now();
@@ -2022,8 +1911,7 @@ impl Filesystem for SimpleFS {
             // The kernel names the owner for exactly this case: a rename creates an inode
             // only here, and this is the only rename it sends ids for
             let Some(owner) = owner else {
-                reply.error(Errno::EIO);
-                return;
+                return Err(Errno::EIO);
             };
             let whiteout_inode = self.allocate_next_inode();
             let whiteout_attrs = InodeAttributes {
@@ -2094,57 +1982,33 @@ impl Filesystem for SimpleFS {
             self.write_directory_content(INodeNo(inode_attrs.inode), &entries);
         }
 
-        reply.ok();
+        Ok(())
     }
 
     fn link(
         &self,
-        _req: &Request,
+        caller: &Caller,
         ino: INodeNo,
         newparent: INodeNo,
         newname: &OsStr,
-        reply: ReplyEntry,
-    ) {
+    ) -> Result<FileAttr, Errno> {
         debug!("link() called for {ino}, {newparent}, {newname:?}");
-        let mut attrs = match self.get_inode(ino) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
-        if let Err(error_code) = attrs
-            .check_removable()
-            .and_then(|()| self.insert_link(_req, newparent, newname, ino, attrs.kind))
-        {
-            reply.error(error_code);
-        } else {
-            attrs.hardlinks += 1;
-            attrs.last_metadata_changed = time_now();
-            self.write_inode(&attrs);
-            reply.entry(
-                &Duration::new(0, 0),
-                &self.file_attr(attrs),
-                fuser::Generation(0),
-            );
-        }
+        let mut attrs = self.get_inode(ino)?;
+        attrs.check_removable()?;
+        self.insert_link(caller, newparent, newname, ino, attrs.kind)?;
+        attrs.hardlinks += 1;
+        attrs.last_metadata_changed = time_now();
+        self.write_inode(&attrs);
+        Ok(self.file_attr(attrs))
     }
 
-    fn open(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        flags: OpenFlags,
-        _kill_suid_gid: bool,
-        reply: ReplyOpen,
-    ) {
-        debug!("open() called for {_ino:?}");
+    fn open(&self, caller: &Caller, ino: INodeNo, flags: OpenFlags) -> Result<Opened, Errno> {
+        debug!("open() called for {ino:?}");
         let (access_mask, read, write) = match flags.acc_mode() {
             OpenAccMode::O_RDONLY => {
                 // Behavior is undefined, but most filesystems return EACCES
                 if flags.0 & libc::O_TRUNC != 0 {
-                    reply.error(Errno::EACCES);
-                    return;
+                    return Err(Errno::EACCES);
                 }
                 if flags.0 & FMODE_EXEC != 0 {
                     // Open is from internal exec syscall
@@ -2157,57 +2021,37 @@ impl Filesystem for SimpleFS {
             OpenAccMode::O_RDWR => (libc::R_OK | libc::W_OK, true, true),
         };
 
-        match self.get_inode(_ino) {
-            Ok(mut attr) => {
-                // Opening for write is where both flags bite. Linux checks here rather than on
-                // every write, so a file made immutable afterwards stays writable through a
-                // descriptor that was already open
-                if write && attr.is_immutable() {
-                    reply.error(Errno::EPERM);
-                    return;
-                }
-                if attr.is_append_only()
-                    && ((write && flags.0 & libc::O_APPEND == 0) || flags.0 & libc::O_TRUNC != 0)
-                {
-                    reply.error(Errno::EPERM);
-                    return;
-                }
-                if may_access(_req, &attr, AccessFlags::from_bits_retain(access_mask)) {
-                    attr.open_file_handles += 1;
-                    self.write_inode(&attr);
-                    let open_flags = if self.direct_io {
-                        FopenFlags::FOPEN_DIRECT_IO
-                    } else {
-                        FopenFlags::empty()
-                    };
-                    reply.opened(
-                        FileHandle(self.allocate_next_file_handle(read, write)),
-                        open_flags,
-                    );
-                } else {
-                    reply.error(Errno::EACCES);
-                }
-                return;
-            }
-            Err(error_code) => reply.error(error_code),
+        let mut attr = self.get_inode(ino)?;
+        // Opening for write is where both flags bite. Linux checks here rather than on
+        // every write, so a file made immutable afterwards stays writable through a
+        // descriptor that was already open
+        if write && attr.is_immutable() {
+            return Err(Errno::EPERM);
         }
+        if attr.is_append_only()
+            && ((write && flags.0 & libc::O_APPEND == 0) || flags.0 & libc::O_TRUNC != 0)
+        {
+            return Err(Errno::EPERM);
+        }
+        if !may_access(caller, &attr, AccessFlags::from_bits_retain(access_mask)) {
+            return Err(Errno::EACCES);
+        }
+        attr.open_file_handles += 1;
+        self.write_inode(&attr);
+        Ok(self.opened(read, write))
     }
 
     fn read(
         &self,
-        _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        reply: ReplyData,
-    ) {
+    ) -> Result<Vec<u8>, Errno> {
         debug!("read() called on {ino:?} offset={offset:?} size={size:?}");
         if !Self::check_file_handle_read(fh.into()) {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
 
         let path = self.content_path(ino);
@@ -2221,8 +2065,7 @@ impl Filesystem for SimpleFS {
                 // The file can shrink between the size check and the read, under a truncate on
                 // another thread
                 if let Err(error) = file.read_exact_at(&mut buffer, offset) {
-                    reply.error(error.into());
-                    return;
+                    return Err(error.into());
                 }
                 // A reader that asked for O_NOATIME wants to leave no trace, and a read
                 // request carries the flag, so it can be honored here. The flag is Linux's;
@@ -2236,30 +2079,24 @@ impl Filesystem for SimpleFS {
                         self.touch_atime(&mut attrs);
                     }
                 }
-                reply.data(&buffer);
+                Ok(buffer)
             }
-            _ => {
-                reply.error(Errno::ENOENT);
-            }
+            _ => Err(Errno::ENOENT),
         }
     }
 
     fn write(
         &self,
-        req: &Request,
+        caller: &Caller,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         data: &[u8],
         write_flags: WriteFlags,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        reply: ReplyWrite,
-    ) {
+    ) -> Result<u32, Errno> {
         debug!("write() called with {:?} size={:?}", ino, data.len());
         if !Self::check_file_handle_write(fh.into()) {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
 
         // open() refuses to open an append-only file for writing without O_APPEND, but nothing
@@ -2270,20 +2107,17 @@ impl Filesystem for SimpleFS {
             .get_inode(ino)
             .is_ok_and(|attrs| attrs.is_append_only() && offset < attrs.size)
         {
-            reply.error(Errno::EPERM);
-            return;
+            return Err(Errno::EPERM);
         }
 
         let path = self.content_path(ino);
         match OpenOptions::new().write(true).open(path) {
             Ok(mut file) => {
                 let Ok(offset_usize): Result<usize, _> = offset.try_into() else {
-                    reply.error(Errno::EFBIG);
-                    return;
+                    return Err(Errno::EFBIG);
                 };
                 let Some(end_offset) = data.len().checked_add(offset_usize) else {
-                    reply.error(Errno::EFBIG);
-                    return;
+                    return Err(Errno::EFBIG);
                 };
 
                 // A full or failing backing store is the caller's error to see, not a reason to
@@ -2292,8 +2126,7 @@ impl Filesystem for SimpleFS {
                     .seek(SeekFrom::Start(offset))
                     .and_then(|_| file.write_all(data))
                 {
-                    reply.error(error.into());
-                    return;
+                    return Err(error.into());
                 }
                 // Release the descriptor before opening the inode. Near RLIMIT_NOFILE this write
                 // may hold the last one, and get_inode() reports the resulting EMFILE as ENOENT,
@@ -2304,13 +2137,7 @@ impl Filesystem for SimpleFS {
                 // would let this write back a record that a setattr() completing in the meantime
                 // had already updated. Contents and metadata are separate files, so the inode can
                 // be unreadable even though the write itself succeeded.
-                let mut attrs = match self.get_inode(ino) {
-                    Ok(attrs) => attrs,
-                    Err(error_code) => {
-                        reply.error(error_code);
-                        return;
-                    }
-                };
+                let mut attrs = self.get_inode(ino)?;
                 let now = time_now();
                 attrs.last_metadata_changed = now;
                 attrs.last_modified = now;
@@ -2320,47 +2147,34 @@ impl Filesystem for SimpleFS {
                 // Only killpriv v2 sets this on a buffered write, which is why honoring it
                 // requires negotiating v2 rather than FUSE_HANDLE_KILLPRIV
                 if write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID) {
-                    clear_suid_sgid(&mut attrs, req, Privilege::KnownLacking);
+                    clear_suid_sgid(&mut attrs, caller, Privilege::KnownLacking);
                 }
                 clear_file_capabilities(&mut attrs);
                 // The data can fill the backing store, leaving no room to record its new size
                 if let Err(error) = self.try_write_inode(&attrs) {
-                    reply.error(error.into());
-                    return;
+                    return Err(error.into());
                 }
 
-                reply.written(data.len() as u32);
+                Ok(data.len() as u32)
             }
-            _ => {
-                reply.error(Errno::EBADF);
-            }
+            _ => Err(Errno::EBADF),
         }
     }
 
-    fn release(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
-        _flush: bool,
-        reply: ReplyEmpty,
-    ) {
-        if let Ok(mut attrs) = self.get_inode(_ino) {
+    /// Closes a handle of a file or of a directory
+    fn release(&self, ino: INodeNo) {
+        if let Ok(mut attrs) = self.get_inode(ino) {
             self.close_handle(&mut attrs);
         }
-        reply.ok();
     }
 
-    fn opendir(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        debug!("opendir() called on {_ino:?}");
-        let (access_mask, read, write) = match _flags.acc_mode() {
+    fn opendir(&self, caller: &Caller, ino: INodeNo, flags: OpenFlags) -> Result<Opened, Errno> {
+        debug!("opendir() called on {ino:?}");
+        let (access_mask, read, write) = match flags.acc_mode() {
             OpenAccMode::O_RDONLY => {
                 // Behavior is undefined, but most filesystems return EACCES
-                if _flags.0 & libc::O_TRUNC != 0 {
-                    reply.error(Errno::EACCES);
-                    return;
+                if flags.0 & libc::O_TRUNC != 0 {
+                    return Err(Errno::EACCES);
                 }
                 (libc::R_OK, true, false)
             }
@@ -2368,45 +2182,26 @@ impl Filesystem for SimpleFS {
             OpenAccMode::O_RDWR => (libc::R_OK | libc::W_OK, true, true),
         };
 
-        match self.get_inode(_ino) {
-            Ok(mut attr) => {
-                if may_access(_req, &attr, AccessFlags::from_bits_retain(access_mask)) {
-                    attr.open_file_handles += 1;
-                    self.write_inode(&attr);
-                    let open_flags = if self.direct_io {
-                        FopenFlags::FOPEN_DIRECT_IO
-                    } else {
-                        FopenFlags::empty()
-                    };
-                    reply.opened(
-                        FileHandle(self.allocate_next_file_handle(read, write)),
-                        open_flags,
-                    );
-                } else {
-                    reply.error(Errno::EACCES);
-                }
-                return;
-            }
-            Err(error_code) => reply.error(error_code),
+        let mut attr = self.get_inode(ino)?;
+        if !may_access(caller, &attr, AccessFlags::from_bits_retain(access_mask)) {
+            return Err(Errno::EACCES);
         }
+        attr.open_file_handles += 1;
+        self.write_inode(&attr);
+        Ok(self.opened(read, write))
     }
 
+    /// Reads a directory from `offset` on. `add` is given each entry in turn - its inode, the
+    /// offset to read on from after it, its kind and its name - and answers whether the reply
+    /// is full, in which case the entry is not in it and no more are added
     fn readdir(
         &self,
-        _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
+        mut add: impl FnMut(INodeNo, u64, fuser::FileType, &OsStr) -> bool,
+    ) -> Result<(), Errno> {
         debug!("readdir() called with {ino:?}");
-        let entries = match self.get_directory_content(ino) {
-            Ok(entries) => entries,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let entries = self.get_directory_content(ino)?;
         if let Ok(mut attrs) = self.get_inode(ino) {
             self.touch_atime(&mut attrs);
         }
@@ -2414,7 +2209,7 @@ impl Filesystem for SimpleFS {
         for (index, entry) in entries.iter().skip(offset as usize).enumerate() {
             let (name, (inode, file_type)) = entry;
 
-            let buffer_full: bool = reply.add(
+            let buffer_full: bool = add(
                 INodeNo(*inode),
                 offset + index as u64 + 1,
                 (*file_type).into(),
@@ -2426,33 +2221,14 @@ impl Filesystem for SimpleFS {
             }
         }
 
-        reply.ok();
+        Ok(())
     }
 
-    fn releasedir(
-        &self,
-        _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _flags: OpenFlags,
-        reply: ReplyEmpty,
-    ) {
-        if let Ok(mut attrs) = self.get_inode(_ino) {
-            self.close_handle(&mut attrs);
-        }
-        reply.ok();
-    }
-
-    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+    fn statfs(&self) -> Result<Capacity, Errno> {
         // Pass through the backing directory's capacity, rescaled to this filesystem's block
         // size. Callers that size their work to the free space, `df` among them, read this
-        let stat = match nix::sys::statvfs::statvfs(Path::new(&self.data_dir)) {
-            Ok(stat) => stat,
-            Err(error) => {
-                reply.error(io::Error::from(error).into());
-                return;
-            }
-        };
+        let stat = nix::sys::statvfs::statvfs(Path::new(&self.data_dir))
+            .map_err(|error| Errno::from(io::Error::from(error)))?;
         // Widened explicitly: statvfs reports these in types whose width varies by platform,
         // 64 bits on Linux and 32 on macOS
         let fragment_size = stat.fragment_size() as u64;
@@ -2461,159 +2237,106 @@ impl Filesystem for SimpleFS {
         // metadata and one under `contents` for the data, so the backing store runs out of
         // them twice as fast as a pass-through count would suggest
         let in_inodes = |count: u64| count / 2;
-        reply.statfs(
-            in_blocks(stat.blocks() as u64),
-            in_blocks(stat.blocks_free() as u64),
-            in_blocks(stat.blocks_available() as u64),
-            in_inodes(stat.files() as u64),
-            in_inodes(stat.files_free() as u64),
-            BLOCK_SIZE,
-            MAX_NAME_LENGTH,
-            BLOCK_SIZE,
-        );
+        Ok(Capacity {
+            blocks: in_blocks(stat.blocks() as u64),
+            blocks_free: in_blocks(stat.blocks_free() as u64),
+            blocks_available: in_blocks(stat.blocks_available() as u64),
+            files: in_inodes(stat.files() as u64),
+            files_free: in_inodes(stat.files_free() as u64),
+        })
     }
 
     fn setxattr(
         &self,
-        _req: &Request,
+        caller: &Caller,
         ino: INodeNo,
         name: &OsStr,
-        _value: &[u8],
-        _flags: i32,
-        _position: u32,
-        reply: ReplyEmpty,
-    ) {
-        if let Ok(mut attrs) = self.get_inode(ino) {
-            if let Err(error) = xattr_access_check(name.as_bytes(), libc::W_OK, &attrs, _req) {
-                reply.error(error);
-                return;
-            }
+        value: &[u8],
+    ) -> Result<(), Errno> {
+        let Ok(mut attrs) = self.get_inode(ino) else {
+            return Err(Errno::EBADF);
+        };
+        xattr_access_check(name.as_bytes(), libc::W_OK, &attrs, caller)?;
 
-            attrs
-                .xattrs
-                .insert(name.as_bytes().to_vec(), _value.to_vec());
-            attrs.last_metadata_changed = time_now();
-            self.write_inode(&attrs);
-            reply.ok();
-        } else {
-            reply.error(Errno::EBADF);
-        }
+        attrs
+            .xattrs
+            .insert(name.as_bytes().to_vec(), value.to_vec());
+        attrs.last_metadata_changed = time_now();
+        self.write_inode(&attrs);
+        Ok(())
     }
 
-    fn getxattr(
-        &self,
-        request: &Request,
-        inode: INodeNo,
-        key: &OsStr,
-        size: u32,
-        reply: ReplyXattr,
-    ) {
-        if let Ok(attrs) = self.get_inode(inode) {
-            if let Err(error) = xattr_access_check(key.as_bytes(), libc::R_OK, &attrs, request) {
-                reply.error(error);
-                return;
-            }
+    fn getxattr(&self, caller: &Caller, inode: INodeNo, key: &OsStr) -> Result<Vec<u8>, Errno> {
+        let Ok(attrs) = self.get_inode(inode) else {
+            return Err(Errno::EBADF);
+        };
+        xattr_access_check(key.as_bytes(), libc::R_OK, &attrs, caller)?;
 
-            if let Some(data) = attrs.xattrs.get(key.as_bytes()) {
-                if size == 0 {
-                    reply.size(data.len() as u32);
-                } else if data.len() <= size as usize {
-                    reply.data(data);
-                } else {
-                    reply.error(Errno::ERANGE);
-                }
-            } else {
-                reply.error(Errno::NO_XATTR);
-            }
-        } else {
-            reply.error(Errno::EBADF);
-        }
+        attrs
+            .xattrs
+            .get(key.as_bytes())
+            .cloned()
+            .ok_or(Errno::NO_XATTR)
     }
 
-    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        if let Ok(attrs) = self.get_inode(ino) {
-            let mut bytes = vec![];
-            // Convert to concatenated null-terminated strings
-            for key in attrs.xattrs.keys() {
-                bytes.extend(key);
-                bytes.push(0);
-            }
-            if size == 0 {
-                reply.size(bytes.len() as u32);
-            } else if bytes.len() <= size as usize {
-                reply.data(&bytes);
-            } else {
-                reply.error(Errno::ERANGE);
-            }
-        } else {
-            reply.error(Errno::EBADF);
-        }
+    /// The names of the extended attributes of an inode
+    fn listxattr(&self, ino: INodeNo) -> Result<Vec<OsString>, Errno> {
+        let Ok(attrs) = self.get_inode(ino) else {
+            return Err(Errno::EBADF);
+        };
+        Ok(attrs.xattrs.into_keys().map(OsString::from_vec).collect())
     }
 
-    fn removexattr(&self, request: &Request, inode: INodeNo, key: &OsStr, reply: ReplyEmpty) {
-        if let Ok(mut attrs) = self.get_inode(inode) {
-            // The kernel drops `security.capability` on behalf of whoever is writing the file,
-            // and sends that removal under their credentials rather than its own. Refusing it
-            // because they are not root fails the operation it was part of - a `fallocate` by
-            // an unprivileged user returns EPERM without ever reaching this filesystem. So
-            // this one key is removable by anyone: doing so only ever takes privilege away.
-            // Setting it still needs root, as it does for any other `security.*` key
-            //
-            // An immutable inode still refuses it: nothing can write, chown or truncate one, so
-            // no removal on such an operation's behalf can be pending. An append-only one cannot
-            // refuse, since appending to it is exactly such an operation
-            let check = if key.as_bytes() == b"security.capability" {
-                attrs.check_writable()
-            } else {
-                xattr_access_check(key.as_bytes(), libc::W_OK, &attrs, request)
-            };
-            if let Err(error) = check {
-                reply.error(error);
-                return;
-            }
-
-            if attrs.xattrs.remove(key.as_bytes()).is_none() {
-                reply.error(Errno::NO_XATTR);
-                return;
-            }
-            attrs.last_metadata_changed = time_now();
-            self.write_inode(&attrs);
-            reply.ok();
+    fn removexattr(&self, caller: &Caller, inode: INodeNo, key: &OsStr) -> Result<(), Errno> {
+        let Ok(mut attrs) = self.get_inode(inode) else {
+            return Err(Errno::EBADF);
+        };
+        // The kernel drops `security.capability` on behalf of whoever is writing the file,
+        // and sends that removal under their credentials rather than its own. Refusing it
+        // because they are not root fails the operation it was part of - a `fallocate` by
+        // an unprivileged user returns EPERM without ever reaching this filesystem. So
+        // this one key is removable by anyone: doing so only ever takes privilege away.
+        // Setting it still needs root, as it does for any other `security.*` key
+        //
+        // An immutable inode still refuses it: nothing can write, chown or truncate one, so
+        // no removal on such an operation's behalf can be pending. An append-only one cannot
+        // refuse, since appending to it is exactly such an operation
+        if key.as_bytes() == b"security.capability" {
+            attrs.check_writable()?;
         } else {
-            reply.error(Errno::EBADF);
+            xattr_access_check(key.as_bytes(), libc::W_OK, &attrs, caller)?;
         }
+
+        if attrs.xattrs.remove(key.as_bytes()).is_none() {
+            return Err(Errno::NO_XATTR);
+        }
+        attrs.last_metadata_changed = time_now();
+        self.write_inode(&attrs);
+        Ok(())
     }
 
-    fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+    fn access(&self, caller: &Caller, ino: INodeNo, mask: AccessFlags) -> Result<(), Errno> {
         debug!("access() called with {ino:?} {mask:?}");
-        match self.get_inode(ino) {
-            Ok(attr) => {
-                if may_access(_req, &attr, mask) {
-                    reply.ok();
-                } else {
-                    reply.error(Errno::EACCES);
-                }
-            }
-            Err(error_code) => reply.error(error_code),
+        let attr = self.get_inode(ino)?;
+        if may_access(caller, &attr, mask) {
+            Ok(())
+        } else {
+            Err(Errno::EACCES)
         }
     }
 
     fn create(
         &self,
-        req: &Request,
+        caller: &Caller,
         parent: INodeNo,
         name: &OsStr,
         mut mode: u32,
-        _umask: u32,
         flags: i32,
-        _kill_suid_gid: bool,
         owner: Owner,
-        reply: ReplyCreate,
-    ) {
+    ) -> Result<(FileAttr, Opened), Errno> {
         debug!("create() called with {parent:?} {name:?}");
         if self.lookup_name(parent, name).is_ok() {
-            reply.error(Errno::EEXIST);
-            return;
+            return Err(Errno::EEXIST);
         }
 
         let (read, write) = match flags & libc::O_ACCMODE {
@@ -2622,34 +2345,23 @@ impl Filesystem for SimpleFS {
             libc::O_RDWR => (true, true),
             // Exactly one access mode flag must be specified
             _ => {
-                reply.error(Errno::EINVAL);
-                return;
+                return Err(Errno::EINVAL);
             }
         };
 
-        let mut parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let mut parent_attrs = self.get_inode(parent)?;
 
-        if let Err(error_code) = parent_attrs.check_writable() {
-            reply.error(error_code);
-            return;
-        }
+        parent_attrs.check_writable()?;
 
-        if !may_access(req, &parent_attrs, AccessFlags::W_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK) {
+            return Err(Errno::EACCES);
         }
         let now = time_now();
         parent_attrs.last_modified = now;
         parent_attrs.last_metadata_changed = now;
         self.write_inode(&parent_attrs);
 
-        if !caller_is_root(req) {
+        if !caller_is_root(caller) {
             mode &= !(libc::S_ISUID | libc::S_ISGID) as u32;
         }
 
@@ -2657,12 +2369,11 @@ impl Filesystem for SimpleFS {
         {
             let kind = as_file_kind(mode);
             // FreeBSD: sticky bit only valid on directories; otherwise EFTYPE
-            if !caller_is_root(req)
+            if !caller_is_root(caller)
                 && (mode as u16 & libc::S_ISVTX as u16) != 0
                 && kind != FileKind::Directory
             {
-                reply.error(Errno::EFTYPE);
-                return;
+                return Err(Errno::EFTYPE);
             }
         }
 
@@ -2699,36 +2410,22 @@ impl Filesystem for SimpleFS {
         self.write_directory_content(parent, &entries);
 
         // TODO: implement flags
-        reply.created(
-            &Duration::new(0, 0),
-            &self.file_attr(attrs),
-            fuser::Generation(0),
-            FileHandle(self.allocate_next_file_handle(read, write)),
-            FopenFlags::empty(),
-        );
+        Ok((
+            self.file_attr(attrs),
+            Opened {
+                file_handle: FileHandle(self.allocate_next_file_handle(read, write)),
+                flags: FopenFlags::empty(),
+            },
+        ))
     }
 
     /// Answers `statx(2)`, which differs from `getattr()` in carrying a creation time. That
     /// is the whole reason to implement it: `fuse_attr` has no field for one on Linux, so
     /// without this the kernel reports whatever it last cached
     #[cfg(target_os = "linux")]
-    fn statx(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: Option<FileHandle>,
-        _flags: u32,
-        _mask: fuser::StatxMask,
-        reply: fuser::ReplyStatx,
-    ) {
+    fn statx(&self, ino: INodeNo) -> Result<fuser::StatxAttr, Errno> {
         debug!("statx() called with {ino:?}");
-        let attrs = match self.get_inode(ino) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let attrs = self.get_inode(ino)?;
 
         // The inode flags this filesystem honors, in the encoding statx uses. The kernel
         // discards them, so `chattr +i` stays invisible to statx(2) whatever is reported here
@@ -2743,83 +2440,58 @@ impl Filesystem for SimpleFS {
         );
 
         let btime = system_time_from_time(attrs.created.0, attrs.created.1);
-        reply.statx(
-            &Duration::new(0, 0),
-            &fuser::StatxAttr {
-                btime: Some(btime),
-                attributes,
-                // The three above are the ones this filesystem can speak to. Leaving the rest
-                // out is what tells a caller "cannot say" rather than "not set"
-                attributes_mask: fuser::StatxAttributes::IMMUTABLE
-                    | fuser::StatxAttributes::APPEND
-                    | fuser::StatxAttributes::NODUMP,
-                ..self.file_attr(attrs).into()
-            },
-        );
+        Ok(fuser::StatxAttr {
+            btime: Some(btime),
+            attributes,
+            // The three above are the ones this filesystem can speak to. Leaving the rest
+            // out is what tells a caller "cannot say" rather than "not set"
+            attributes_mask: fuser::StatxAttributes::IMMUTABLE
+                | fuser::StatxAttributes::APPEND
+                | fuser::StatxAttributes::NODUMP,
+            ..self.file_attr(attrs).into()
+        })
     }
 
     /// Serves the four ioctls the kernel turns chattr(1) and lsattr(1) into. The kernel does
     /// the ownership and `CAP_LINUX_IMMUTABLE` checks before sending them, so all that is left
-    /// here is to store the flags and to refuse the ones this filesystem does not honor
+    /// here is to store the flags and to refuse the ones this filesystem does not honor.
+    /// Answers with the data to reply with
     #[cfg(target_os = "linux")]
-    fn ioctl(
-        &self,
-        _req: &Request,
-        ino: INodeNo,
-        _fh: FileHandle,
-        _flags: fuser::IoctlFlags,
-        cmd: u32,
-        in_data: &[u8],
-        _out_size: u32,
-        reply: fuser::ReplyIoctl,
-    ) {
-        let mut attrs = match self.get_inode(ino) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+    fn ioctl(&self, ino: INodeNo, cmd: u32, in_data: &[u8]) -> Result<Vec<u8>, Errno> {
+        let mut attrs = self.get_inode(ino)?;
 
         // Both setters arrive as the full new flag set, not as a delta
         let new_flags = match cmd {
             FS_IOC_GETFLAGS => {
-                reply.ioctl(0, &attrs.flags.to_ne_bytes());
-                return;
+                return Ok(attrs.flags.to_ne_bytes().to_vec());
             }
             FS_IOC_FSGETXATTR => {
                 let mut fsxattr = [0; FSXATTR_SIZE];
                 fsxattr[..size_of::<u32>()]
                     .copy_from_slice(&xflags_from_flags(attrs.flags).to_ne_bytes());
-                reply.ioctl(0, &fsxattr);
-                return;
+                return Ok(fsxattr.to_vec());
             }
             FS_IOC_SETFLAGS => {
                 let Ok(requested) = in_data.try_into().map(u32::from_ne_bytes) else {
-                    reply.error(Errno::EINVAL);
-                    return;
+                    return Err(Errno::EINVAL);
                 };
                 if requested & !SUPPORTED_FS_FLAGS != 0 {
-                    reply.error(Errno::EOPNOTSUPP);
-                    return;
+                    return Err(Errno::EOPNOTSUPP);
                 }
                 requested
             }
             FS_IOC_FSSETXATTR => {
                 if in_data.len() != FSXATTR_SIZE {
-                    reply.error(Errno::EINVAL);
-                    return;
+                    return Err(Errno::EINVAL);
                 }
                 let xflags = u32::from_ne_bytes(in_data[..size_of::<u32>()].try_into().unwrap());
                 let Some(flags) = flags_from_xflags(xflags) else {
-                    reply.error(Errno::EOPNOTSUPP);
-                    return;
+                    return Err(Errno::EOPNOTSUPP);
                 };
                 flags
             }
             _ => {
-                reply.error(Errno::ENOTTY);
-                return;
+                return Err(Errno::ENOTTY);
             }
         };
 
@@ -2828,7 +2500,7 @@ impl Filesystem for SimpleFS {
             attrs.last_metadata_changed = time_now();
             self.write_inode(&attrs);
         }
-        reply.ioctl(0, &[]);
+        Ok(Vec::new())
     }
 
     /// Creates a file that no name reaches, for `open(..., O_TMPFILE)`. It belongs to
@@ -2838,15 +2510,12 @@ impl Filesystem for SimpleFS {
     /// O_TMPFILE on this connection: the default ENOSYS turns it off permanently
     fn tmpfile(
         &self,
-        req: &Request,
+        caller: &Caller,
         parent: INodeNo,
         mut mode: u32,
-        _umask: u32,
         flags: i32,
-        _kill_suid_gid: bool,
         owner: Owner,
-        reply: ReplyCreate,
-    ) {
+    ) -> Result<(FileAttr, Opened), Errno> {
         debug!("tmpfile() called with {parent:?} {mode:o}");
         let (read, write) = match flags & libc::O_ACCMODE {
             libc::O_WRONLY => (false, true),
@@ -2854,22 +2523,14 @@ impl Filesystem for SimpleFS {
             // An anonymous file that cannot be written is of no use, and the kernel rejects
             // the combination before it reaches a filesystem
             _ => {
-                reply.error(Errno::EINVAL);
-                return;
+                return Err(Errno::EINVAL);
             }
         };
 
-        let parent_attrs = match self.get_inode(parent) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+        let parent_attrs = self.get_inode(parent)?;
 
         if parent_attrs.kind != FileKind::Directory {
-            reply.error(Errno::ENOTDIR);
-            return;
+            return Err(Errno::ENOTDIR);
         }
 
         // The directory has to be writable even though nothing is written to it, and
@@ -2877,19 +2538,15 @@ impl Filesystem for SimpleFS {
         // filesystems for `MAY_WRITE | MAY_EXEC`. The directory is this request's operand
         // rather than a component of a path, so no lookup has passed through it and nothing
         // the kernel has already checked implies either
-        if let Err(error_code) = parent_attrs.check_writable() {
-            reply.error(error_code);
-            return;
-        }
+        parent_attrs.check_writable()?;
 
-        if !may_access(req, &parent_attrs, AccessFlags::W_OK | AccessFlags::X_OK) {
-            reply.error(Errno::EACCES);
-            return;
+        if !may_access(caller, &parent_attrs, AccessFlags::W_OK | AccessFlags::X_OK) {
+            return Err(Errno::EACCES);
         }
 
         // The parent's timestamps are left alone, since no entry is added to it
 
-        if !caller_is_root(req) {
+        if !caller_is_root(caller) {
             mode &= !(libc::S_ISUID | libc::S_ISGID) as u32;
         }
 
@@ -2918,40 +2575,31 @@ impl Filesystem for SimpleFS {
         self.write_inode(&attrs);
         File::create(self.content_path(inode)).unwrap();
 
-        reply.created(
-            &Duration::new(0, 0),
-            &self.file_attr(attrs),
-            fuser::Generation(0),
-            FileHandle(self.allocate_next_file_handle(read, write)),
-            FopenFlags::empty(),
-        );
+        Ok((
+            self.file_attr(attrs),
+            Opened {
+                file_handle: FileHandle(self.allocate_next_file_handle(read, write)),
+                flags: FopenFlags::empty(),
+            },
+        ))
     }
 
     #[cfg(target_os = "linux")]
     fn fallocate(
         &self,
-        _req: &Request,
+        caller: &Caller,
         ino: INodeNo,
-        _fh: FileHandle,
         offset: u64,
         length: u64,
         mode: i32,
-        reply: ReplyEmpty,
-    ) {
-        let attrs = match self.get_inode(ino) {
-            Ok(attrs) => attrs,
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        };
+    ) -> Result<(), Errno> {
+        let attrs = self.get_inode(ino)?;
         // Preallocation past the end is the one mode an append-only file accepts, since it
         // adds space without touching what is there. An immutable one accepts none
         if attrs.is_immutable()
             || (attrs.is_append_only() && mode & !libc::FALLOC_FL_KEEP_SIZE != 0)
         {
-            reply.error(Errno::EPERM);
-            return;
+            return Err(Errno::EPERM);
         }
 
         let path = self.content_path(ino);
@@ -2974,8 +2622,7 @@ impl Filesystem for SimpleFS {
         // driver currently sends
         const FREES_SPACE: i32 = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_COLLAPSE_RANGE;
         if mode & FREES_SPACE == 0 && !self.backing_store_can_take(offset, length) {
-            reply.error(Errno::ENOSPC);
-            return;
+            return Err(Errno::ENOSPC);
         }
 
         match OpenOptions::new().write(true).open(&path) {
@@ -2986,8 +2633,7 @@ impl Filesystem for SimpleFS {
                     libc::fallocate64(file.as_raw_fd(), mode, offset as i64, length as i64)
                 };
                 if result < 0 {
-                    reply.error(io::Error::last_os_error().into());
-                    return;
+                    return Err(io::Error::last_os_error().into());
                 }
                 let mut attrs = self.get_inode(ino).unwrap();
                 // Every fallocate mode changes the file, so the times move even when the size
@@ -2999,20 +2645,19 @@ impl Filesystem for SimpleFS {
                     attrs.size = (offset + length) as u64;
                 }
                 if self.killpriv_negotiated {
-                    clear_privileges_unprompted(&mut attrs, _req);
+                    clear_privileges_unprompted(&mut attrs, caller);
                 }
                 self.write_inode(&attrs);
-                reply.ok();
+                Ok(())
             }
-            _ => {
-                reply.error(Errno::ENOENT);
-            }
+            _ => Err(Errno::ENOENT),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_file_range(
         &self,
-        _req: &Request,
+        caller: &Caller,
         src_inode: INodeNo,
         src_fh: FileHandle,
         src_offset: u64,
@@ -3020,34 +2665,19 @@ impl Filesystem for SimpleFS {
         dest_fh: FileHandle,
         dest_offset: u64,
         size: u64,
-        _flags: fuser::CopyFileRangeFlags,
-        reply: ReplyWrite,
-    ) {
+    ) -> Result<u32, Errno> {
         debug!(
             "copy_file_range() called with src=({src_fh}, {src_inode}, {src_offset}) dest=({dest_fh}, {dest_inode}, {dest_offset}) size={size}"
         );
         if !Self::check_file_handle_read(src_fh.into()) {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
         if !Self::check_file_handle_write(dest_fh.into()) {
-            reply.error(Errno::EACCES);
-            return;
+            return Err(Errno::EACCES);
         }
         // Checked on every call rather than at open, which is where the flags are otherwise
         // enforced: `generic_copy_file_checks` rejects an immutable destination each time
-        match self.get_inode(dest_inode) {
-            Ok(attrs) => {
-                if let Err(error_code) = attrs.check_writable() {
-                    reply.error(error_code);
-                    return;
-                }
-            }
-            Err(error_code) => {
-                reply.error(error_code);
-                return;
-            }
-        }
+        self.get_inode(dest_inode)?.check_writable()?;
 
         let src_path = self.content_path(src_inode);
         match File::open(src_path) {
@@ -3058,8 +2688,7 @@ impl Filesystem for SimpleFS {
 
                 let mut data = vec![0; read_size as usize];
                 if let Err(error) = file.read_exact_at(&mut data, src_offset) {
-                    reply.error(error.into());
-                    return;
+                    return Err(error.into());
                 }
                 // Copying reads the source, and Linux moves its atime accordingly
                 if let Ok(mut src_attrs) = self.get_inode(src_inode) {
@@ -3073,8 +2702,7 @@ impl Filesystem for SimpleFS {
                             .seek(SeekFrom::Start(dest_offset))
                             .and_then(|_| file.write_all(&data))
                         {
-                            reply.error(error.into());
-                            return;
+                            return Err(error.into());
                         }
 
                         let mut attrs = self.get_inode(dest_inode).unwrap();
@@ -3082,34 +2710,1029 @@ impl Filesystem for SimpleFS {
                         attrs.last_metadata_changed = now;
                         attrs.last_modified = now;
                         let Ok(dest_offset_usize): Result<usize, _> = dest_offset.try_into() else {
-                            reply.error(Errno::EFBIG);
-                            return;
+                            return Err(Errno::EFBIG);
                         };
                         let Some(end_offset) = data.len().checked_add(dest_offset_usize) else {
-                            reply.error(Errno::EFBIG);
-                            return;
+                            return Err(Errno::EFBIG);
                         };
                         if end_offset > attrs.size as usize {
                             attrs.size = end_offset as u64;
                         }
                         if self.killpriv_negotiated {
-                            clear_privileges_unprompted(&mut attrs, _req);
+                            clear_privileges_unprompted(&mut attrs, caller);
                         }
                         if let Err(error) = self.try_write_inode(&attrs) {
-                            reply.error(error.into());
-                            return;
+                            return Err(error.into());
                         }
 
-                        reply.written(data.len() as u32);
+                        Ok(data.len() as u32)
                     }
-                    _ => {
-                        reply.error(Errno::EBADF);
-                    }
+                    _ => Err(Errno::EBADF),
                 }
             }
-            _ => {
-                reply.error(Errno::ENOENT);
+            _ => Err(Errno::ENOENT),
+        }
+    }
+}
+
+/// How long the kernel may cache what a reply says of an inode or of a name: not at all, so
+/// that every request reaches the filesystem
+const TTL: Duration = Duration::ZERO;
+
+/// Serves a [`SimpleFS`] through [`Filesystem`]. Each method has the operation of its name
+/// answer the request, and replies with what the operation answers
+struct SyncSimpleFS(SimpleFS);
+
+fn reply_entry(reply: ReplyEntry, result: Result<FileAttr, Errno>) {
+    match result {
+        Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+        Err(error) => reply.error(error),
+    }
+}
+
+fn reply_attr(reply: ReplyAttr, result: Result<FileAttr, Errno>) {
+    match result {
+        Ok(attr) => reply.attr(&TTL, &attr),
+        Err(error) => reply.error(error),
+    }
+}
+
+fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(error) => reply.error(error),
+    }
+}
+
+fn reply_opened(reply: ReplyOpen, result: Result<Opened, Errno>) {
+    match result {
+        Ok(opened) => reply.opened(opened.file_handle, opened.flags),
+        Err(error) => reply.error(error),
+    }
+}
+
+fn reply_created(reply: ReplyCreate, result: Result<(FileAttr, Opened), Errno>) {
+    match result {
+        Ok((attr, opened)) => {
+            reply.created(&TTL, &attr, Generation(0), opened.file_handle, opened.flags)
+        }
+        Err(error) => reply.error(error),
+    }
+}
+
+fn reply_data(reply: ReplyData, result: Result<Vec<u8>, Errno>) {
+    match result {
+        Ok(data) => reply.data(&data),
+        Err(error) => reply.error(error),
+    }
+}
+
+fn reply_written(reply: ReplyWrite, result: Result<u32, Errno>) {
+    match result {
+        Ok(written) => reply.written(written),
+        Err(error) => reply.error(error),
+    }
+}
+
+/// Replies to a `getxattr()` or to a `listxattr()`, which ask in one of two ways. A `size` of 0
+/// asks how large a buffer the data needs, and the reply is the size of the data. Any other
+/// `size` is that of the buffer the caller brought, and the reply is the data, if it fits
+fn reply_xattr(reply: ReplyXattr, result: Result<Vec<u8>, Errno>, size: u32) {
+    match result {
+        Ok(data) if size == 0 => reply.size(data.len() as u32),
+        Ok(data) if data.len() <= size as usize => reply.data(&data),
+        Ok(_) => reply.error(Errno::ERANGE),
+        Err(error) => reply.error(error),
+    }
+}
+
+impl Filesystem for SyncSimpleFS {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        self.0.init(config)
+    }
+
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        reply_entry(reply, self.0.lookup(&req.into(), parent, name));
+    }
+
+    fn forget(&self, _req: &Request, _ino: INodeNo, _nlookup: u64) {}
+
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        reply_attr(reply, self.0.getattr(ino));
+    }
+
+    fn setattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<BsdFileFlags>,
+        kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        let changes = AttrChanges {
+            mode,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+        };
+        reply_attr(
+            reply,
+            self.0.setattr(&req.into(), ino, changes, fh, kill_suid_gid),
+        );
+    }
+
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        reply_data(reply, self.0.readlink(ino));
+    }
+
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        rdev: u32,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        reply_entry(
+            reply,
+            self.0.mknod(&req.into(), parent, name, mode, rdev, owner),
+        );
+    }
+
+    fn mkdir(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        reply_entry(reply, self.0.mkdir(&req.into(), parent, name, mode, owner));
+    }
+
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        reply_empty(reply, self.0.unlink(&req.into(), parent, name));
+    }
+
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        reply_empty(reply, self.0.rmdir(&req.into(), parent, name));
+    }
+
+    fn symlink(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        reply_entry(
+            reply,
+            self.0
+                .symlink(&req.into(), parent, link_name, target, owner),
+        );
+    }
+
+    fn rename(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        reply_empty(
+            reply,
+            self.0
+                .rename(&req.into(), parent, name, newparent, newname, flags, owner),
+        );
+    }
+
+    fn link(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        newparent: INodeNo,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        reply_entry(reply, self.0.link(&req.into(), ino, newparent, newname));
+    }
+
+    fn open(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
+        reply_opened(reply, self.0.open(&req.into(), ino, flags));
+    }
+
+    fn read(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        reply_data(reply, self.0.read(ino, fh, offset, size, flags));
+    }
+
+    fn write(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        reply_written(
+            reply,
+            self.0
+                .write(&req.into(), ino, fh, offset, data, write_flags),
+        );
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.0.release(ino);
+        reply.ok();
+    }
+
+    fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        reply_opened(reply, self.0.opendir(&req.into(), ino, flags));
+    }
+
+    fn readdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let read = self.0.readdir(ino, offset, |ino, offset, kind, name| {
+            reply.add(ino, offset, kind, name)
+        });
+        match read {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn releasedir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        self.0.release(ino);
+        reply.ok();
+    }
+
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        match self.0.statfs() {
+            Ok(capacity) => reply.statfs(
+                capacity.blocks,
+                capacity.blocks_free,
+                capacity.blocks_available,
+                capacity.files,
+                capacity.files_free,
+                BLOCK_SIZE,
+                MAX_NAME_LENGTH,
+                BLOCK_SIZE,
+            ),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn setxattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        reply_empty(reply, self.0.setxattr(&req.into(), ino, name, value));
+    }
+
+    fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        reply_xattr(reply, self.0.getxattr(&req.into(), ino, name), size);
+    }
+
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let names = self.0.listxattr(ino).map(|names| {
+            // Convert to concatenated null-terminated strings
+            let mut bytes = vec![];
+            for name in names {
+                bytes.extend(name.as_bytes());
+                bytes.push(0);
             }
+            bytes
+        });
+        reply_xattr(reply, names, size);
+    }
+
+    fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        reply_empty(reply, self.0.removexattr(&req.into(), ino, name));
+    }
+
+    fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        reply_empty(reply, self.0.access(&req.into(), ino, mask));
+    }
+
+    fn create(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        flags: i32,
+        _kill_suid_gid: bool,
+        owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        reply_created(
+            reply,
+            self.0.create(&req.into(), parent, name, mode, flags, owner),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn statx(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: fuser::StatxMask,
+        reply: fuser::ReplyStatx,
+    ) {
+        match self.0.statx(ino) {
+            Ok(attr) => reply.statx(&TTL, &attr),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ioctl(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _flags: fuser::IoctlFlags,
+        cmd: u32,
+        in_data: &[u8],
+        _out_size: u32,
+        reply: fuser::ReplyIoctl,
+    ) {
+        match self.0.ioctl(ino, cmd, in_data) {
+            Ok(data) => reply.ioctl(0, &data),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn tmpfile(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        mode: u32,
+        _umask: u32,
+        flags: i32,
+        _kill_suid_gid: bool,
+        owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        reply_created(
+            reply,
+            self.0.tmpfile(&req.into(), parent, mode, flags, owner),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fallocate(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        reply_empty(
+            reply,
+            self.0.fallocate(&req.into(), ino, offset, length, mode),
+        );
+    }
+
+    fn copy_file_range(
+        &self,
+        req: &Request,
+        src_inode: INodeNo,
+        src_fh: FileHandle,
+        src_offset: u64,
+        dest_inode: INodeNo,
+        dest_fh: FileHandle,
+        dest_offset: u64,
+        size: u64,
+        _flags: fuser::CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        reply_written(
+            reply,
+            self.0.copy_file_range(
+                &req.into(),
+                src_inode,
+                src_fh,
+                src_offset,
+                dest_inode,
+                dest_fh,
+                dest_offset,
+                size,
+            ),
+        );
+    }
+}
+
+/// Serves a [`SimpleFS`] through the async API, so that the suites which test
+/// `Filesystem` with this filesystem test `AsyncFilesystem` with it too.
+///
+/// This is not the example to learn the async API from: that is `async_hello.rs`. The operations
+/// here are the ones that `Filesystem` is served with. They block the thread they run on, and
+/// they do not lock what they read and change, because the session runs one request at a time.
+/// Async requests run side by side, so every method here first takes one lock for the whole
+/// filesystem, and holds it until its operation is done.
+///
+/// Waiting for that lock is the only `.await` of a method. So a request that is interrupted is
+/// dropped before its operation has started, or it is not dropped at all.
+mod async_api {
+    use std::ffi::OsStr;
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use fuser::AccessFlags;
+    use fuser::CopyFileRangeFlags;
+    use fuser::FileAttr;
+    use fuser::FileHandle;
+    use fuser::FileType;
+    use fuser::Generation;
+    use fuser::INodeNo;
+    use fuser::KernelConfig;
+    use fuser::LockOwner;
+    use fuser::OpenFlags;
+    use fuser::Owner;
+    use fuser::RenameFlags;
+    use fuser::WriteFlags;
+    use fuser::experimental::AsyncFilesystem;
+    use fuser::experimental::AttrResponse;
+    use fuser::experimental::DirEntList;
+    use fuser::experimental::DirEntListBuilder;
+    use fuser::experimental::EntryResponse;
+    use fuser::experimental::OpenResponse;
+    use fuser::experimental::ReadResponse;
+    use fuser::experimental::RequestContext;
+    use fuser::experimental::Result;
+    use fuser::experimental::SetAttr;
+    use fuser::experimental::StatfsResponse;
+    use fuser::experimental::WriteData;
+    use tokio::sync::Mutex;
+
+    use super::AttrChanges;
+    use super::BLOCK_SIZE;
+    use super::Caller;
+    use super::MAX_NAME_LENGTH;
+    use super::Opened;
+    use super::SimpleFS;
+    use super::TTL;
+
+    pub(crate) struct AsyncSimpleFS(Mutex<SimpleFS>);
+
+    impl AsyncSimpleFS {
+        pub(crate) fn new(fs: SimpleFS) -> Self {
+            Self(Mutex::new(fs))
+        }
+    }
+
+    impl From<&RequestContext> for Caller {
+        fn from(context: &RequestContext) -> Self {
+            Caller {
+                uid: context.user_id(),
+                gid: context.group_id(),
+                pid: context.process_id(),
+            }
+        }
+    }
+
+    fn entry_response(attr: FileAttr) -> EntryResponse {
+        EntryResponse::new(TTL, TTL, attr, Generation(0))
+    }
+
+    fn attr_response(attr: FileAttr) -> AttrResponse {
+        AttrResponse::new(TTL, attr)
+    }
+
+    fn open_response(opened: Opened) -> OpenResponse {
+        OpenResponse::new(opened.file_handle, opened.flags)
+    }
+
+    fn create_response((attr, opened): (FileAttr, Opened)) -> (EntryResponse, OpenResponse) {
+        (entry_response(attr), open_response(opened))
+    }
+
+    /// The mode of an inode of `kind` with `permissions`. The async API gives the two apart, and
+    /// the operations take them as `Filesystem` gives them: as the one number that `mknod(2)`
+    /// takes
+    fn mode_of(kind: FileType, permissions: fuser::Mode) -> u32 {
+        let kind = match kind {
+            FileType::NamedPipe => libc::S_IFIFO,
+            FileType::CharDevice => libc::S_IFCHR,
+            FileType::BlockDevice => libc::S_IFBLK,
+            FileType::Directory => libc::S_IFDIR,
+            FileType::RegularFile => libc::S_IFREG,
+            FileType::Symlink => libc::S_IFLNK,
+            FileType::Socket => libc::S_IFSOCK,
+        };
+        kind as u32 | u32::from(permissions.bits())
+    }
+
+    impl AsyncFilesystem for AsyncSimpleFS {
+        async fn init(&self, config: &mut KernelConfig) -> io::Result<()> {
+            self.0.lock().await.init(config)
+        }
+
+        async fn lookup(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+        ) -> Result<EntryResponse> {
+            let fs = self.0.lock().await;
+            fs.lookup(&context.into(), parent, name).map(entry_response)
+        }
+
+        async fn getattr(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+            _file_handle: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            let fs = self.0.lock().await;
+            fs.getattr(ino).map(attr_response)
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn statx(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+            _file_handle: Option<FileHandle>,
+            _mask: fuser::StatxMask,
+        ) -> Result<fuser::experimental::StatxResponse> {
+            let fs = self.0.lock().await;
+            fs.statx(ino)
+                .map(|attr| fuser::experimental::StatxResponse::new(TTL, attr))
+        }
+
+        async fn setattr(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            changes: SetAttr,
+            file_handle: Option<FileHandle>,
+            kill_suid_gid: bool,
+        ) -> Result<AttrResponse> {
+            let changes = AttrChanges {
+                mode: changes.mode.map(|mode| u32::from(mode.bits())),
+                uid: changes.uid,
+                gid: changes.gid,
+                size: changes.size,
+                atime: changes.atime,
+                mtime: changes.mtime,
+            };
+            let fs = self.0.lock().await;
+            fs.setattr(&context.into(), ino, changes, file_handle, kill_suid_gid)
+                .map(attr_response)
+        }
+
+        async fn readlink(&self, _context: &RequestContext, ino: INodeNo) -> Result<PathBuf> {
+            let fs = self.0.lock().await;
+            fs.readlink(ino)
+                .map(|target| PathBuf::from(OsString::from_vec(target)))
+        }
+
+        async fn mknod(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            kind: FileType,
+            mode: fuser::Mode,
+            _umask: fuser::Mode,
+            rdev: u32,
+            owner: Owner,
+        ) -> Result<EntryResponse> {
+            let fs = self.0.lock().await;
+            fs.mknod(
+                &context.into(),
+                parent,
+                name,
+                mode_of(kind, mode),
+                rdev,
+                owner,
+            )
+            .map(entry_response)
+        }
+
+        async fn mkdir(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            mode: fuser::Mode,
+            _umask: fuser::Mode,
+            owner: Owner,
+        ) -> Result<EntryResponse> {
+            let fs = self.0.lock().await;
+            // The kernel names no type for a directory to make, so `Filesystem` gives none
+            fs.mkdir(&context.into(), parent, name, mode.bits().into(), owner)
+                .map(entry_response)
+        }
+
+        async fn symlink(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            link_name: &OsStr,
+            target: &Path,
+            owner: Owner,
+        ) -> Result<EntryResponse> {
+            let fs = self.0.lock().await;
+            fs.symlink(&context.into(), parent, link_name, target, owner)
+                .map(entry_response)
+        }
+
+        async fn create(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            mode: fuser::Mode,
+            _umask: fuser::Mode,
+            flags: OpenFlags,
+            _kill_suid_gid: bool,
+            owner: Owner,
+        ) -> Result<(EntryResponse, OpenResponse)> {
+            let fs = self.0.lock().await;
+            fs.create(
+                &context.into(),
+                parent,
+                name,
+                mode_of(FileType::RegularFile, mode),
+                flags.0,
+                owner,
+            )
+            .map(create_response)
+        }
+
+        async fn tmpfile(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            mode: fuser::Mode,
+            _umask: fuser::Mode,
+            flags: OpenFlags,
+            _kill_suid_gid: bool,
+            owner: Owner,
+        ) -> Result<(EntryResponse, OpenResponse)> {
+            let fs = self.0.lock().await;
+            fs.tmpfile(
+                &context.into(),
+                parent,
+                mode_of(FileType::RegularFile, mode),
+                flags.0,
+                owner,
+            )
+            .map(create_response)
+        }
+
+        async fn unlink(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+        ) -> Result<()> {
+            let fs = self.0.lock().await;
+            fs.unlink(&context.into(), parent, name)
+        }
+
+        async fn rmdir(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+        ) -> Result<()> {
+            let fs = self.0.lock().await;
+            fs.rmdir(&context.into(), parent, name)
+        }
+
+        async fn rename(
+            &self,
+            context: &RequestContext,
+            parent: INodeNo,
+            name: &OsStr,
+            new_parent: INodeNo,
+            new_name: &OsStr,
+            flags: RenameFlags,
+            owner: Option<Owner>,
+        ) -> Result<()> {
+            let fs = self.0.lock().await;
+            fs.rename(
+                &context.into(),
+                parent,
+                name,
+                new_parent,
+                new_name,
+                flags,
+                owner,
+            )
+        }
+
+        async fn link(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            new_parent: INodeNo,
+            new_name: &OsStr,
+        ) -> Result<EntryResponse> {
+            let fs = self.0.lock().await;
+            fs.link(&context.into(), ino, new_parent, new_name)
+                .map(entry_response)
+        }
+
+        async fn open(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            flags: OpenFlags,
+            _kill_suid_gid: bool,
+        ) -> Result<OpenResponse> {
+            let fs = self.0.lock().await;
+            fs.open(&context.into(), ino, flags).map(open_response)
+        }
+
+        async fn release(
+            &self,
+            ino: INodeNo,
+            _file_handle: FileHandle,
+            _flags: OpenFlags,
+            _lock_owner: Option<LockOwner>,
+            _flush: bool,
+        ) -> Result<()> {
+            self.0.lock().await.release(ino);
+            Ok(())
+        }
+
+        async fn read(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            offset: u64,
+            size: u32,
+            flags: OpenFlags,
+            _lock_owner: Option<LockOwner>,
+        ) -> Result<ReadResponse> {
+            let fs = self.0.lock().await;
+            fs.read(ino, file_handle, offset, size, flags)
+                .map(ReadResponse::new)
+        }
+
+        async fn write(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            offset: u64,
+            data: WriteData,
+            write_flags: WriteFlags,
+            _flags: OpenFlags,
+            _lock_owner: Option<LockOwner>,
+        ) -> Result<u32> {
+            let fs = self.0.lock().await;
+            fs.write(
+                &context.into(),
+                ino,
+                file_handle,
+                offset,
+                &data,
+                write_flags,
+            )
+        }
+
+        async fn readdir(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+            _file_handle: FileHandle,
+            offset: u64,
+            mut builder: DirEntListBuilder,
+        ) -> Result<DirEntList> {
+            let fs = self.0.lock().await;
+            fs.readdir(ino, offset, |ino, offset, kind, name| {
+                builder.add(ino, offset, kind, name)
+            })?;
+            Ok(builder.build())
+        }
+
+        async fn opendir(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            flags: OpenFlags,
+        ) -> Result<OpenResponse> {
+            let fs = self.0.lock().await;
+            fs.opendir(&context.into(), ino, flags).map(open_response)
+        }
+
+        async fn releasedir(
+            &self,
+            ino: INodeNo,
+            _file_handle: FileHandle,
+            _flags: OpenFlags,
+        ) -> Result<()> {
+            self.0.lock().await.release(ino);
+            Ok(())
+        }
+
+        async fn statfs(&self, _context: &RequestContext, _ino: INodeNo) -> Result<StatfsResponse> {
+            let capacity = self.0.lock().await.statfs()?;
+            Ok(StatfsResponse::new(
+                capacity.blocks,
+                capacity.blocks_free,
+                capacity.blocks_available,
+                capacity.files,
+                capacity.files_free,
+                BLOCK_SIZE,
+                MAX_NAME_LENGTH,
+                BLOCK_SIZE,
+            ))
+        }
+
+        async fn access(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            mask: AccessFlags,
+        ) -> Result<()> {
+            let fs = self.0.lock().await;
+            fs.access(&context.into(), ino, mask)
+        }
+
+        async fn setxattr(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            name: &OsStr,
+            value: &[u8],
+            _flags: fuser::XattrFlags,
+        ) -> Result<()> {
+            let fs = self.0.lock().await;
+            fs.setxattr(&context.into(), ino, name, value)
+        }
+
+        async fn getxattr(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            name: &OsStr,
+        ) -> Result<Vec<u8>> {
+            let fs = self.0.lock().await;
+            fs.getxattr(&context.into(), ino, name)
+        }
+
+        async fn listxattr(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+        ) -> Result<Vec<OsString>> {
+            let fs = self.0.lock().await;
+            fs.listxattr(ino)
+        }
+
+        async fn removexattr(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            name: &OsStr,
+        ) -> Result<()> {
+            let fs = self.0.lock().await;
+            fs.removexattr(&context.into(), ino, name)
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn fallocate(
+            &self,
+            context: &RequestContext,
+            ino: INodeNo,
+            _file_handle: FileHandle,
+            offset: u64,
+            length: u64,
+            mode: fuser::FallocateFlags,
+        ) -> Result<()> {
+            let fs = self.0.lock().await;
+            fs.fallocate(&context.into(), ino, offset, length, mode.bits())
+        }
+
+        async fn copy_file_range(
+            &self,
+            context: &RequestContext,
+            ino_in: INodeNo,
+            file_handle_in: FileHandle,
+            offset_in: u64,
+            ino_out: INodeNo,
+            file_handle_out: FileHandle,
+            offset_out: u64,
+            len: u64,
+            _flags: CopyFileRangeFlags,
+        ) -> Result<u64> {
+            let fs = self.0.lock().await;
+            fs.copy_file_range(
+                &context.into(),
+                ino_in,
+                file_handle_in,
+                offset_in,
+                ino_out,
+                file_handle_out,
+                offset_out,
+                len,
+            )
+            .map(u64::from)
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn ioctl(
+            &self,
+            _context: &RequestContext,
+            ino: INodeNo,
+            _file_handle: FileHandle,
+            _flags: fuser::IoctlFlags,
+            command: u32,
+            in_data: &[u8],
+            _out_size: u32,
+        ) -> Result<fuser::experimental::IoctlResponse> {
+            let fs = self.0.lock().await;
+            fs.ioctl(ino, command, in_data)
+                .map(|data| fuser::experimental::IoctlResponse::new(0, data))
         }
     }
 }
@@ -3181,12 +3804,12 @@ fn as_file_kind(mut mode: u32) -> FileKind {
 /// which holds every capability there, has none over files owned by ids outside it.
 /// Falls back to the uid where the capability set cannot be read, which is all a request alone
 /// would have supported
-fn has_fsetid(req: &Request, attr: &InodeAttributes) -> bool {
+fn has_fsetid(caller: &Caller, attr: &InodeAttributes) -> bool {
     // From linux/capability.h; the libc crate does not export the capability numbers
     const CAP_FSETID: u32 = 4;
 
     if cfg!(target_os = "linux") {
-        let pid = req.pid();
+        let pid = caller.pid;
         let path = format!("/proc/{pid}/task/{pid}/status");
         if let Ok(file) = File::open(path) {
             for line in BufReader::new(file).lines().map_while(Result::ok) {
@@ -3202,7 +3825,7 @@ fn has_fsetid(req: &Request, attr: &InodeAttributes) -> bool {
 
     // Reached only where the capability set could not be read. An unknown caller cannot be
     // shown to hold the capability, and privileges that cannot be shown to be earned go
-    req.uid().is_some_and(|uid| uid == 0)
+    caller.uid.is_some_and(|uid| uid == 0)
 }
 
 /// Whether `uid` and `gid`, as this filesystem sees them, are mapped in the user namespace of
@@ -3388,11 +4011,14 @@ fn main() {
     }
 
     cfg.n_threads = Some(args.n_threads);
-    let result = fuser::mount(
-        SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap),
-        &args.mount_point,
-        &cfg,
-    );
+    let fs = SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap);
+    let result = if args.async_api {
+        info!("serving through the async API");
+        let fs = fuser::experimental::TokioAdapter::new(async_api::AsyncSimpleFS::new(fs));
+        fuser::mount(fs, &args.mount_point, &cfg)
+    } else {
+        fuser::mount(SyncSimpleFS(fs), &args.mount_point, &cfg)
+    };
     if let Err(e) = result {
         // Return a special error code for permission denied, which usually indicates that
         // "user_allow_other" is missing from /etc/fuse.conf

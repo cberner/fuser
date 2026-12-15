@@ -3,7 +3,7 @@ INTERACTIVE ?= i
 
 
 build: pre
-	cargo build --examples --features=experimental
+	cargo build --examples
 
 format:
 	cargo fmt --all
@@ -27,7 +27,16 @@ xfstests:
 	 --memory=2g --kernel-memory=200m \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests bash -c "cd /code/fuser && ./xfstests.sh"
 
-pjdfs_tests: pjdfs_tests_fuse2 pjdfs_tests_fuse3 pjdfs_tests_pure
+# The same suite and the same image, with the filesystem served through the async API
+xfstests_async:
+	docker build -t fuser:xfstests -f xfstests.Dockerfile .
+	# The permissions are those of xfstests, for the same reasons
+	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --cap-add IPC_OWNER --cap-add SYS_PACCT \
+	 --cap-add LINUX_IMMUTABLE --device /dev/fuse --security-opt apparmor:unconfined \
+	 --memory=2g --kernel-memory=200m -e FUSER_API_OPTIONS=--async \
+	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests bash -c "cd /code/fuser && ./xfstests.sh"
+
+pjdfs_tests: pjdfs_tests_fuse2 pjdfs_tests_fuse3 pjdfs_tests_pure pjdfs_tests_async
 
 pjdfs_tests_fuse2:
 	docker build --build-arg BUILD_FEATURES='--features=libfuse2' -t fuser:pjdfs-2 -f pjdfs.Dockerfile .
@@ -45,6 +54,15 @@ pjdfs_tests_pure:
 	docker build --build-arg BUILD_FEATURES='' -t fuser:pjdfs-pure -f pjdfs.Dockerfile .
 	# Additional permissions are needed to be able to mount FUSE
 	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --device /dev/fuse --security-opt apparmor:unconfined \
+	 -v "$(shell pwd)/logs:/code/logs" fuser:pjdfs-pure bash -c "cd /code/fuser && ./pjdfs.sh"
+
+# The same suite and the same image as pjdfs_tests_pure, with the filesystem served through
+# the async API
+pjdfs_tests_async:
+	docker build --build-arg BUILD_FEATURES='' -t fuser:pjdfs-pure -f pjdfs.Dockerfile .
+	# Additional permissions are needed to be able to mount FUSE
+	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --device /dev/fuse --security-opt apparmor:unconfined \
+	 -e FUSER_API_OPTIONS=--async \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:pjdfs-pure bash -c "cd /code/fuser && ./pjdfs.sh"
 
 mount_tests:
@@ -73,7 +91,7 @@ test_passthrough:
 	sudo tests/test_passthrough.sh target/debug/examples/passthrough
 	sudo tests/test_passthrough.sh target/debug/examples/passthrough_fork
 
-test: pre mount_tests pjdfs_tests xfstests
+test: pre mount_tests pjdfs_tests xfstests xfstests_async
 	cargo test
 
 test_macos: pre

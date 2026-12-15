@@ -766,12 +766,20 @@ fn file_type(mode: u32) -> Option<FileType> {
 
 /// The `whence` of an lseek request, unless it is of neither kind that a filesystem is asked
 /// about
+#[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
 fn seek_whence(whence: i32) -> Option<Whence> {
     match whence {
         libc::SEEK_DATA => Some(Whence::Data),
         libc::SEEK_HOLE => Some(Whence::Hole),
         _ => None,
     }
+}
+
+/// NetBSD and OpenBSD have no `SEEK_DATA` and no `SEEK_HOLE`, so there a filesystem is asked
+/// about no lseek
+#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+fn seek_whence(_whence: i32) -> Option<Whence> {
+    None
 }
 
 /// The longest copy that one `copy_file_range` request is passed on for. The reply holds the
@@ -3033,7 +3041,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     }
 }
 
-#[cfg(test)]
+// The tests send requests with `SEEK_DATA` and `SEEK_HOLE`, which NetBSD and OpenBSD do not have
+#[cfg(all(test, not(any(target_os = "netbsd", target_os = "openbsd"))))]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs::File;
