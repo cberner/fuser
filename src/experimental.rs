@@ -44,22 +44,29 @@ use crate::FopenFlags;
 use crate::Forget;
 use crate::Generation;
 use crate::INodeNo;
+use crate::IoctlFlags;
 use crate::KernelConfig;
 use crate::LockOwner;
 use crate::LockType;
 use crate::Mode;
 use crate::OpenFlags;
 use crate::Owner;
+use crate::PollEvents;
+use crate::PollFlags;
+use crate::PollNotifier;
 use crate::RenameFlags;
 use crate::ReplyAttr;
+use crate::ReplyBmap;
 use crate::ReplyCreate;
 use crate::ReplyData;
 use crate::ReplyDirectory;
 use crate::ReplyEmpty;
 use crate::ReplyEntry;
+use crate::ReplyIoctl;
 use crate::ReplyLock;
 use crate::ReplyLseek;
 use crate::ReplyOpen;
+use crate::ReplyPoll;
 use crate::ReplyStatfs;
 use crate::ReplyStatx;
 use crate::ReplyWrite;
@@ -476,6 +483,25 @@ impl fmt::Debug for WriteData {
         f.debug_struct("WriteData")
             .field("len", &self.len())
             .finish()
+    }
+}
+
+/// Response from [`AsyncFilesystem::ioctl`]
+#[derive(Debug)]
+pub struct IoctlResponse {
+    result: i32,
+    data: Vec<u8>,
+}
+
+impl IoctlResponse {
+    /// `result` is what `ioctl(2)` returns to its caller, which is 0 for most commands. A
+    /// `result` below 0 is the negative of an errno, and the call fails with that errno.
+    ///
+    /// `data` is what the command gives back to the caller, and is empty for a command
+    /// that gives nothing back. It may be shorter than the `out_size` that was asked for,
+    /// but not longer: the kernel then fails the call with `EIO`.
+    pub fn new(result: i32, data: Vec<u8>) -> Self {
+        Self { result, data }
     }
 }
 
@@ -1592,6 +1618,77 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
             }
         });
     }
+
+    fn poll(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        ph: PollNotifier,
+        events: PollEvents,
+        flags: PollFlags,
+        reply: ReplyPoll,
+    ) {
+        let (context, request) = self.interruptible(req);
+        // The kernel wants to be notified only if something waits for the file
+        let waited_for = flags.contains(PollFlags::FUSE_POLL_SCHEDULE_NOTIFY);
+        let notifier = waited_for.then_some(ph);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let poll = inner.poll(&context, ino, fh, events, notifier);
+            match request.run(poll).await {
+                Ok(ready) => reply.poll(ready),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn ioctl(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        flags: IoctlFlags,
+        cmd: u32,
+        in_data: &[u8],
+        out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let in_data = in_data.to_vec();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let ioctl = inner.ioctl(&context, ino, fh, flags, cmd, &in_data, out_size);
+            match request.run(ioctl).await {
+                Ok(done) => reply.ioctl(done.result, &done.data),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn bmap(&self, req: &Request, ino: INodeNo, blocksize: u32, idx: u64, reply: ReplyBmap) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.bmap(&context, ino, blocksize, idx)).await {
+                Ok(block) => reply.bmap(block),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn setvolname(&self, req: &Request, name: &OsStr, reply: ReplyEmpty) {
+        let (context, request) = self.interruptible(req);
+        let name = name.to_os_string();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.setvolname(&context, &name)).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
 }
 
 /// Experimental async API. Expect this to change in the future
@@ -2575,6 +2672,114 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
                 fh_out: {file_handle_out}, offset_out: {offset_out}, len: {len}, \
                 flags: {flags:?})"
             );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Says which events an open file is ready for, for `poll(2)`, `select(2)` and
+    /// `epoll(7)`.
+    ///
+    /// `events` are the events that the caller asks about. Answer with the ones that the
+    /// file is ready for now: `POLLIN` if a read would not wait, for example.
+    ///
+    /// `notifier` is given when a process waits for the file to become ready. Keep it, and
+    /// call [`PollNotifier::notify`] once the file may have become ready. The kernel then
+    /// asks again. `notifier` is `None` when nothing waits, as when the caller only looks
+    /// at what is ready now.
+    ///
+    /// An error reaches the caller as `POLLERR`.
+    ///
+    /// The default answers `ENOSYS`. The kernel then takes every file to be always ready to
+    /// read and to write, and does not ask again.
+    fn poll(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        events: PollEvents,
+        notifier: Option<PollNotifier>,
+    ) -> impl Future<Output = Result<PollEvents>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] poll(ino: {ino:#x?}, fh: {file_handle}, \
+                events: {events}, notifier: {notifier:?})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Runs a command of `ioctl(2)` on an open file or directory.
+    ///
+    /// `command` is the number of the command, which also says how much data goes each way.
+    /// `in_data` is the data that the caller passes in, and is empty for a command that
+    /// takes none. `out_size` is how many bytes the caller has room for: the
+    /// [`IoctlResponse`] gives back no more than that.
+    ///
+    /// `flags` say more about the call: `FUSE_IOCTL_DIR` that it is on a directory, and
+    /// `FUSE_IOCTL_32BIT` that the caller is a 32-bit process, whose data may be laid out
+    /// differently.
+    ///
+    /// The kernel takes how much data goes each way from `command` alone, as the `_IOR`,
+    /// `_IOW` and `_IOWR` macros encode it. A command whose data holds a pointer to more
+    /// data cannot be served, as the filesystem cannot follow the pointer.
+    ///
+    /// The default answers `ENOSYS`, which the caller sees as `ENOTTY`.
+    fn ioctl(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        flags: IoctlFlags,
+        command: u32,
+        in_data: &[u8],
+        out_size: u32,
+    ) -> impl Future<Output = Result<IoctlResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] ioctl(ino: {ino:#x?}, fh: {file_handle}, flags: {flags}, \
+                command: {command}, in_data.len(): {}, out_size: {out_size})",
+                in_data.len()
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Says where a block of a file is on the block device that holds the filesystem.
+    ///
+    /// `block` is the index of the block within the file, and `block_size` the size of a
+    /// block in bytes. Answer with the index of that block within the device.
+    ///
+    /// The kernel asks only if the filesystem is mounted on a block device, with the
+    /// `blkdev` mount option. An error reaches the caller as block 0, which stands for a
+    /// block that is not on the device.
+    ///
+    /// The default answers `ENOSYS`, after which the kernel does not ask again.
+    fn bmap(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        block_size: u32,
+        block: u64,
+    ) -> impl Future<Output = Result<u64>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] bmap(ino: {ino:#x?}, block_size: {block_size}, block: {block})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Renames the volume (macOS only). `name` is its new name.
+    ///
+    /// The default answers `ENOSYS`.
+    #[cfg(target_os = "macos")]
+    fn setvolname(
+        &self,
+        _context: &RequestContext,
+        name: &OsStr,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] setvolname(name: {name:?})");
             Err(Errno::ENOSYS)
         }
     }
@@ -3572,6 +3777,95 @@ mod tests {
         async fn removexattr(&self, _: &RequestContext, ino: INodeNo, name: &OsStr) -> Result<()> {
             let removed = self.0.lock().remove(&(ino, name.to_os_string()));
             removed.map(drop).ok_or(Errno::NO_XATTR)
+        }
+    }
+
+    /// What a `Device` was asked
+    #[derive(Debug, PartialEq)]
+    enum Asked {
+        /// The last is the handle of the notifier, where there is one
+        Poll(INodeNo, FileHandle, PollEvents, Option<u64>),
+        Ioctl(INodeNo, FileHandle, IoctlFlags, u32, Vec<u8>, u32),
+        Bmap(INodeNo, u32, u64),
+        #[cfg(target_os = "macos")]
+        SetVolName(OsString),
+    }
+
+    /// The inode that a `Device` fails every request for
+    const FAULTY: INodeNo = INodeNo(90);
+    /// What every file of a `Device` is ready for
+    const READY: PollEvents = PollEvents::POLLIN.union(PollEvents::POLLHUP);
+
+    /// Sends on what it was asked. Whatever waits for a file is notified at once. An ioctl
+    /// gives its data back reversed, and the length of that as its result. A block is on
+    /// the device at twice its index
+    struct Device(mpsc::Sender<Asked>);
+
+    impl Device {
+        fn ask(&self, ino: INodeNo, asked: Asked) -> Result<()> {
+            self.0.send(asked).unwrap();
+            if ino == FAULTY {
+                return Err(Errno::EPERM);
+            }
+            Ok(())
+        }
+    }
+
+    impl AsyncFilesystem for Device {
+        async fn poll(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            events: PollEvents,
+            notifier: Option<PollNotifier>,
+        ) -> Result<PollEvents> {
+            let handle = notifier.as_ref().map(|notifier| notifier.handle().0);
+            self.ask(ino, Asked::Poll(ino, file_handle, events, handle))?;
+            if let Some(notifier) = notifier {
+                notifier.notify().unwrap();
+            }
+            Ok(READY)
+        }
+
+        async fn ioctl(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            flags: IoctlFlags,
+            command: u32,
+            in_data: &[u8],
+            out_size: u32,
+        ) -> Result<IoctlResponse> {
+            let data = in_data.to_vec();
+            self.ask(
+                ino,
+                Asked::Ioctl(ino, file_handle, flags, command, data, out_size),
+            )?;
+            let reversed: Vec<u8> = in_data.iter().rev().copied().collect();
+            Ok(IoctlResponse::new(reversed.len() as i32, reversed))
+        }
+
+        async fn bmap(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            block_size: u32,
+            block: u64,
+        ) -> Result<u64> {
+            self.ask(ino, Asked::Bmap(ino, block_size, block))?;
+            Ok(block * 2)
+        }
+
+        #[cfg(target_os = "macos")]
+        async fn setvolname(&self, _: &RequestContext, name: &OsStr) -> Result<()> {
+            let ino = if name == "faulty" {
+                FAULTY
+            } else {
+                INodeNo::ROOT
+            };
+            self.ask(ino, Asked::SetVolName(name.to_os_string()))
         }
     }
 
@@ -5174,6 +5468,154 @@ mod tests {
         let list = getxattr_request(file, None, 64);
         assert_eq!(answer(list), not_implemented);
         assert_eq!(answer(removexattr_request(file, NAME)), not_implemented);
+    }
+
+    /// fuse_poll_in is the file handle, the handle to notify by, the flags and the events
+    fn poll_request(
+        ino: INodeNo,
+        notify: u64,
+        flags: PollFlags,
+        events: PollEvents,
+    ) -> AlignedRequest {
+        let poll_in = [FILE_HANDLE.0, notify, pair(flags.bits(), events.bits())];
+        raw_request(fuse_opcode::FUSE_POLL, ino.0, &poll_in)
+    }
+
+    /// fuse_ioctl_in is the file handle, the flags, the command, the argument of the caller,
+    /// which a filesystem is not given, and how much data goes in and out. `data` follows it
+    fn ioctl_request(
+        ino: INodeNo,
+        flags: IoctlFlags,
+        command: u32,
+        (data, in_size): (&[u8; 8], u32),
+        out_size: u32,
+    ) -> AlignedRequest {
+        let sizes = pair(in_size, out_size);
+        let data = u64::from_ne_bytes(*data);
+        let ioctl_in = [FILE_HANDLE.0, pair(flags.bits(), command), 0, sizes, data];
+        raw_request(fuse_opcode::FUSE_IOCTL, ino.0, &ioctl_in)
+    }
+
+    /// fuse_bmap_in is the block, the size of a block, and padding
+    fn bmap_request(ino: INodeNo, block: u64, block_size: u32) -> AlignedRequest {
+        raw_request(fuse_opcode::FUSE_BMAP, ino.0, &[block, pair(block_size, 0)])
+    }
+
+    /// What the kernel asks reaches the filesystem, and what that answers reaches the kernel
+    #[test]
+    fn poll_ioctl_and_bmap_reach_the_filesystem() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Device(sender));
+        let asked = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        let file = INodeNo(6);
+
+        // Nothing waits for the file, so that there is nothing to notify
+        let events = PollEvents::POLLIN | PollEvents::POLLOUT;
+        dispatch(&se, poll_request(file, 77, PollFlags::empty(), events));
+        assert_eq!(asked(), Asked::Poll(file, FILE_HANDLE, events, None));
+        // fuse_poll_out is the events and padding
+        let ready = (0, pair(READY.bits(), 0).to_ne_bytes().to_vec());
+        assert_eq!(reply(&mut kernel), ready);
+
+        let wait = PollFlags::FUSE_POLL_SCHEDULE_NOTIFY;
+        dispatch(&se, poll_request(file, 77, wait, events));
+        assert_eq!(asked(), Asked::Poll(file, FILE_HANDLE, events, Some(77)));
+        // A notification has its code where a reply has its error, and is of the handle
+        let poll_code = fuse_abi::fuse_notify_code::FUSE_POLL as i32;
+        let notified = (-poll_code, 77_u64.to_ne_bytes().to_vec());
+        assert_eq!(reply(&mut kernel), notified);
+        assert_eq!(reply(&mut kernel), ready);
+
+        let flags = IoctlFlags::FUSE_IOCTL_DIR | IoctlFlags::FUSE_IOCTL_32BIT;
+        let command = 0xC008_4501;
+        // Of the data that follows, only as much as goes in is the caller's
+        dispatch(
+            &se,
+            ioctl_request(file, flags, command, (b"abcdefgh", 5), 16),
+        );
+        let data = b"abcde".to_vec();
+        let ioctl = Asked::Ioctl(file, FILE_HANDLE, flags, command, data, 16);
+        assert_eq!(asked(), ioctl);
+        let (error, ioctl_out) = reply(&mut kernel);
+        assert_eq!(error, 0);
+        // fuse_ioctl_out is the result, flags that are none, and two counts that only an
+        // unrestricted ioctl uses. The data follows it
+        assert_eq!(ioctl_out[..8], pair(5, 0).to_ne_bytes());
+        assert_eq!(&ioctl_out[16..], b"edcba");
+
+        dispatch(&se, bmap_request(file, 21, 4096));
+        assert_eq!(asked(), Asked::Bmap(file, 4096, 21));
+        // fuse_bmap_out is the block
+        assert_eq!(reply(&mut kernel), (0, 42_u64.to_ne_bytes().to_vec()));
+
+        // An error of the filesystem is the answer
+        dispatch(&se, poll_request(FAULTY, 77, wait, events));
+        dispatch(
+            &se,
+            ioctl_request(FAULTY, flags, command, (b"abcdefgh", 0), 0),
+        );
+        dispatch(&se, bmap_request(FAULTY, 21, 4096));
+        for _ in 0..3 {
+            asked();
+            assert_eq!(reply(&mut kernel), (libc::EPERM, vec![]));
+        }
+    }
+
+    /// An ioctl that is not restricted to the data that its command tells of is refused,
+    /// without the filesystem being asked
+    #[test]
+    fn an_unrestricted_ioctl_is_not_passed_on() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Device(sender));
+        let flags = IoctlFlags::FUSE_IOCTL_UNRESTRICTED;
+        dispatch(
+            &se,
+            ioctl_request(INodeNo(6), flags, 1, (b"abcdefgh", 8), 0),
+        );
+        assert_eq!(reply(&mut kernel), (libc::ENOSYS, vec![]));
+        assert!(asked.try_recv().is_err());
+    }
+
+    #[test]
+    fn poll_ioctl_and_bmap_are_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let file = INodeNo(6);
+        let wait = PollFlags::FUSE_POLL_SCHEDULE_NOTIFY;
+        dispatch(&se, poll_request(file, 77, wait, PollEvents::POLLIN));
+        dispatch(
+            &se,
+            ioctl_request(file, IoctlFlags::empty(), 1, (b"abcdefgh", 8), 8),
+        );
+        dispatch(&se, bmap_request(file, 21, 4096));
+        for _ in 0..3 {
+            assert_eq!(reply(&mut kernel), (libc::ENOSYS, vec![]));
+        }
+    }
+
+    /// The name of a volume reaches the filesystem, whose answer reaches the kernel
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn setvolname_reaches_the_filesystem() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Device(sender));
+        let asked = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The request is the name, with the NUL that ends it
+        let named = |name: &[u8; 8]| {
+            let name = [u64::from_ne_bytes(*name)];
+            raw_request(fuse_opcode::FUSE_SETVOLNAME, 1, &name)
+        };
+
+        dispatch(&se, named(NEW));
+        assert_eq!(asked(), Asked::SetVolName("new.txt".into()));
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+
+        dispatch(&se, named(b"faulty\0\0"));
+        assert_eq!(asked(), Asked::SetVolName("faulty".into()));
+        assert_eq!(reply(&mut kernel), (libc::EPERM, vec![]));
+
+        let (se, mut kernel) = event_loop(Nothing);
+        dispatch(&se, named(NEW));
+        assert_eq!(reply(&mut kernel), (libc::ENOSYS, vec![]));
     }
 
     /// fuse_fallocate_in is the handle, the offset, the length and the mode
