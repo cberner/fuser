@@ -826,6 +826,15 @@ impl ReplyDirectory {
         self.reply.send_ll(&response);
     }
 
+    /// Splits the reply into what answers the request and its list of entries.
+    ///
+    /// The async API fills in the list apart from the reply, so that the request can
+    /// still be answered with an error when the list is never handed back.
+    #[cfg(feature = "experimental")]
+    pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntList) {
+        (self.reply, self.data)
+    }
+
     /// Reply to a request with the given error code
     pub fn error(self, err: Errno) {
         self.reply.error(err);
@@ -919,6 +928,15 @@ impl ReplyDirectoryPlus {
     pub fn ok(self) {
         let response: ll::ResponseData = self.buf.into();
         self.reply.send_ll(&response);
+    }
+
+    /// Splits the reply into what answers the request and its list of entries.
+    ///
+    /// The async API fills in the list apart from the reply, so that the request can
+    /// still be answered with an error when the list is never handed back.
+    #[cfg(feature = "experimental")]
+    pub(crate) fn into_parts(self) -> (ReplyRaw, DirEntPlusList) {
+        (self.reply, self.buf)
     }
 
     /// Reply to a request with the given error code
