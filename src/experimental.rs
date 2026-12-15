@@ -615,9 +615,9 @@ impl Drop for InterruptibleRequest {
 }
 
 /// Runs `future` in `runtime` and waits for it. Where this thread is in a runtime already, as
-/// when a session is created in async code, `Runtime::block_on` would panic, and another
+/// when a session is created in async code, `Handle::block_on` would panic, and another
 /// thread waits in its place: the error is that of starting it
-fn block_on<O: Send>(runtime: &Runtime, future: impl Future<Output = O> + Send) -> io::Result<O> {
+fn block_on<O: Send>(runtime: &Handle, future: impl Future<Output = O> + Send) -> io::Result<O> {
     if Handle::try_current().is_err() {
         return Ok(runtime.block_on(future));
     }
@@ -745,11 +745,26 @@ fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
     }
 }
 
-/// Adapter to allow running an [`AsyncFilesystem`] with tokio's runtime.
+/// Serves an [`AsyncFilesystem`] as a [`Filesystem`], which is what a session is given. It
+/// runs the method of each request as a task of a tokio runtime.
+///
+/// # Which runtime
+///
+/// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
+/// has no other async code.
+///
+/// [`with_runtime()`](Self::with_runtime) runs the filesystem on a runtime that the program
+/// already has. Use it in a program that runs tokio anyway. The methods of the filesystem then
+/// run on the same runtime as the rest of the program, and can use the connections, the
+/// tasks and the timers that belong to it.
 #[derive(Debug)]
 pub struct TokioAdapter<T: AsyncFilesystem> {
     inner: Arc<T>,
-    runtime: Runtime,
+    /// The runtime that the methods run on
+    runtime: Handle,
+    /// The runtime that `new()` started, which is shut down with the adapter. `None` for an
+    /// adapter that was given its runtime, which is the caller's to shut down
+    owned_runtime: Option<Runtime>,
     /// The requests whose methods are running, but for forgets and releases
     interruptible: Arc<Interruptible>,
     /// Held for reading by each task that runs a method, and for writing by `destroy`, which
@@ -758,13 +773,46 @@ pub struct TokioAdapter<T: AsyncFilesystem> {
 }
 
 impl<T: AsyncFilesystem> TokioAdapter<T> {
+    /// Runs `inner` on a runtime of its own: a multi-thread runtime, with every driver that
+    /// tokio is built with enabled, as by `Builder::enable_all`. The runtime is shut down
+    /// when the adapter is dropped.
+    ///
+    /// # Panics
+    ///
+    /// If the runtime cannot be started.
     pub fn new(inner: T) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        Self::on(inner, runtime.handle().clone(), Some(runtime))
+    }
+
+    /// Runs `inner` on `runtime`, a runtime of the caller's. In async code,
+    /// `Handle::current()` is the runtime that the code is running on.
+    ///
+    /// The runtime has to run for as long as the filesystem is mounted. A request that
+    /// arrives after the runtime was shut down is answered with `EIO`.
+    ///
+    /// # Blocking
+    ///
+    /// The functions that create, run and end a session are not async. Each blocks its
+    /// thread until it is done, and waits for the runtime meanwhile: creating a session
+    /// waits for [`init()`](AsyncFilesystem::init), and ending one waits for
+    /// [`destroy()`](AsyncFilesystem::destroy) and for the requests that still run.
+    ///
+    /// In async code, call them as any function that blocks: on a thread that the runtime
+    /// can spare, such as one of `spawn_blocking`. On the only thread of a current-thread
+    /// runtime, what they wait for would never run.
+    pub fn with_runtime(inner: T, runtime: Handle) -> Self {
+        Self::on(inner, runtime, None)
+    }
+
+    fn on(inner: T, runtime: Handle, owned_runtime: Option<Runtime>) -> Self {
         Self {
             inner: Arc::new(inner),
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap(),
+            runtime,
+            owned_runtime,
             interruptible: Arc::default(),
             running: Arc::default(),
         }
@@ -795,6 +843,20 @@ impl<T: AsyncFilesystem> TokioAdapter<T> {
             .lock()
             .insert(context.request_id, context.interrupt.clone());
         (context, request)
+    }
+}
+
+impl<T: AsyncFilesystem> Drop for TokioAdapter<T> {
+    fn drop(&mut self) {
+        let Some(runtime) = self.owned_runtime.take() else {
+            return;
+        };
+        // Dropping a runtime waits for the blocking tasks that it still runs. A thread that
+        // is running async code may not wait, and tokio panics if a runtime is dropped on
+        // one. There, the runtime is shut down without the wait
+        if Handle::try_current().is_ok() {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -1695,7 +1757,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
 ///
 /// Every method has a default, so that a filesystem implements only those it needs. It
 /// implements one as an `async fn` of the same arguments, whose future must be `Send`, as it
-/// runs on the threads of a runtime:
+/// runs on the threads of a runtime, which is that of its [`TokioAdapter`]:
 ///
 /// ```
 /// # use fuser::experimental::{AsyncFilesystem, AttrResponse, RequestContext, Result};
@@ -4132,6 +4194,13 @@ mod tests {
     /// A session that serves `fs`, if the kernel's FUSE_INIT led to one, and the kernel's end
     /// of its connection, where FUSE_INIT is answered
     fn handshake<T: AsyncFilesystem>(fs: T) -> (io::Result<Session<TokioAdapter<T>>>, UnixStream) {
+        handshake_with(TokioAdapter::new(fs))
+    }
+
+    /// As `handshake`, for a filesystem that is in its adapter already
+    fn handshake_with<T: AsyncFilesystem>(
+        adapter: TokioAdapter<T>,
+    ) -> (io::Result<Session<TokioAdapter<T>>>, UnixStream) {
         let (ch, mut kernel) = connection();
         // fuse_init_in is the kernel's version, then its readahead and what it offers
         let version = pair(
@@ -4141,7 +4210,6 @@ mod tests {
         let offer = pair(0, OFFERED.bits() as u32);
         let init = raw_request(fuse_opcode::FUSE_INIT, 0, &[version, offer]);
         kernel.write_all(&init.0[..56]).unwrap();
-        let adapter = TokioAdapter::new(fs);
         let session = Session::from_channel(adapter, ch, SessionACL::All, Config::default());
         (session, kernel)
     }
@@ -4157,13 +4225,20 @@ mod tests {
 
     /// An event loop that serves `fs`, and the kernel's end of its connection
     fn event_loop<T: AsyncFilesystem>(fs: T) -> (SessionEventLoop<TokioAdapter<T>>, UnixStream) {
+        event_loop_with(TokioAdapter::new(fs))
+    }
+
+    /// As `event_loop`, for a filesystem that is in its adapter already
+    fn event_loop_with<T: AsyncFilesystem>(
+        adapter: TokioAdapter<T>,
+    ) -> (SessionEventLoop<TokioAdapter<T>>, UnixStream) {
         let (ch, kernel) = connection();
         let se = SessionEventLoop {
             thread_name: "test".to_string(),
             in_flight: Arc::new(InFlight::new([ch.sender()])),
             index: 0,
             ch,
-            filesystem: Arc::new(FilesystemHolder::new(TokioAdapter::new(fs))),
+            filesystem: Arc::new(FilesystemHolder::new(adapter)),
             allowed: SessionACL::All,
             session_owner: nix::unistd::Uid::from_raw(0),
             negotiated: InitFlags::empty(),
@@ -5781,10 +5856,11 @@ mod tests {
         assert_eq!(reply(&mut kernel), (libc::EACCES, vec![]));
     }
 
-    /// A session may be created, and may end, on a thread that is running async code of its
-    /// own, where tokio lets no thread wait for a future
+    /// A session may be created, may end and may be dropped on a thread that is running async
+    /// code of its own, where tokio lets no thread wait for a future, nor for a runtime that
+    /// is dropped
     #[test]
-    fn init_and_destroy_run_in_async_code() {
+    fn a_session_is_created_and_dropped_in_async_code() {
         let (fs, destroyed) = LockAsker::new(false);
         let outer = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -5792,9 +5868,124 @@ mod tests {
         let (session, mut kernel) = outer.block_on(async { handshake(fs) });
         let session = session.unwrap();
         assert!(negotiated(&mut kernel).contains(InitFlags::FUSE_POSIX_LOCKS));
-        outer.block_on(async { session.filesystem.destroy() });
+        outer.block_on(async {
+            session.filesystem.destroy();
+            drop(session);
+        });
         let offered = destroyed.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(offered, Some(OFFERED));
+    }
+
+    /// The name of the threads of the runtime that a test gives to an adapter
+    const GIVEN: &str = "given-runtime";
+
+    /// A runtime to give to an adapter, whose threads are named `GIVEN`
+    fn given_runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name(GIVEN)
+            .build()
+            .unwrap()
+    }
+
+    /// Its `init`, its `getattr` and its `destroy` each spawn a task, and send the name of
+    /// the thread that ran it: a thread of the runtime that the method is in
+    struct Spawner(mpsc::Sender<String>);
+
+    impl Spawner {
+        fn new() -> (Self, mpsc::Receiver<String>) {
+            let (threads, received) = mpsc::channel();
+            (Self(threads), received)
+        }
+
+        /// Sends nothing once the runtime was shut down, which runs no task
+        async fn spawn(&self) {
+            let named = tokio::spawn(async { thread::current().name().map(str::to_string) });
+            if let Ok(name) = named.await {
+                self.0.send(name.unwrap()).unwrap();
+            }
+        }
+    }
+
+    impl AsyncFilesystem for Spawner {
+        async fn init(&self, _: &mut KernelConfig) -> io::Result<()> {
+            self.spawn().await;
+            Ok(())
+        }
+
+        async fn destroy(&self) {
+            self.spawn().await;
+        }
+
+        async fn getattr(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            self.spawn().await;
+            Err(Errno::ENOENT)
+        }
+    }
+
+    /// The methods of a filesystem run in the runtime that its adapter is given, which the
+    /// adapter leaves running when it is dropped
+    #[test]
+    fn a_filesystem_runs_on_the_runtime_that_its_adapter_is_given() {
+        let given = given_runtime();
+        let (fs, threads) = Spawner::new();
+        let thread = || threads.recv_timeout(Duration::from_secs(10));
+
+        let adapter = TokioAdapter::with_runtime(fs, given.handle().clone());
+        let (session, mut kernel) = handshake_with(adapter);
+        let session = session.unwrap();
+        negotiated(&mut kernel);
+        assert_eq!(thread().as_deref(), Ok(GIVEN));
+        session.filesystem.destroy();
+        assert_eq!(thread().as_deref(), Ok(GIVEN));
+        drop(session);
+
+        let (fs, threads) = Spawner::new();
+        let adapter = TokioAdapter::with_runtime(fs, given.handle().clone());
+        let (se, mut kernel) = event_loop_with(adapter);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        assert_eq!(
+            threads.recv_timeout(Duration::from_secs(10)).as_deref(),
+            Ok(GIVEN)
+        );
+        drop(se);
+
+        let still_runs = given.block_on(async { tokio::spawn(async { GIVEN }).await });
+        assert_eq!(still_runs.unwrap(), GIVEN);
+    }
+
+    /// An adapter that is given no runtime runs its filesystem on one of its own
+    #[test]
+    fn a_filesystem_runs_on_a_runtime_of_its_adapter_by_default() {
+        let given = given_runtime();
+        let (fs, threads) = Spawner::new();
+        // Even where a runtime is at hand
+        let _in_given = given.enter();
+        let (se, mut kernel) = event_loop(fs);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
+        let thread = threads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(thread, GIVEN);
+    }
+
+    /// A request that arrives once the runtime of its adapter was shut down is answered with
+    /// an error, as nothing runs its method
+    #[test]
+    fn a_request_is_failed_once_the_runtime_was_shut_down() {
+        let given = given_runtime();
+        let (fs, threads) = Spawner::new();
+        let adapter = TokioAdapter::with_runtime(fs, given.handle().clone());
+        let (se, mut kernel) = event_loop_with(adapter);
+        drop(given);
+        dispatch(&se, getattr_request(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+        assert!(threads.try_recv().is_err());
     }
 
     /// When the filesystem is destroyed, nothing waits for a request that still runs: its
