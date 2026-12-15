@@ -57,10 +57,13 @@ use crate::ReplyEntry;
 use crate::ReplyLseek;
 use crate::ReplyOpen;
 use crate::ReplyStatfs;
+use crate::ReplyStatx;
 use crate::ReplyWrite;
 use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
+use crate::StatxAttr;
+use crate::StatxMask;
 use crate::TimeOrNow;
 use crate::Whence;
 use crate::WriteFlags;
@@ -241,6 +244,25 @@ pub struct AttrResponse {
 
 impl AttrResponse {
     pub fn new(ttl: Duration, attr: FileAttr) -> Self {
+        Self { ttl, attr }
+    }
+}
+
+/// Response from [`AsyncFilesystem::statx`]
+#[derive(Debug)]
+pub struct StatxResponse {
+    ttl: Duration,
+    attr: StatxAttr,
+}
+
+impl StatxResponse {
+    /// `attr` holds the attributes of the file, and `ttl` is how long the kernel may cache
+    /// them.
+    ///
+    /// A [`StatxAttr`] is a [`FileAttr`] plus the fields that only `statx(2)` reports, such
+    /// as the time the file was created. A `FileAttr` converts into a `StatxAttr` that has
+    /// none of those extra fields set.
+    pub fn new(ttl: Duration, attr: StatxAttr) -> Self {
         Self { ttl, attr }
     }
 }
@@ -528,6 +550,21 @@ fn reply_entry(reply: ReplyEntry, entry: Result<EntryResponse>) {
     }
 }
 
+/// Answers a request with the entry that its method made and the file that it opened
+fn reply_created(reply: ReplyCreate, created: Result<(EntryResponse, OpenResponse)>) {
+    match created {
+        Ok((entry, OpenResponse { file_handle, flags })) => reply.created_with_ttls(
+            &entry.attr_ttl,
+            &entry.entry_ttl,
+            &entry.attr,
+            entry.generation,
+            file_handle,
+            flags,
+        ),
+        Err(e) => reply.error(e),
+    }
+}
+
 /// Answers a request for the value of an extended attribute, or for the names of them all,
 /// which `data` is. The kernel asks for the length alone by a `size` of 0, and otherwise for
 /// no more than `size` bytes
@@ -656,6 +693,26 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         self.spawn(async move {
             match request.run(inner.getattr(&context, ino, fh)).await {
                 Ok(AttrResponse { ttl, attr }) => reply.attr(&ttl, &attr),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn statx(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+        // The kernel has no sync hints to pass on, and sends none
+        _flags: u32,
+        mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.statx(&context, ino, fh, mask)).await {
+                Ok(StatxResponse { ttl, attr }) => reply.statx(&ttl, &attr),
                 Err(e) => reply.error(e),
             }
         });
@@ -806,17 +863,28 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
                 kill_suid_gid,
                 owner,
             );
-            match request.run(create).await {
-                Ok((entry, OpenResponse { file_handle, flags })) => reply.created_with_ttls(
-                    &entry.attr_ttl,
-                    &entry.entry_ttl,
-                    &entry.attr,
-                    entry.generation,
-                    file_handle,
-                    flags,
-                ),
-                Err(e) => reply.error(e),
-            }
+            reply_created(reply, request.run(create).await);
+        });
+    }
+
+    fn tmpfile(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        kill_suid_gid: bool,
+        owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        let (context, request) = self.interruptible(req);
+        let (mode, umask) = (permissions(mode), permissions(umask));
+        let flags = OpenFlags(flags);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let tmpfile = inner.tmpfile(&context, parent, mode, umask, flags, kill_suid_gid, owner);
+            reply_created(reply, request.run(tmpfile).await);
         });
     }
 
@@ -1106,6 +1174,17 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         });
     }
 
+    fn syncfs(&self, req: &Request, ino: INodeNo, reply: ReplyEmpty) {
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            match request.run(inner.syncfs(&context, ino)).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
@@ -1387,6 +1466,38 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         }
     }
 
+    /// Get the attributes of a file for `statx(2)`. They are the attributes that
+    /// [`getattr`](Self::getattr) reports, plus the time the file was created: see
+    /// [`StatxAttr`]. No other method can report a creation time, except on macOS, where
+    /// `getattr` can.
+    ///
+    /// The kernel calls this only for a `statx(2)` that asks for the creation time. It
+    /// answers every other `statx(2)` from [`getattr`](Self::getattr).
+    ///
+    /// `mask` says which attributes the caller asked for. It is fine to respond with more
+    /// than that: the response says which ones it holds.
+    ///
+    /// `file_handle` is the handle of an open file, if the kernel sent one. Linux 6.18 does
+    /// not send one, even for a `statx(2)` of an open file.
+    ///
+    /// The default answers `ENOSYS`. The kernel then stops asking, and answers every
+    /// `statx(2)` from [`getattr`](Self::getattr), without a creation time.
+    fn statx(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: Option<FileHandle>,
+        mask: StatxMask,
+    ) -> impl Future<Output = Result<StatxResponse>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] statx(ino: {ino:#x?}, fh: {file_handle:#x?}, \
+                mask: {mask:?})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
     /// Change attributes of a file, and respond with all of its attributes as they then
     /// are, as [`getattr`](Self::getattr) does.
     ///
@@ -1530,6 +1641,38 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         async move {
             warn!(
                 "[Not Implemented] create(parent: {parent:#x?}, name: {name:?}, mode: {mode:#o}, \
+                umask: {umask:#o}, flags: {flags:#x?}, kill_suid_gid: {kill_suid_gid})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Create a regular file that has no name, and open it, for an `open(2)` with
+    /// `O_TMPFILE`.
+    ///
+    /// The arguments are those of [`create`](Self::create), without a name, and the
+    /// response is the same: the entry of the new file, and the open file.
+    ///
+    /// The new file is not an entry of any directory. `parent` is the directory that was
+    /// opened to make it. A later `linkat(2)` can give the file a name, which calls
+    /// [`link`](Self::link). A file that is never given a name is to be deleted once it is
+    /// closed, like a file that was unlinked while it was open.
+    ///
+    /// The default answers `ENOSYS`. The kernel then stops asking, and fails every `open(2)`
+    /// with `O_TMPFILE` on the filesystem with `EOPNOTSUPP`.
+    fn tmpfile(
+        &self,
+        _context: &RequestContext,
+        parent: INodeNo,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
+        kill_suid_gid: bool,
+        _owner: Owner,
+    ) -> impl Future<Output = Result<(EntryResponse, OpenResponse)>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] tmpfile(parent: {parent:#x?}, mode: {mode:#o}, \
                 umask: {umask:#o}, flags: {flags:#x?}, kill_suid_gid: {kill_suid_gid})"
             );
             Err(Errno::ENOSYS)
@@ -1851,6 +1994,26 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         async move { Ok(StatfsResponse::new(0, 0, 0, 0, 0, 512, 255, 0)) }
     }
 
+    /// Write everything that the filesystem holds to stable storage, for `syncfs(2)`, and
+    /// respond once that is done. `ino` is the root of the filesystem.
+    ///
+    /// The kernel calls this only for a filesystem on a block device (`fuseblk`) and for
+    /// virtiofs. fuser mounts neither, so this is reached only through a
+    /// [`Session::from_fd`](crate::Session::from_fd) on such a connection. For any other
+    /// filesystem, `syncfs(2)` succeeds without this being called.
+    ///
+    /// The default answers `ENOSYS`. The kernel then stops asking.
+    fn syncfs(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!("[Not Implemented] syncfs(ino: {ino:#x?})");
+            Err(Errno::ENOSYS)
+        }
+    }
+
     /// Check whether the caller may access a file in the ways of `mask`, for `access(2)`
     /// and `chdir(2)`. Not called when the filesystem is mounted with `default_permissions`,
     /// where the kernel checks by the file's mode.
@@ -2051,6 +2214,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::io::Read;
     use std::io::Write;
+    use std::mem::offset_of;
     use std::ops::Range;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -2304,6 +2468,70 @@ mod tests {
                 return Err(Errno::EROFS);
             }
             Ok(AttrResponse::new(ATTR_TTL, ANSWER))
+        }
+    }
+
+    /// The inode that an `Extender` answers nothing about but `EIO`
+    const BROKEN: INodeNo = INodeNo(70);
+    /// When the file that an `Extender` describes was made, since the epoch
+    const BORN: Duration = Duration::new(1_700_000_000, 250);
+
+    /// What an `Extender` was asked
+    #[derive(Debug, PartialEq)]
+    enum Extended {
+        Statx(INodeNo, Option<FileHandle>, StatxMask),
+        TmpFile(INodeNo, Mode, Mode, OpenFlags, bool, Owner),
+        SyncFs(INodeNo),
+    }
+
+    /// Sends on what it was asked, and answers with `ANSWER`, which was made at `BORN`
+    struct Extender(mpsc::Sender<Extended>);
+
+    impl Extender {
+        fn asked(&self, ino: INodeNo, asked: Extended) -> Result<()> {
+            self.0.send(asked).unwrap();
+            if ino == BROKEN {
+                return Err(Errno::EIO);
+            }
+            Ok(())
+        }
+    }
+
+    impl AsyncFilesystem for Extender {
+        async fn statx(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: Option<FileHandle>,
+            mask: StatxMask,
+        ) -> Result<StatxResponse> {
+            self.asked(ino, Extended::Statx(ino, file_handle, mask))?;
+            let attr = StatxAttr {
+                btime: Some(UNIX_EPOCH + BORN),
+                ..ANSWER.into()
+            };
+            Ok(StatxResponse::new(ATTR_TTL, attr))
+        }
+
+        async fn tmpfile(
+            &self,
+            _: &RequestContext,
+            parent: INodeNo,
+            mode: Mode,
+            umask: Mode,
+            flags: OpenFlags,
+            kill_suid_gid: bool,
+            owner: Owner,
+        ) -> Result<(EntryResponse, OpenResponse)> {
+            let tmpfile = Extended::TmpFile(parent, mode, umask, flags, kill_suid_gid, owner);
+            self.asked(parent, tmpfile)?;
+            let entry = EntryResponse::new(ATTR_TTL, ENTRY_TTL, ANSWER, Generation(5));
+            let open = OpenResponse::new(FILE_HANDLE, FopenFlags::FOPEN_DIRECT_IO);
+            Ok((entry, open))
+        }
+
+        async fn syncfs(&self, _: &RequestContext, ino: INodeNo) -> Result<()> {
+            self.asked(ino, Extended::SyncFs(ino))
         }
     }
 
@@ -3315,6 +3543,118 @@ mod tests {
         // What is not changed is answered with the error
         let (_, answer) = asked(READ_ONLY, FattrFlags::FATTR_MODE);
         assert_eq!(answer, (libc::EROFS, vec![]));
+    }
+
+    /// A statx reaches its method with the handle of the file, if the kernel sent one, and
+    /// with what was asked for. The kernel is answered with the attributes, among them when
+    /// the file was made, and with how long it may cache them
+    #[test]
+    fn statx_is_answered_with_when_a_file_was_made() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Extender(sender));
+        let asked = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ino = INodeNo(6);
+        let all = StatxMask::BASIC_STATS | StatxMask::BTIME;
+
+        // fuse_statx_in is the flags of the request, the first of which is that a handle
+        // follows, then the handle, the flags of statx(2) and what was asked for
+        let statx_in = [pair(1, 0), FILE_HANDLE.0, pair(0, all.bits())];
+        dispatch(&se, raw_request(fuse_opcode::FUSE_STATX, ino.0, &statx_in));
+        assert_eq!(asked(), Extended::Statx(ino, Some(FILE_HANDLE), all));
+        let (error, statx_out) = reply(&mut kernel);
+        assert_eq!(error, 0);
+        assert_eq!(statx_out.len(), size_of::<fuse_abi::fuse_statx_out>());
+        let long = |at: usize| u64::from_ne_bytes(statx_out[at..at + 8].try_into().unwrap());
+        let int = |at: usize| u32::from_ne_bytes(statx_out[at..at + 4].try_into().unwrap());
+        // fuse_statx_out is how long the attributes may be cached, and then a struct statx,
+        // which begins with which of its fields are filled in
+        let cached_for = Duration::new(
+            long(offset_of!(fuse_abi::fuse_statx_out, attr_valid)),
+            int(offset_of!(fuse_abi::fuse_statx_out, attr_valid_nsec)),
+        );
+        assert_eq!(cached_for, ATTR_TTL);
+        assert_eq!(
+            int(offset_of!(fuse_abi::fuse_statx_out, stat.mask)),
+            all.bits()
+        );
+        let described = INodeNo(long(offset_of!(fuse_abi::fuse_statx_out, stat.ino)));
+        assert_eq!(described, ANSWER.ino);
+        let born = offset_of!(fuse_abi::fuse_statx_out, stat.btime);
+        assert_eq!(Duration::new(long(born), int(born + 8)), BORN);
+
+        // A handle counts only where the request says that there is one
+        let statx_in = [0, FILE_HANDLE.0, pair(0, StatxMask::BTIME.bits())];
+        dispatch(&se, raw_request(fuse_opcode::FUSE_STATX, ino.0, &statx_in));
+        assert_eq!(asked(), Extended::Statx(ino, None, StatxMask::BTIME));
+        assert_eq!(reply(&mut kernel).0, 0);
+
+        // What is not described is answered with the error
+        dispatch(&se, raw_request(fuse_opcode::FUSE_STATX, BROKEN.0, &[0; 3]));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+    }
+
+    /// A file without a name is made as one with a name is: `tmpfile` is given what
+    /// `create` is but a name, and the kernel is answered with the entry of what was made
+    /// and with the open file. A syncfs reaches its method too
+    #[test]
+    fn tmpfile_and_syncfs_reach_the_filesystem() {
+        let (sender, asked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Extender(sender));
+        let asked = || asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        let parent = INodeNo(7);
+        let mode = |bits| Mode::from_bits(bits).unwrap();
+
+        // The request is that of a create: fuse_create_in and a name, which is not one for
+        // the file to have. The kernel sends "/"
+        let no_name = u64::from_ne_bytes(*b"/\0\0\0\0\0\0\0");
+        let flags = OpenFlags(libc::O_RDWR | libc::O_EXCL);
+        let tmpfile_in = [pair(flags.0 as u32, 0o100_600), pair(0o002, 1), no_name];
+        let tmpfile = raw_request(fuse_opcode::FUSE_TMPFILE, parent.0, &tmpfile_in);
+        dispatch(&se, by_owner(tmpfile));
+        let (rw, umask) = (mode(0o600), mode(0o002));
+        let file = Extended::TmpFile(parent, rw, umask, flags, true, OWNER);
+        assert_eq!(asked(), file);
+        let (error, created) = reply(&mut kernel);
+        let answer = (ANSWER.ino, Generation(5), ATTR_TTL, ENTRY_TTL);
+        assert_eq!((error, entry(&created)), (0, answer));
+        // The open file follows the entry: fuse_open_out is its handle and its flags
+        let open_out = &created[size_of::<fuse_abi::fuse_entry_out>()..];
+        let handle = FileHandle(u64::from_ne_bytes(open_out[0..8].try_into().unwrap()));
+        let open_flags = u32::from_ne_bytes(open_out[8..12].try_into().unwrap());
+        assert_eq!(handle, FILE_HANDLE);
+        assert_eq!(open_flags, FopenFlags::FOPEN_DIRECT_IO.bits());
+
+        // fuse_syncfs_in is nothing but padding
+        dispatch(&se, raw_request(fuse_opcode::FUSE_SYNCFS, 1, &[0]));
+        assert_eq!(asked(), Extended::SyncFs(INodeNo::ROOT));
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+
+        // What is not done is answered with the error
+        let tmpfile = raw_request(fuse_opcode::FUSE_TMPFILE, BROKEN.0, &[0, 0, no_name]);
+        dispatch(&se, tmpfile);
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+        dispatch(&se, raw_request(fuse_opcode::FUSE_SYNCFS, BROKEN.0, &[0]));
+        assert_eq!(reply(&mut kernel), (libc::EIO, vec![]));
+    }
+
+    /// A filesystem without the methods answers as a `Filesystem` without them does, which
+    /// the kernel takes to mean that it is not to ask again
+    #[test]
+    fn statx_tmpfile_and_syncfs_are_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        let mut answer = |opcode, arguments: &[u64]| {
+            dispatch(&se, raw_request(opcode, 1, arguments));
+            reply(&mut kernel)
+        };
+        let not_implemented = (libc::ENOSYS, vec![]);
+
+        let statx = answer(fuse_opcode::FUSE_STATX, &[0; 3]);
+        assert_eq!(statx, not_implemented);
+        let no_name = u64::from_ne_bytes(*b"/\0\0\0\0\0\0\0");
+        let tmpfile = answer(fuse_opcode::FUSE_TMPFILE, &[0, 0, no_name]);
+        assert_eq!(tmpfile, not_implemented);
+        let syncfs = answer(fuse_opcode::FUSE_SYNCFS, &[0]);
+        assert_eq!(syncfs, not_implemented);
     }
 
     /// Each way to make an inode reaches its method with what the kernel sent, and the
