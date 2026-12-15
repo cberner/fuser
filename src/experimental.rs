@@ -44,6 +44,7 @@ use crate::Generation;
 use crate::INodeNo;
 use crate::KernelConfig;
 use crate::LockOwner;
+use crate::LockType;
 use crate::Mode;
 use crate::OpenFlags;
 use crate::Owner;
@@ -54,6 +55,7 @@ use crate::ReplyData;
 use crate::ReplyDirectory;
 use crate::ReplyEmpty;
 use crate::ReplyEntry;
+use crate::ReplyLock;
 use crate::ReplyLseek;
 use crate::ReplyOpen;
 use crate::ReplyStatfs;
@@ -437,6 +439,29 @@ impl StatfsResponse {
     }
 }
 
+/// Response from [`AsyncFilesystem::getlk`]: a lock that is held on a file
+#[derive(Debug)]
+pub struct LockResponse {
+    start: u64,
+    end: u64,
+    lock_type: LockType,
+    pid: u32,
+}
+
+impl LockResponse {
+    /// `start` and `end` are the first and the last byte that the lock covers. `lock_type`
+    /// is [`LockType::Read`] or [`LockType::Write`], and `pid` is the process that holds
+    /// the lock.
+    pub fn new(start: u64, end: u64, lock_type: LockType, pid: u32) -> Self {
+        Self {
+            start,
+            end,
+            lock_type,
+            pid,
+        }
+    }
+}
+
 /// The requests that can be interrupted, with what tells each that it was
 type Interruptible = Mutex<HashMap<RequestId, Arc<Interrupt>>>;
 
@@ -491,6 +516,30 @@ fn block_on<O: Send>(runtime: &Runtime, future: impl Future<Output = O> + Send) 
             .spawn_scoped(scope, || runtime.block_on(future))?;
         Ok(waiting.join().unwrap_or_else(|panic| resume_unwind(panic)))
     })
+}
+
+/// The type of lock that a request names with a constant of `fcntl(2)`, or `None` if it
+/// names none
+fn parse_lock_type(raw: i32) -> Option<LockType> {
+    // The constants are of another type on macOS and FreeBSD
+    #[allow(clippy::unnecessary_cast)]
+    const TYPES: [(i32, LockType); 3] = [
+        (libc::F_RDLCK as i32, LockType::Read),
+        (libc::F_WRLCK as i32, LockType::Write),
+        (libc::F_UNLCK as i32, LockType::Unlock),
+    ];
+    let named = TYPES.iter().find(|(constant, _)| *constant == raw);
+    named.map(|(_, lock_type)| *lock_type)
+}
+
+/// The constant of `fcntl(2)` that a reply names a type of lock with
+#[allow(clippy::unnecessary_cast)]
+fn raw_lock_type(lock_type: LockType) -> i32 {
+    match lock_type {
+        LockType::Read => libc::F_RDLCK as i32,
+        LockType::Write => libc::F_WRLCK as i32,
+        LockType::Unlock => libc::F_UNLCK as i32,
+    }
 }
 
 /// The permission bits of `mode`, without the type of file that a mode holds too
@@ -1079,6 +1128,109 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         self.spawn(async move {
             let fsync = inner.fsync(&context, ino, fh, datasync);
             match request.run(fsync).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn getlk(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        // Always 0: the request is not made on behalf of a process that holds a lock
+        _pid: u32,
+        reply: ReplyLock,
+    ) {
+        let Some(lock_type) = parse_lock_type(typ) else {
+            return reply.error(Errno::EINVAL);
+        };
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let getlk = inner.getlk(&context, ino, fh, lock_owner, start, end, lock_type);
+            match request.run(getlk).await {
+                Ok(Some(held)) => {
+                    reply.locked(
+                        held.start,
+                        held.end,
+                        raw_lock_type(held.lock_type),
+                        held.pid,
+                    );
+                }
+                // As `fcntl(2)` answers: only the type is changed, to say that nothing
+                // conflicts
+                Ok(None) => reply.locked(start, end, raw_lock_type(LockType::Unlock), 0),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn setlk(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Some(lock_type) = parse_lock_type(typ) else {
+            return reply.error(Errno::EINVAL);
+        };
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        // The kernel says whether the caller waits for the lock, and the filesystem is told
+        // the opposite
+        let non_blocking = !sleep;
+        self.spawn(async move {
+            let setlk = inner.setlk(
+                &context,
+                ino,
+                fh,
+                lock_owner,
+                start,
+                end,
+                lock_type,
+                pid,
+                non_blocking,
+            );
+            match request.run(setlk).await {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn flock(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
+        typ: i32,
+        pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Some(lock_type) = parse_lock_type(typ) else {
+            return reply.error(Errno::EINVAL);
+        };
+        let (context, request) = self.interruptible(req);
+        let inner = self.inner.clone();
+        let non_blocking = !sleep;
+        self.spawn(async move {
+            let flock = inner.flock(&context, ino, fh, lock_owner, lock_type, pid, non_blocking);
+            match request.run(flock).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
             }
@@ -1907,6 +2059,135 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
             );
             Err(Errno::ENOSYS)
         }
+    }
+
+    /// Test whether a POSIX lock could be placed on a range of an open file, for `fcntl(2)`
+    /// with `F_GETLK`. Nothing is locked by this.
+    ///
+    /// `start` and `end` are the first and the last byte of the range, and `lock_type` is
+    /// the type of lock that the caller would like to place there. Respond with `None` if nothing
+    /// prevents that lock, or with one of the locks that conflict with it. The locks that
+    /// `lock_owner` holds itself never conflict.
+    ///
+    /// `lock_type` can also be [`LockType::Unlock`], which Linux sends for an `F_OFD_GETLK` that
+    /// asks the opposite: whether `lock_owner` itself holds a lock on the range.
+    ///
+    /// The kernel calls this and [`setlk`](Self::setlk) only if [`init`](Self::init) asked
+    /// for `InitFlags::FUSE_POSIX_LOCKS`. Without it the kernel keeps track of the locks
+    /// itself, which is enough unless they must be seen beyond this machine, as on a
+    /// network filesystem.
+    ///
+    /// The default answers `ENOSYS`, which is what the caller of `fcntl(2)` then gets. The
+    /// kernel goes on asking, so a filesystem that asks for the locks has to implement both
+    /// methods.
+    fn getlk(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        lock_type: LockType,
+    ) -> impl Future<Output = Result<Option<LockResponse>>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] getlk(ino: {ino:#x?}, fh: {file_handle}, \
+                lock_owner: {lock_owner:?}, start: {start}, end: {end}, \
+                lock_type: {lock_type:?})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Take, change or release a POSIX lock on a range of an open file, for `fcntl(2)` with
+    /// `F_SETLK` or `F_SETLKW`.
+    ///
+    /// `start` and `end` are the first and the last byte of the range. `end` is `i64::MAX`
+    /// for a lock that reaches to the end of the file, however far the file grows.
+    ///
+    /// With a `lock_type` of [`LockType::Read`] or [`LockType::Write`], the range is locked for
+    /// `lock_owner`. Whatever `lock_owner` already holds in the range is replaced, so its
+    /// own locks never stand in the way. `pid` is the process that asks. With
+    /// [`LockType::Unlock`], whatever `lock_owner` holds in the range is released, and `pid`
+    /// is 0.
+    ///
+    /// If a lock of another owner conflicts, what to do depends on `non_blocking`. If it is
+    /// true, answer `EAGAIN` at once. If it is false, wait until the lock can be taken. A
+    /// caller that waits can be interrupted. This method is then dropped where it waits,
+    /// like any other method, and the lock must not be granted to that caller afterwards.
+    ///
+    /// A POSIX lock belongs to `lock_owner`, which stands for a process, and not to the
+    /// open file. All that an owner holds on a file is to be released when it closes any
+    /// descriptor of that file, which arrives as a [`flush`](Self::flush) with the same
+    /// `lock_owner`.
+    ///
+    /// See [`getlk`](Self::getlk) for when the kernel calls this.
+    ///
+    /// The default answers `ENOSYS`, as that of [`getlk`](Self::getlk) does.
+    fn setlk(
+        &self,
+        _context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        lock_type: LockType,
+        pid: u32,
+        non_blocking: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            warn!(
+                "[Not Implemented] setlk(ino: {ino:#x?}, fh: {file_handle}, \
+                lock_owner: {lock_owner:?}, start: {start}, end: {end}, \
+                lock_type: {lock_type:?}, pid: {pid}, non_blocking: {non_blocking})"
+            );
+            Err(Errno::ENOSYS)
+        }
+    }
+
+    /// Take, change or release a BSD lock on an open file, for `flock(2)`.
+    ///
+    /// A BSD lock always covers the whole file. `lock_type`, `pid` and `non_blocking` are
+    /// as for [`setlk`](Self::setlk), and a caller that waits can be interrupted in the
+    /// same way. `non_blocking` is true for `LOCK_NB`, when a lock that cannot be taken at
+    /// once is answered `EWOULDBLOCK`.
+    ///
+    /// A BSD lock belongs to the open file, which `lock_owner` stands for here, and not to
+    /// a process. It is shared by the descriptors that were duplicated from the one that
+    /// took it, and it is released when the last of them is closed, which arrives as a
+    /// [`release`](Self::release) with the same `lock_owner`. On Linux, BSD locks and POSIX
+    /// locks do not conflict with each other.
+    ///
+    /// The kernel calls this only if [`init`](Self::init) asked for
+    /// `InitFlags::FUSE_FLOCK_LOCKS`. Without it the kernel keeps track of these locks
+    /// itself.
+    ///
+    /// The default passes the request on to [`setlk`](Self::setlk), as a lock on every byte
+    /// of the file.
+    fn flock(
+        &self,
+        context: &RequestContext,
+        ino: INodeNo,
+        file_handle: FileHandle,
+        lock_owner: LockOwner,
+        lock_type: LockType,
+        pid: u32,
+        non_blocking: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let whole_file = (0, i64::MAX as u64);
+        self.setlk(
+            context,
+            ino,
+            file_handle,
+            lock_owner,
+            whole_file.0,
+            whole_file.1,
+            lock_type,
+            pid,
+            non_blocking,
+        )
     }
 
     /// Use the builder to construct a directory listing and then return it.
@@ -2910,6 +3191,127 @@ mod tests {
         }
     }
 
+    /// What a `Locker` or a `Flocker` was asked, or that the wait for a lock was dropped.
+    /// The last of what a lock was asked with is `non_blocking`
+    #[derive(Debug, PartialEq)]
+    enum Locked {
+        Get(INodeNo, FileHandle, LockOwner, u64, u64, LockType),
+        Set(
+            INodeNo,
+            FileHandle,
+            LockOwner,
+            u64,
+            u64,
+            LockType,
+            u32,
+            bool,
+        ),
+        Flock(INodeNo, FileHandle, LockOwner, LockType, u32, bool),
+        Abandoned,
+    }
+
+    /// The inode whose bytes 100 to 199 are locked, by the process `HOLDER`
+    const CONTENDED: INodeNo = INodeNo(80);
+    const HOLDER: u32 = 4242;
+
+    /// The types of lock as a request names them, which are of another type on macOS
+    #[allow(clippy::unnecessary_cast)]
+    const RDLCK: i32 = libc::F_RDLCK as i32;
+    #[allow(clippy::unnecessary_cast)]
+    const WRLCK: i32 = libc::F_WRLCK as i32;
+    #[allow(clippy::unnecessary_cast)]
+    const UNLCK: i32 = libc::F_UNLCK as i32;
+
+    /// Sends on that it was dropped, as a wait for a lock is when it is given up
+    struct Abandon(mpsc::Sender<Locked>);
+
+    impl Drop for Abandon {
+        fn drop(&mut self) {
+            // Nobody listens once a test has ended
+            let _ = self.0.send(Locked::Abandoned);
+        }
+    }
+
+    /// Sends on the POSIX locks that it was asked about. Every lock is free but the one on
+    /// `CONTENDED`, which is never released. It has no `flock` of its own
+    struct Locker(mpsc::Sender<Locked>);
+
+    impl AsyncFilesystem for Locker {
+        async fn getlk(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            lock_owner: LockOwner,
+            start: u64,
+            end: u64,
+            lock_type: LockType,
+        ) -> Result<Option<LockResponse>> {
+            let get = Locked::Get(ino, file_handle, lock_owner, start, end, lock_type);
+            self.0.send(get).unwrap();
+            if ino == CONTENDED {
+                return Ok(Some(LockResponse::new(100, 199, LockType::Read, HOLDER)));
+            }
+            Ok(None)
+        }
+
+        async fn setlk(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            lock_owner: LockOwner,
+            start: u64,
+            end: u64,
+            lock_type: LockType,
+            pid: u32,
+            non_blocking: bool,
+        ) -> Result<()> {
+            let set = Locked::Set(
+                ino,
+                file_handle,
+                lock_owner,
+                start,
+                end,
+                lock_type,
+                pid,
+                non_blocking,
+            );
+            self.0.send(set).unwrap();
+            if ino != CONTENDED {
+                return Ok(());
+            }
+            if non_blocking {
+                return Err(Errno::EAGAIN);
+            }
+            let _abandon = Abandon(self.0.clone());
+            std::future::pending().await
+        }
+    }
+
+    /// Sends on the BSD locks that it was asked for, and grants all but one on `CONTENDED`
+    struct Flocker(mpsc::Sender<Locked>);
+
+    impl AsyncFilesystem for Flocker {
+        async fn flock(
+            &self,
+            _: &RequestContext,
+            ino: INodeNo,
+            file_handle: FileHandle,
+            lock_owner: LockOwner,
+            lock_type: LockType,
+            pid: u32,
+            non_blocking: bool,
+        ) -> Result<()> {
+            let flock = Locked::Flock(ino, file_handle, lock_owner, lock_type, pid, non_blocking);
+            self.0.send(flock).unwrap();
+            if ino == CONTENDED {
+                return Err(Errno::EAGAIN);
+            }
+            Ok(())
+        }
+    }
+
     /// What the kernel offers a filesystem in `handshake`
     const OFFERED: InitFlags = InitFlags::FUSE_ASYNC_READ.union(InitFlags::FUSE_POSIX_LOCKS);
 
@@ -3151,6 +3553,53 @@ mod tests {
         request.0[24..28].copy_from_slice(&OWNER.uid.to_ne_bytes());
         request.0[28..32].copy_from_slice(&OWNER.gid.to_ne_bytes());
         request
+    }
+
+    /// The three requests about a lock: for the one that stands in the way, and to set one
+    /// if that can be done at once, or else once it can be done
+    #[derive(Clone, Copy)]
+    enum LockAsk {
+        Get,
+        Set,
+        SetAndWait,
+    }
+
+    /// A request about a lock on the bytes `range` of `ino`, by `FILE_HANDLE` and the owner
+    /// 77. fuse_lk_in is the handle, the owner, the first and the last byte, the type and
+    /// the process, and then flags, the first of which is that the lock is a BSD one
+    fn lock_request(
+        ask: LockAsk,
+        ino: INodeNo,
+        range: (u64, u64),
+        (typ, pid): (i32, u32),
+        flock: bool,
+    ) -> AlignedRequest {
+        let lk_in = [
+            FILE_HANDLE.0,
+            77,
+            range.0,
+            range.1,
+            pair(typ as u32, pid),
+            pair(u32::from(flock), 0),
+        ];
+        let opcode = match ask {
+            LockAsk::Get => fuse_opcode::FUSE_GETLK,
+            LockAsk::Set => fuse_opcode::FUSE_SETLK,
+            LockAsk::SetAndWait => fuse_opcode::FUSE_SETLKW,
+        };
+        raw_request(opcode, ino.0, &lk_in)
+    }
+
+    /// The lock of the next reply, which is to a getlk that succeeded. fuse_lk_out is its
+    /// first and last byte, its type and its process
+    fn lock_out(kernel: &mut UnixStream) -> (u64, u64, i32, u32) {
+        let (error, lk_out) = reply(kernel);
+        assert_eq!(error, 0);
+        assert_eq!(lk_out.len(), size_of::<fuse_abi::fuse_lk_out>());
+        let long = |at: usize| u64::from_ne_bytes(lk_out[at..at + 8].try_into().unwrap());
+        let typ = i32::from_ne_bytes(lk_out[16..20].try_into().unwrap());
+        let pid = u32::from_ne_bytes(lk_out[20..24].try_into().unwrap());
+        (long(0), long(8), typ, pid)
     }
 
     /// Two 32-bit fields that share a word of a request's arguments
@@ -4188,6 +4637,208 @@ mod tests {
         assert_unanswered(&mut kernel);
         let_go.notify_one();
         assert_eq!(reply(&mut kernel), (0, vec![]));
+    }
+
+    /// A request about a POSIX lock reaches its method with the range, the type and the
+    /// owner that the kernel sent. A getlk is answered with the lock that stands in the way
+    /// or that none does, and a setlk with whether the lock was set
+    #[test]
+    fn getlk_and_setlk_reach_the_filesystem() {
+        let (sender, locked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Locker(sender));
+        let locked = || locked.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (ino, owner, to_end) = (INodeNo(6), LockOwner(77), i64::MAX as u64);
+        let (getlk, setlk) = (LockAsk::Get, LockAsk::Set);
+
+        // A getlk names no process. Where nothing conflicts, the answer is the range that
+        // was asked about, with the type that is of no lock
+        dispatch(&se, lock_request(getlk, ino, (10, 19), (WRLCK, 0), false));
+        let get = Locked::Get(ino, FILE_HANDLE, owner, 10, 19, LockType::Write);
+        assert_eq!(locked(), get);
+        assert_eq!(lock_out(&mut kernel), (10, 19, UNLCK, 0));
+        // Where a lock conflicts, the answer is that lock
+        dispatch(
+            &se,
+            lock_request(getlk, CONTENDED, (0, to_end), (WRLCK, 0), false),
+        );
+        let get = Locked::Get(CONTENDED, FILE_HANDLE, owner, 0, to_end, LockType::Write);
+        assert_eq!(locked(), get);
+        assert_eq!(lock_out(&mut kernel), (100, 199, RDLCK, HOLDER));
+        // As Linux asks for the locks of the owner itself
+        dispatch(&se, lock_request(getlk, ino, (0, 5), (UNLCK, 0), false));
+        let get = Locked::Get(ino, FILE_HANDLE, owner, 0, 5, LockType::Unlock);
+        assert_eq!(locked(), get);
+        assert_eq!(lock_out(&mut kernel), (0, 5, UNLCK, 0));
+
+        // A setlk does not wait for the lock, and a setlkw does
+        dispatch(
+            &se,
+            lock_request(setlk, ino, (0, to_end), (RDLCK, 300), false),
+        );
+        let set = Locked::Set(
+            ino,
+            FILE_HANDLE,
+            owner,
+            0,
+            to_end,
+            LockType::Read,
+            300,
+            true,
+        );
+        assert_eq!(locked(), set);
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+        let setlkw = LockAsk::SetAndWait;
+        dispatch(
+            &se,
+            lock_request(setlkw, ino, (4096, 8191), (WRLCK, 300), false),
+        );
+        let set = Locked::Set(
+            ino,
+            FILE_HANDLE,
+            owner,
+            4096,
+            8191,
+            LockType::Write,
+            300,
+            false,
+        );
+        assert_eq!(locked(), set);
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+        // An unlock names no process either
+        dispatch(
+            &se,
+            lock_request(setlk, ino, (0, to_end), (UNLCK, 0), false),
+        );
+        let set = Locked::Set(
+            ino,
+            FILE_HANDLE,
+            owner,
+            0,
+            to_end,
+            LockType::Unlock,
+            0,
+            true,
+        );
+        assert_eq!(locked(), set);
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+
+        // What is not locked is answered with the error
+        dispatch(
+            &se,
+            lock_request(setlk, CONTENDED, (150, 150), (WRLCK, 300), false),
+        );
+        assert_eq!(reply(&mut kernel), (libc::EAGAIN, vec![]));
+    }
+
+    /// A BSD lock reaches `flock`, and by default `setlk`, as a lock on every byte of the
+    /// file
+    #[test]
+    fn a_bsd_lock_reaches_flock_or_else_setlk() {
+        let (ino, owner, to_end) = (INodeNo(6), LockOwner(77), i64::MAX as u64);
+        let (setlk, setlkw) = (LockAsk::Set, LockAsk::SetAndWait);
+
+        let (sender, locked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Flocker(sender));
+        let locked = || locked.recv_timeout(Duration::from_secs(10)).unwrap();
+        dispatch(
+            &se,
+            lock_request(setlkw, ino, (0, to_end), (WRLCK, 300), true),
+        );
+        let flock = Locked::Flock(ino, FILE_HANDLE, owner, LockType::Write, 300, false);
+        assert_eq!(locked(), flock);
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+        dispatch(&se, lock_request(setlk, ino, (0, to_end), (UNLCK, 0), true));
+        let flock = Locked::Flock(ino, FILE_HANDLE, owner, LockType::Unlock, 0, true);
+        assert_eq!(locked(), flock);
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+        dispatch(
+            &se,
+            lock_request(setlk, CONTENDED, (0, to_end), (RDLCK, 300), true),
+        );
+        assert_eq!(reply(&mut kernel), (libc::EAGAIN, vec![]));
+
+        // The range is not that of the request, which a BSD lock has none of
+        let (sender, locked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Locker(sender));
+        dispatch(&se, lock_request(setlkw, ino, (7, 8), (RDLCK, 300), true));
+        let set = Locked::Set(
+            ino,
+            FILE_HANDLE,
+            owner,
+            0,
+            to_end,
+            LockType::Read,
+            300,
+            false,
+        );
+        assert_eq!(locked.recv_timeout(Duration::from_secs(10)).unwrap(), set);
+        assert_eq!(reply(&mut kernel), (0, vec![]));
+    }
+
+    /// A request for a lock of a type that there is none of is refused, without the
+    /// filesystem being asked
+    #[test]
+    fn a_lock_of_no_type_is_refused() {
+        let (sender, locked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Locker(sender));
+        let no_type = (7, 300);
+
+        for (ask, flock) in [
+            (LockAsk::Get, false),
+            (LockAsk::Set, false),
+            (LockAsk::SetAndWait, false),
+            (LockAsk::Set, true),
+        ] {
+            dispatch(&se, lock_request(ask, INodeNo(6), (0, 9), no_type, flock));
+            assert_eq!(reply(&mut kernel), (libc::EINVAL, vec![]));
+        }
+        assert!(locked.try_recv().is_err());
+    }
+
+    /// The wait for a lock is dropped when its request is interrupted, as the process that
+    /// waits is signalled
+    #[test]
+    fn a_wait_for_a_lock_is_interrupted() {
+        let (sender, locked) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Locker(sender));
+        let locked = || locked.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let setlkw = LockAsk::SetAndWait;
+        let wait = lock_request(setlkw, CONTENDED, (0, 9), (WRLCK, 300), false);
+        let unique = wait.unique();
+        dispatch(&se, wait);
+        let owner = LockOwner(77);
+        let set = Locked::Set(
+            CONTENDED,
+            FILE_HANDLE,
+            owner,
+            0,
+            9,
+            LockType::Write,
+            300,
+            false,
+        );
+        assert_eq!(locked(), set);
+        dispatch(&se, interrupt_request(unique));
+        assert_eq!(locked(), Locked::Abandoned);
+        assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
+    }
+
+    /// A filesystem without the methods has no locks, as a `Filesystem` without them has
+    /// none
+    #[test]
+    fn locks_are_not_implemented_by_default() {
+        let (se, mut kernel) = event_loop(Nothing);
+        for (ask, flock) in [
+            (LockAsk::Get, false),
+            (LockAsk::Set, false),
+            (LockAsk::SetAndWait, false),
+            (LockAsk::Set, true),
+        ] {
+            let request = lock_request(ask, INodeNo(6), (0, 9), (RDLCK, 300), flock);
+            dispatch(&se, request);
+            assert_eq!(reply(&mut kernel), (libc::ENOSYS, vec![]));
+        }
     }
 
     /// An extended attribute is read as it was last set, until it is removed
