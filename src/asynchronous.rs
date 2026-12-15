@@ -1635,7 +1635,9 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let flush = inner.flush(&context, ino, fh, lock_owner);
+            // Never dropped: the kernel sends no second flush, and it interrupts at once
+            // each flush of a process that is killed, which closes its files as it dies
+            let flush = context.uninterruptible(inner.flush(&context, ino, fh, lock_owner));
             match request.run(flush).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
@@ -2155,8 +2157,9 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
 /// What a method did before it was dropped stays done, as with any future that is dropped. A
 /// part that must not be left half done runs within [`RequestContext::uninterruptible`].
 ///
-/// [`forget`](Self::forget), [`release`](Self::release) and [`releasedir`](Self::releasedir)
-/// are never interrupted, as the kernel asks for each only once.
+/// [`forget`](Self::forget), [`flush`](Self::flush), [`release`](Self::release) and
+/// [`releasedir`](Self::releasedir) are never interrupted, as the kernel asks for each only
+/// once.
 ///
 /// Without the `tokio` feature of fuser, a request is interrupted only if another session
 /// thread is free to read the interrupt: see [`AsyncAdapter`].
@@ -2179,10 +2182,10 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     ///
     /// No other method runs while it does or after it. Requests that are still running by
     /// then have their methods dropped, as [interrupted requests](Self#interrupted-requests)
-    /// do, and what is never dropped is completed first: forgets, releases, and what runs
-    /// within [`RequestContext::uninterruptible`]. Tasks that the filesystem spawned itself
-    /// are its own to stop, for which this is the place. It must not access the mountpoint,
-    /// which is being unmounted.
+    /// do, and what is never dropped is completed first: forgets, flushes, releases, and
+    /// what runs within [`RequestContext::uninterruptible`]. Tasks that the filesystem
+    /// spawned itself are its own to stop, for which this is the place. It must not access
+    /// the mountpoint, which is being unmounted.
     ///
     /// Without the `tokio` feature of fuser, no request is still running by then, and no
     /// method is dropped for it: the session waits for each method to return first.
@@ -2644,6 +2647,14 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Nothing has to be written out for it, as it has for [`fsync`](Self::fsync). It is
     /// the place to report an error of earlier writes, which the `close(2)` then fails
     /// with, and for a filesystem with file locks to release those of `lock_owner`.
+    ///
+    /// A flush is never [interrupted](Self#interrupted-requests): its future is not dropped
+    /// when the process is signalled. The kernel asks for a flush only once, and a
+    /// `close(2)` cannot be tried again. A process that is killed closes its files as it
+    /// dies, and the kernel interrupts each of those flushes at once. If they were dropped,
+    /// the locks of every killed process would stay held.
+    ///
+    /// The process dies only once its flushes have returned, so keep a flush short.
     ///
     /// The default answers `ENOSYS`, after which the kernel takes every flush to succeed,
     /// without asking again.
@@ -3550,13 +3561,14 @@ mod tests {
         }
     }
 
-    /// Its `getattr` waits, in the way of the inode asked for, and its `release` to be let go.
-    /// Sends on what each does
+    /// Its `getattr` waits, in the way of the inode asked for, and its `flush` and its
+    /// `release` to be let go. Sends on what each does. Its `lookup` finds `ANSWER` by every
+    /// name: a file to open, and to flush by closing it, where the filesystem is mounted
     struct Waiter {
         events: mpsc::Sender<Event>,
-        /// Ends one wait: of what is uninterruptible; of a `release`; or of a `getattr` that
-        /// is to be dropped, with an error, so that a test of one that is not fails rather
-        /// than hangs
+        /// Ends one wait: of what is uninterruptible; of a `flush` or a `release`; or of a
+        /// `getattr` that is to be dropped, with an error, so that a test of one that is
+        /// not fails rather than hangs
         let_go: Arc<Notify>,
         /// The thread whose requests for the root wait, where the filesystem is mounted:
         /// others fail
@@ -3580,6 +3592,15 @@ mod tests {
     }
 
     impl AsyncFilesystem for Waiter {
+        async fn lookup(&self, _: &RequestContext, _: INodeNo, _: &OsStr) -> Result<EntryResponse> {
+            Ok(EntryResponse::new(
+                ATTR_TTL,
+                ENTRY_TTL,
+                ANSWER,
+                Generation(0),
+            ))
+        }
+
         async fn getattr(
             &self,
             context: &RequestContext,
@@ -3611,6 +3632,18 @@ mod tests {
         async fn destroy(&self) {
             // Nobody listens once a test has ended
             let _ = self.events.send(Event::Destroyed);
+        }
+
+        async fn flush(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            _: LockOwner,
+        ) -> Result<()> {
+            self.send(Event::Started);
+            self.let_go.notified().await;
+            Ok(())
         }
 
         async fn release(
@@ -5706,19 +5739,63 @@ mod tests {
         handled.join().unwrap();
     }
 
-    /// The kernel sends no second release, so that one is not dropped part way
-    #[test]
-    fn a_release_is_not_interrupted() {
+    /// A release of the file `FILE_HANDLE`: fuse_release_in is the handle, the flags of the
+    /// open and of the release, and a lock owner
+    fn release_request() -> AlignedRequest {
+        raw_request(fuse_opcode::FUSE_RELEASE, 5, &[FILE_HANDLE.0, 0, 0])
+    }
+
+    /// A flush of the file `FILE_HANDLE`: fuse_flush_in is the handle, padding and a lock
+    /// owner
+    fn flush_request() -> AlignedRequest {
+        raw_request(fuse_opcode::FUSE_FLUSH, 5, &[FILE_HANDLE.0, 0, 0])
+    }
+
+    /// Interrupts `request` while its method waits, and returns the reply to it: there is
+    /// none until the method was let go, as the method is not dropped
+    fn reply_despite_an_interrupt(request: AlignedRequest) -> (i32, Vec<u8>) {
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
         let (se, mut kernel) = event_loop(fs);
 
-        let release = raw_request(fuse_opcode::FUSE_RELEASE, 5, &[0, 0, 0]);
-        let unique = release.unique();
-        let handled = dispatch_apart(&se, release);
+        let unique = request.unique();
+        let handled = dispatch_apart(&se, request);
         let started = events.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(started, Event::Started);
         dispatch(&se, interrupt_request(unique));
+        assert_unanswered(&mut kernel);
+        let_go.notify_one();
+        let reply = reply(&mut kernel);
+        handled.join().unwrap();
+        reply
+    }
+
+    /// The kernel sends no second release, so that one is not dropped part way
+    #[test]
+    fn a_release_is_not_interrupted() {
+        assert_eq!(reply_despite_an_interrupt(release_request()), (0, vec![]));
+    }
+
+    /// Nor a second flush. A process that is killed closes its files as it dies, and the
+    /// kernel interrupts each of those flushes
+    #[test]
+    fn a_flush_is_not_interrupted() {
+        assert_eq!(reply_despite_an_interrupt(flush_request()), (0, vec![]));
+    }
+
+    /// The kernel interrupts such a flush as soon as it was read, so that another event loop
+    /// may read the interrupt before the flush is passed to its method
+    #[test]
+    fn an_interrupt_read_before_its_flush_does_not_drop_it() {
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let (se, mut kernel) = event_loop(fs);
+
+        let flush = flush_request();
+        dispatch(&se, interrupt_request(flush.unique()));
+        let handled = dispatch_apart(&se, flush);
+        let started = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(started, Event::Started);
         assert_unanswered(&mut kernel);
         let_go.notify_one();
         assert_eq!(reply(&mut kernel), (0, vec![]));
@@ -7032,8 +7109,13 @@ mod tests {
     /// A release is completed before the filesystem is destroyed
     #[test]
     fn destroy_waits_for_a_release() {
-        let release = raw_request(fuse_opcode::FUSE_RELEASE, 5, &[0, 0, 0]);
-        assert_eq!(reply_before_destroy(release), (0, vec![]));
+        assert_eq!(reply_before_destroy(release_request()), (0, vec![]));
+    }
+
+    /// A flush is completed before the filesystem is destroyed
+    #[test]
+    fn destroy_waits_for_a_flush() {
+        assert_eq!(reply_before_destroy(flush_request()), (0, vec![]));
     }
 
     /// What is uninterruptible is completed before the filesystem is destroyed, and a method
@@ -7066,14 +7148,49 @@ mod tests {
         assert!(offered.unwrap().contains(InitFlags::FUSE_POSIX_LOCKS));
     }
 
+    /// Has `SIGUSR1` handled by a handler that does nothing, without `SA_RESTART`: sent to a
+    /// thread, it then interrupts the thread's wait for the reply to a request
+    #[cfg(target_os = "linux")]
+    fn handle_sigusr1() {
+        extern "C" fn on_signal(_: libc::c_int) {}
+
+        // SAFETY: the handler does nothing, so it is async-signal-safe
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+    }
+
+    /// Lets `SIGUSR1` reach this thread: the test runner may have inherited it blocked
+    #[cfg(target_os = "linux")]
+    fn unblock_sigusr1() {
+        // SAFETY: only changes this thread's signal mask
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+    }
+
+    /// Sends `SIGUSR1` to the thread `tid` of this process, and returns what `tgkill(2)` did
+    #[cfg(target_os = "linux")]
+    fn signal_thread(tid: u32) -> libc::c_long {
+        // SAFETY: plain syscall, signalling a thread of this process
+        unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1) }
+    }
+
     /// A thread that waits for a request of a mounted filesystem is signalled: the kernel
     /// interrupts the request, and the thread's system call fails with `EINTR`
     #[cfg(target_os = "linux")]
     #[test]
     fn a_signal_interrupts_a_request_of_a_mounted_filesystem() {
         use std::mem::ManuallyDrop;
-
-        extern "C" fn on_signal(_: libc::c_int) {}
 
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
@@ -7090,43 +7207,18 @@ mod tests {
             .spawn()
             .unwrap();
 
-        // A handled signal without SA_RESTART interrupts the wait for the reply
-        // SAFETY: the handler does nothing, so it is async-signal-safe
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-            libc::sigemptyset(&mut action.sa_mask);
-            assert_eq!(
-                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
-                0
-            );
-        }
+        handle_sigusr1();
 
         let caller = std::thread::spawn({
             let caller_tid = caller_tid.clone();
             move || {
-                // The test runner may have inherited the signal blocked
-                // SAFETY: only changes this thread's signal mask
-                unsafe {
-                    let mut set: libc::sigset_t = std::mem::zeroed();
-                    libc::sigemptyset(&mut set);
-                    libc::sigaddset(&mut set, libc::SIGUSR1);
-                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                }
+                unblock_sigusr1();
                 caller_tid.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
                 std::fs::metadata(&mountpoint)
             }
         });
         let started = events.recv_timeout(Duration::from_secs(10));
-        // SAFETY: plain syscall, signalling a thread of this process
-        let signalled = unsafe {
-            libc::syscall(
-                libc::SYS_tgkill,
-                libc::getpid(),
-                caller_tid.load(Ordering::SeqCst),
-                libc::SIGUSR1,
-            )
-        };
+        let signalled = signal_thread(caller_tid.load(Ordering::SeqCst));
         let dropped = events.recv_timeout(Duration::from_secs(10));
         // Should the request not have been interrupted, so that the test fails rather than hangs
         let_go.notify_one();
@@ -7143,5 +7235,59 @@ mod tests {
                 .raw_os_error(),
             Some(libc::EINTR)
         );
+    }
+
+    /// A thread that closes a file of a mounted filesystem is signalled while it waits for
+    /// the flush: the kernel interrupts the flush, which is completed all the same, and the
+    /// `close(2)` succeeds
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_does_not_interrupt_a_flush_of_a_mounted_filesystem() {
+        use std::mem::ManuallyDrop;
+        use std::os::fd::IntoRawFd;
+
+        let (fs, events) = Waiter::new();
+        let let_go = fs.let_go.clone();
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let mountpoint = tmp.path().canonicalize().unwrap();
+        // Two session threads: without tokio, the one that runs the method reads no interrupt
+        let config = Config {
+            n_threads: Some(2),
+            ..Config::default()
+        };
+        let bg = Session::new(AsyncAdapter::new(fs), &mountpoint, &config)
+            .unwrap()
+            .spawn()
+            .unwrap();
+        handle_sigusr1();
+
+        let (opened, closer_tid) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            unblock_sigusr1();
+            let file = File::open(mountpoint.join("file")).unwrap();
+            opened.send(nix::unistd::gettid().as_raw() as u32).unwrap();
+            // SAFETY: the descriptor is the file's own, which gives it up
+            let closed = unsafe { libc::close(file.into_raw_fd()) };
+            (closed, std::io::Error::last_os_error())
+        });
+        let closer_tid = closer_tid.recv_timeout(Duration::from_secs(10)).unwrap();
+        let flushing = events.recv_timeout(Duration::from_secs(10));
+        let signalled = signal_thread(closer_tid);
+        // Long enough for the interrupt to reach the filesystem. The flush goes on waiting,
+        // and nothing else is asked for: the file is released only once it is closed
+        let meanwhile = events.recv_timeout(Duration::from_millis(200));
+        let_go.notify_one();
+        let (closed, error) = closer.join().unwrap();
+        // The release waits to be let go as well
+        let releasing = events.recv_timeout(Duration::from_secs(10));
+        let_go.notify_one();
+        drop(bg);
+        ManuallyDrop::into_inner(tmp);
+
+        assert_eq!(flushing, Ok(Event::Started));
+        assert_eq!(signalled, 0);
+        assert_eq!(meanwhile, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(closed, 0, "close(2) failed: {error}");
+        assert_eq!(releasing, Ok(Event::Started));
     }
 }
