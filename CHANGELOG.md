@@ -25,6 +25,9 @@ New features:
 * Add `AsyncFilesystem::open()`, `release()`, `opendir()` and `releasedir()` to the experimental
   async API, so that an async filesystem can refuse an open, and choose its file handle and
   `FopenFlags`
+* The experimental async API can open files in passthrough mode, in which the kernel reads and
+  writes a backing file itself. `RequestContext::open_backing()` registers the backing file in
+  `open()`, `create()` or `tmpfile()`, and `OpenResponse::passthrough()` answers with it
 * The experimental async API interrupts requests: when the process waiting for a request is
   signalled, the future of the `AsyncFilesystem` method handling it is dropped, and the request
   answered `EINTR`, so that a process waiting on a slow filesystem can be killed.

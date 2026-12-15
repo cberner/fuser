@@ -9,7 +9,6 @@
 use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io::IoSlice;
-use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,23 +77,11 @@ impl ReplySender {
         }
     }
 
-    /// Open a backing file
-    pub(crate) fn open_backing(&self, fd: BorrowedFd<'_>) -> std::io::Result<BackingId> {
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> &ChannelSender {
         match self {
-            ReplySender::Channel(sender) => sender.open_backing(fd),
-            ReplySender::Tracked(requests) => requests.sender().open_backing(fd),
-            #[cfg(test)]
-            ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
-                unreachable!()
-            }
-        }
-    }
-
-    /// Wraps a raw backing file ID
-    pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        match self {
-            ReplySender::Channel(sender) => unsafe { sender.wrap_backing(id) },
-            ReplySender::Tracked(requests) => unsafe { requests.sender().wrap_backing(id) },
+            ReplySender::Channel(sender) => sender,
+            ReplySender::Tracked(requests) => requests.sender(),
             #[cfg(test)]
             ReplySender::Assert(_) | ReplySender::Sync(_) | ReplySender::Capture(_) => {
                 unreachable!()
@@ -405,8 +392,18 @@ impl ReplyOpen {
     /// Use [`opened_passthrough()`](Self::opened_passthrough) instead.
     pub fn opened(self, fh: ll::FileHandle, flags: FopenFlags) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        self.opened_raw(fh, flags, 0);
+    }
+
+    /// Reply with `flags` as they are, and with the id of a `BackingId`, which is 0 for none
+    pub(crate) fn opened_raw(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: u32) {
         self.reply
-            .send_ll(&ll::ResponseStruct::new_open(fh, flags, 0));
+            .send_ll(&ll::ResponseStruct::new_open(fh, flags, backing_id));
+    }
+
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> &ChannelSender {
+        self.reply.sender.as_ref().unwrap().channel()
     }
 
     /// Registers a fd for passthrough, returning a `BackingId`.  Once you have the backing ID,
@@ -414,7 +411,7 @@ impl ReplyOpen {
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
         // TODO: assert passthrough capability is enabled.
-        self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
+        self.channel().open_backing(fd.as_fd())
     }
 
     /// Wraps a raw FUSE `backing_id` value, returning a `BackingId`. Once you have the backing ID,
@@ -431,7 +428,7 @@ impl ReplyOpen {
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         // TODO: assert passthrough capability is enabled.
-        unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
+        unsafe { self.channel().wrap_backing(id) }
     }
 
     /// Reply to a request with an opened backing id. Call [`ReplyOpen::open_backing()`]
@@ -447,11 +444,7 @@ impl ReplyOpen {
     pub fn opened_passthrough(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: &BackingId) {
         // TODO: assert passthrough capability is enabled.
         let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
-        self.reply.send_ll(&ll::ResponseStruct::new_open(
-            fh,
-            flags,
-            backing_id.backing_id,
-        ));
+        self.opened_raw(fh, flags, backing_id.backing_id);
     }
 
     /// Reply to a request with the given error code
@@ -583,6 +576,21 @@ impl ReplyCreate {
         flags: FopenFlags,
     ) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        self.created_raw(attr_ttl, entry_ttl, attr, generation, fh, flags, 0);
+    }
+
+    /// Reply with `flags` as they are, and with the id of a `BackingId`, which is 0 for none
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn created_raw(
+        self,
+        attr_ttl: &Duration,
+        entry_ttl: &Duration,
+        attr: &FileAttr,
+        generation: Generation,
+        fh: ll::FileHandle,
+        flags: FopenFlags,
+        backing_id: u32,
+    ) {
         self.reply.send_ll(&ll::ResponseStruct::new_create(
             *attr_ttl,
             *entry_ttl,
@@ -590,8 +598,13 @@ impl ReplyCreate {
             generation,
             fh,
             flags,
-            0,
+            backing_id,
         ));
+    }
+
+    /// The device that the request was read from, with which backing files are registered
+    pub(crate) fn channel(&self) -> &ChannelSender {
+        self.reply.sender.as_ref().unwrap().channel()
     }
 
     /// Reply to a request with the given error code
@@ -603,7 +616,7 @@ impl ReplyCreate {
     /// you can pass it as the 6th parameter of `ReplyCreate::created_passthrough()`.  This is done in
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
-        self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
+        self.channel().open_backing(fd.as_fd())
     }
 
     /// Wraps a raw FUSE `backing_id` value, returning a `BackingId`. Once you have the backing ID,
@@ -620,7 +633,7 @@ impl ReplyCreate {
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         // TODO: assert passthrough capability is enabled.
-        unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
+        unsafe { self.channel().wrap_backing(id) }
     }
 
     /// Reply to a request with an opened backing id. Call [`ReplyCreate::open_backing()`] to get one of
@@ -640,15 +653,8 @@ impl ReplyCreate {
         flags: FopenFlags,
         backing_id: &BackingId,
     ) {
-        self.reply.send_ll(&ll::ResponseStruct::new_create(
-            *ttl,
-            *ttl,
-            &attr.into(),
-            generation,
-            fh,
-            flags | FopenFlags::FOPEN_PASSTHROUGH,
-            backing_id.backing_id,
-        ));
+        let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
+        self.created_raw(ttl, ttl, attr, generation, fh, flags, backing_id.backing_id);
     }
 }
 

@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::ops::Deref;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::panic::resume_unwind;
 use std::path::Path;
@@ -30,6 +31,7 @@ use tokio::sync::Notify;
 use tokio::sync::RwLock;
 
 use crate::AccessFlags;
+use crate::BackingId;
 use crate::BsdFileFlags;
 use crate::CopyFileRangeFlags;
 use crate::Errno;
@@ -68,6 +70,7 @@ use crate::TimeOrNow;
 use crate::Whence;
 use crate::WriteFlags;
 use crate::XattrFlags;
+use crate::channel::ChannelSender;
 use crate::ll::reply::mode_from_kind_and_perm;
 
 pub type Result<T> = std::result::Result<T, Errno>;
@@ -104,6 +107,8 @@ pub struct RequestContext {
     pid: u32,
     request_id: RequestId,
     interrupt: Arc<Interrupt>,
+    /// The device of the session, in the methods that may register a backing file with it
+    channel: Option<ChannelSender>,
 }
 
 impl RequestContext {
@@ -114,6 +119,7 @@ impl RequestContext {
             pid,
             request_id,
             interrupt: Arc::default(),
+            channel: None,
         }
     }
 
@@ -137,6 +143,54 @@ impl RequestContext {
     /// The unique ID of the request
     pub fn request_id(&self) -> RequestId {
         self.request_id
+    }
+
+    /// Register an open file with the kernel as a backing file, so that a file of this
+    /// filesystem can be opened in passthrough mode: see [`OpenResponse::passthrough`].
+    ///
+    /// This works in [`open`](AsyncFilesystem::open), [`create`](AsyncFilesystem::create)
+    /// and [`tmpfile`](AsyncFilesystem::tmpfile), which are the methods that can answer
+    /// with a backing file. In any other method it fails with
+    /// [`io::ErrorKind::Unsupported`].
+    ///
+    /// The kernel allows an inode only one backing file at a time. While an inode is open in
+    /// passthrough mode, every further open of it has to answer with the same `BackingId`,
+    /// so keep the `BackingId`, for example in a map by inode, and reuse it. Drop it once
+    /// the last open file that uses it is released, which tells the kernel to forget the
+    /// backing file. An open that answers with a second backing file for the inode, or
+    /// with a `BackingId` that has been dropped, fails with `EIO`.
+    ///
+    /// Passthrough needs Linux 6.9 or later. [`init`](AsyncFilesystem::init) has to ask for
+    /// `InitFlags::FUSE_PASSTHROUGH` and set
+    /// [`KernelConfig::set_max_stack_depth`], and the kernel lets only a process with
+    /// `CAP_SYS_ADMIN` register a backing file.
+    pub fn open_backing(&self, fd: impl AsFd) -> io::Result<BackingId> {
+        self.backing_channel()?.open_backing(fd.as_fd())
+    }
+
+    /// Take over a backing file that was registered with the kernel by other means, such as
+    /// [`BackingId::create_raw`], as a `BackingId` to answer with. `id` is the raw id that
+    /// the kernel gave it.
+    ///
+    /// The returned `BackingId` owns the registration, and ends it when it is dropped. Call
+    /// [`BackingId::into_raw`] to take the ownership back. Like
+    /// [`open_backing`](Self::open_backing), this works only in the methods that open a
+    /// file.
+    ///
+    /// # Safety
+    ///
+    /// `id` must be registered with this session, and must not be closed by anything else
+    /// while the returned `BackingId` exists.
+    pub unsafe fn wrap_backing(&self, id: u32) -> io::Result<BackingId> {
+        let channel = self.backing_channel()?;
+        Ok(unsafe { channel.wrap_backing(id) })
+    }
+
+    fn backing_channel(&self) -> io::Result<&ChannelSender> {
+        self.channel.as_ref().ok_or_else(|| {
+            let only_at_open = "a backing file is registered in open(), create() or tmpfile()";
+            io::Error::new(io::ErrorKind::Unsupported, only_at_open)
+        })
     }
 
     /// Runs `future`, during which the method is not dropped, even if the request is
@@ -302,6 +356,8 @@ pub struct SetAttr {
 pub struct OpenResponse {
     file_handle: FileHandle,
     flags: FopenFlags,
+    /// The id of the `BackingId` of an open in passthrough mode, and 0 of any other
+    backing_id: u32,
 }
 
 impl OpenResponse {
@@ -310,13 +366,42 @@ impl OpenResponse {
     /// `flags` say how the kernel is to treat it, such as whether to cache its data
     ///
     /// # Panics
-    /// When `flags` contains `FOPEN_PASSTHROUGH`, which the async API does not support yet.
+    /// When `flags` contains `FOPEN_PASSTHROUGH`. Use [`passthrough`](Self::passthrough)
+    /// to open a file in passthrough mode.
     pub fn new(file_handle: FileHandle, flags: FopenFlags) -> Self {
         assert!(
             !flags.contains(FopenFlags::FOPEN_PASSTHROUGH),
-            "the async API does not support passthrough"
+            "use OpenResponse::passthrough() to open a file in passthrough mode"
         );
-        Self { file_handle, flags }
+        Self {
+            file_handle,
+            flags,
+            backing_id: 0,
+        }
+    }
+
+    /// Open a file in passthrough mode: the kernel reads and writes the backing file
+    /// itself, without the data passing through the filesystem.
+    ///
+    /// `file_handle` and `flags` are as for [`new`](Self::new), and `FOPEN_PASSTHROUGH` is
+    /// added to the flags. `backing_id` is the backing file, as registered with
+    /// [`RequestContext::open_backing`]. It is only borrowed here: the filesystem has to
+    /// keep the `BackingId` until the file is released, as described there. A `BackingId`
+    /// that the method drops when it returns is gone before the kernel has the answer, and
+    /// the open fails with `EIO`.
+    ///
+    /// The kernel can still send some reads of the file to
+    /// [`read`](AsyncFilesystem::read), such as those that fill the page cache for
+    /// `readahead(2)`. Keep what it takes to answer them, such as the backing file itself,
+    /// while the file is open.
+    ///
+    /// Only regular files can be opened this way. For a directory, the kernel ignores it.
+    pub fn passthrough(file_handle: FileHandle, flags: FopenFlags, backing_id: &BackingId) -> Self {
+        Self {
+            file_handle,
+            flags: flags | FopenFlags::FOPEN_PASSTHROUGH,
+            backing_id: backing_id.backing_id,
+        }
     }
 }
 
@@ -553,14 +638,23 @@ fn reply_entry(reply: ReplyEntry, entry: Result<EntryResponse>) {
 /// Answers a request with the entry that its method made and the file that it opened
 fn reply_created(reply: ReplyCreate, created: Result<(EntryResponse, OpenResponse)>) {
     match created {
-        Ok((entry, OpenResponse { file_handle, flags })) => reply.created_with_ttls(
+        Ok((entry, opened)) => reply.created_raw(
             &entry.attr_ttl,
             &entry.entry_ttl,
             &entry.attr,
             entry.generation,
-            file_handle,
-            flags,
+            opened.file_handle,
+            opened.flags,
+            opened.backing_id,
         ),
+        Err(e) => reply.error(e),
+    }
+}
+
+/// Answers a request to open a file or a directory
+fn reply_opened(reply: ReplyOpen, opened: Result<OpenResponse>) {
+    match opened {
+        Ok(opened) => reply.opened_raw(opened.file_handle, opened.flags, opened.backing_id),
         Err(e) => reply.error(e),
     }
 }
@@ -847,7 +941,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         owner: Owner,
         reply: ReplyCreate,
     ) {
-        let (context, request) = self.interruptible(req);
+        let (mut context, request) = self.interruptible(req);
+        context.channel = Some(reply.channel().clone());
         let name = name.to_os_string();
         let (mode, umask) = (permissions(mode), permissions(umask));
         let flags = OpenFlags(flags);
@@ -878,7 +973,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         owner: Owner,
         reply: ReplyCreate,
     ) {
-        let (context, request) = self.interruptible(req);
+        let (mut context, request) = self.interruptible(req);
+        context.channel = Some(reply.channel().clone());
         let (mode, umask) = (permissions(mode), permissions(umask));
         let flags = OpenFlags(flags);
         let inner = self.inner.clone();
@@ -961,14 +1057,12 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let (context, request) = self.interruptible(req);
+        let (mut context, request) = self.interruptible(req);
+        context.channel = Some(reply.channel().clone());
         let inner = self.inner.clone();
         self.spawn(async move {
             let open = inner.open(&context, ino, flags, kill_suid_gid);
-            match request.run(open).await {
-                Ok(OpenResponse { file_handle, flags }) => reply.opened(file_handle, flags),
-                Err(e) => reply.error(e),
-            }
+            reply_opened(reply, request.run(open).await);
         });
     }
 
@@ -1111,10 +1205,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for TokioAdapter<T> 
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.spawn(async move {
-            match request.run(inner.opendir(&context, ino, flags)).await {
-                Ok(OpenResponse { file_handle, flags }) => reply.opened(file_handle, flags),
-                Err(e) => reply.error(e),
-            }
+            let opendir = inner.opendir(&context, ino, flags);
+            reply_opened(reply, request.run(opendir).await);
         });
     }
 
@@ -2326,6 +2418,87 @@ mod tests {
         }
     }
 
+    /// The id of the backing file by which a `Backed` opens every file
+    const BACKING: u32 = 7;
+
+    /// Opens and creates its files in passthrough mode. The device of a test registers no
+    /// backing file, so it answers with an id that it wraps instead. Sends on whether each
+    /// method was refused a backing file for not being one that opens a file
+    struct Backed(mpsc::Sender<bool>);
+
+    impl Backed {
+        /// Whether a method with `context` is refused a backing file, before the device is
+        /// asked for one
+        fn refused(context: &RequestContext) -> bool {
+            let error = context.open_backing(io::stderr()).unwrap_err();
+            error.kind() == ErrorKind::Unsupported
+        }
+
+        fn opened(&self, context: &RequestContext) -> OpenResponse {
+            self.0.send(Self::refused(context)).unwrap();
+            // SAFETY: nothing else has the id, and it is taken back before it is closed
+            let backing = unsafe { context.wrap_backing(BACKING) }.unwrap();
+            let flags = FopenFlags::FOPEN_KEEP_CACHE;
+            let opened = OpenResponse::passthrough(FILE_HANDLE, flags, &backing);
+            assert_eq!(backing.into_raw(), BACKING);
+            opened
+        }
+    }
+
+    impl AsyncFilesystem for Backed {
+        async fn getattr(
+            &self,
+            context: &RequestContext,
+            _: INodeNo,
+            _: Option<FileHandle>,
+        ) -> Result<AttrResponse> {
+            self.0.send(Self::refused(context)).unwrap();
+            // SAFETY: nothing is wrapped
+            let wrapped = unsafe { context.wrap_backing(BACKING) };
+            assert_eq!(wrapped.unwrap_err().kind(), ErrorKind::Unsupported);
+            Ok(AttrResponse::new(ATTR_TTL, ANSWER))
+        }
+
+        async fn open(
+            &self,
+            context: &RequestContext,
+            _: INodeNo,
+            _: OpenFlags,
+            _: bool,
+        ) -> Result<OpenResponse> {
+            Ok(self.opened(context))
+        }
+
+        async fn create(
+            &self,
+            context: &RequestContext,
+            _: INodeNo,
+            _: &OsStr,
+            _: Mode,
+            _: Mode,
+            _: OpenFlags,
+            _: bool,
+            _: Owner,
+        ) -> Result<(EntryResponse, OpenResponse)> {
+            let entry = EntryResponse::new(ATTR_TTL, ENTRY_TTL, ANSWER, Generation(5));
+            Ok((entry, self.opened(context)))
+        }
+
+        async fn tmpfile(
+            &self,
+            context: &RequestContext,
+            _: INodeNo,
+            _: Mode,
+            _: Mode,
+            _: OpenFlags,
+            _: bool,
+            _: Owner,
+        ) -> Result<(EntryResponse, OpenResponse)> {
+            let entry = EntryResponse::new(ATTR_TTL, ENTRY_TTL, ANSWER, Generation(5));
+            Ok((entry, self.opened(context)))
+        }
+    }
+
     /// What a `Waiter` did
     #[derive(Debug, PartialEq)]
     enum Event {
@@ -3314,6 +3487,16 @@ mod tests {
         (FileHandle(handle), FopenFlags::from_bits_retain(flags))
     }
 
+    /// What a fuse_open_out holds: the handle, the flags, and the id of the backing file,
+    /// which is 0 where there is none
+    fn open_out(open_out: &[u8]) -> (FileHandle, FopenFlags, u32) {
+        let handle = u64::from_ne_bytes(open_out[0..8].try_into().unwrap());
+        let flags = u32::from_ne_bytes(open_out[8..12].try_into().unwrap());
+        let backing_id = u32::from_ne_bytes(open_out[12..16].try_into().unwrap());
+        let flags = FopenFlags::from_bits_retain(flags);
+        (FileHandle(handle), flags, backing_id)
+    }
+
     /// The entry that a reply starts with: its inode and generation, and how long the kernel
     /// may cache the attributes and the entry
     fn entry(entry_out: &[u8]) -> (INodeNo, Generation, Duration, Duration) {
@@ -4052,6 +4235,51 @@ mod tests {
     #[should_panic(expected = "passthrough")]
     fn open_response_refuses_passthrough() {
         OpenResponse::new(FileHandle(0), FopenFlags::FOPEN_PASSTHROUGH);
+    }
+
+    /// A file is opened or created in passthrough mode by the id of its backing file, which
+    /// only the methods that open a file can register
+    #[test]
+    fn a_file_is_opened_by_its_backing_file() {
+        let (sender, refused) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Backed(sender));
+        let refused = || refused.recv_timeout(Duration::from_secs(10)).unwrap();
+        let passthrough = FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_PASSTHROUGH;
+        let backed = (FILE_HANDLE, passthrough, BACKING);
+
+        // fuse_open_in is the flags of open(2) and those of the request
+        dispatch(&se, raw_request(fuse_opcode::FUSE_OPEN, 6, &[0]));
+        assert!(!refused());
+        let (error, opened) = reply(&mut kernel);
+        assert_eq!((error, open_out(&opened)), (0, backed));
+
+        // A file is made by a name, or without one
+        let create_in = [0, 0, u64::from_ne_bytes(*NEW)];
+        for made in [fuse_opcode::FUSE_CREATE, fuse_opcode::FUSE_TMPFILE] {
+            dispatch(&se, raw_request(made, 1, &create_in));
+            assert!(!refused());
+            let (error, created) = reply(&mut kernel);
+            let answer = (ANSWER.ino, Generation(5), ATTR_TTL, ENTRY_TTL);
+            assert_eq!((error, entry(&created)), (0, answer));
+            // The open file follows the entry
+            let opened = &created[size_of::<fuse_abi::fuse_entry_out>()..];
+            assert_eq!(open_out(opened), backed);
+        }
+
+        // No other method is given a backing file
+        dispatch(&se, getattr_request(INodeNo(6)));
+        assert!(refused());
+        assert_eq!(reply(&mut kernel).0, 0);
+    }
+
+    /// A file that is not opened in passthrough mode has no backing file
+    #[test]
+    fn an_open_without_passthrough_names_no_backing_file() {
+        let (se, mut kernel) = event_loop(Nothing);
+        dispatch(&se, raw_request(fuse_opcode::FUSE_OPEN, 6, &[0]));
+        let (error, opened) = reply(&mut kernel);
+        let not_backed = (FileHandle(0), FopenFlags::empty(), 0);
+        assert_eq!((error, open_out(&opened)), (0, not_backed));
     }
 
     /// What the kernel asks reaches the filesystem, and what that answers reaches the kernel
