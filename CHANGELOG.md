@@ -101,6 +101,7 @@ Bug fixes:
 * `AsyncFilesystem::read()` may respond with more bytes than were asked for, such as all of the
   file from the offset on. The kernel is sent as many as it asked for. Such a read used to fail
   with `EIO`
+* Android: `XattrFlags` and `FallocateFlags` have their named flags, as on Linux
 
 ## 0.20.0 - 2026-12-13
 
