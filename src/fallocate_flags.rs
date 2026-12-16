@@ -11,15 +11,15 @@ bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct FallocateFlags: i32 {
         /// Do not change the size of the file, even if the range ends past it.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         const FALLOC_FL_KEEP_SIZE = libc::FALLOC_FL_KEEP_SIZE;
         /// Deallocate the range, so that it becomes a hole and reads as zeros. Always sent
         /// together with `FALLOC_FL_KEEP_SIZE`.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         const FALLOC_FL_PUNCH_HOLE = libc::FALLOC_FL_PUNCH_HOLE;
         /// Make the range read as zeros. Unlike `FALLOC_FL_PUNCH_HOLE`, the range should stay
         /// allocated if the filesystem can do that.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         const FALLOC_FL_ZERO_RANGE = libc::FALLOC_FL_ZERO_RANGE;
     }
 }
