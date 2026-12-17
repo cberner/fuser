@@ -40,17 +40,16 @@ New features:
 * The experimental async API can open files in passthrough mode, in which the kernel reads and
   writes a backing file itself. `RequestContext::open_backing()` registers the backing file in
   `open()`, `create()` or `tmpfile()`, and `OpenResponse::passthrough()` answers with it
-* The experimental async API interrupts requests: when the process waiting for a request is
-  signalled, the future of the `AsyncFilesystem` method handling it is dropped, and the request
-  answered `EINTR`, so that a process waiting on a slow filesystem can be killed.
-  `RequestContext::uninterruptible()` runs what must not be dropped part way. Forgets, flushes
-  and releases are never interrupted: the kernel asks for each only once, and it interrupts
-  every flush of a process that is killed, which closes its files as it dies
+* The experimental async API can interrupt requests. `RequestContext::interruptible()` runs a
+  part of a method that may wait long, such as a wait for a lock or for a server. When the
+  process waiting for the request is signalled, that part is dropped and returns `EINTR`, so
+  that the process can be killed. A method is otherwise never cut short, and nothing within
+  `flush()` is: the kernel asks for a flush only once, and it interrupts every flush of a process
+  that is killed, which closes its files as it dies
 * Add `AsyncFilesystem::init()` and `destroy()` to the experimental async API. `init()` can
   configure the connection through `KernelConfig`, and fail the mount. `destroy()` runs once no
-  other method does: when the filesystem is unmounted, the methods of requests that still run are
-  dropped, as when interrupted, and forgets, flushes, releases and what is uninterruptible are
-  waited for
+  other method does: when the filesystem is unmounted, the requests that still run are
+  interrupted, and their methods are waited for
 * Add `AsyncAdapter::with_runtime()` to the experimental async API, with the `tokio` feature,
   which runs the filesystem on a tokio runtime of the caller's instead of one that the adapter
   starts. An adapter can now be dropped in async code, where it used to panic

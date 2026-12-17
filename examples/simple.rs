@@ -3209,9 +3209,6 @@ impl Filesystem for SyncSimpleFS {
 /// they do not lock what they read and change, because the session runs one request at a time.
 /// Async requests run side by side, so every method here first takes one lock for the whole
 /// filesystem, and holds it until its operation is done.
-///
-/// Waiting for that lock is the only `.await` of a method. So a request that is interrupted is
-/// dropped before its operation has started, or it is not dropped at all.
 mod async_api {
     use std::ffi::OsStr;
     use std::ffi::OsString;

@@ -6,8 +6,9 @@
 //! * A method is an `async fn` that returns its answer, where a method of `Filesystem` is
 //!   given a reply object to answer with. An error is returned as an [`Errno`].
 //! * A method is given a [`RequestContext`] where one of `Filesystem` is given a [`Request`].
-//! * When the kernel interrupts a request, the future of its method is dropped, and there is
-//!   no `interrupt()` method. [`AsyncFilesystem`] says more about it.
+//! * There is no `interrupt()` method. A method is never dropped when the kernel interrupts
+//!   its request. Only what it runs within [`RequestContext::interruptible`] is.
+//!   [`AsyncFilesystem`] says more about it.
 //! * `forget()` is given all the forgets of a request, and there is no `batch_forget()`.
 //!
 //! # Mounting
@@ -56,6 +57,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::mem;
 use std::ops::Deref;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
@@ -64,7 +66,6 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
@@ -141,10 +142,9 @@ pub type Result<T> = std::result::Result<T, Errno>;
 #[derive(Debug, Default)]
 struct Interrupt {
     interrupted: AtomicBool,
-    /// Wakes what runs the method of the request, which is all that waits for an interrupt
-    waker: Mutex<Option<Waker>>,
-    /// How many futures of [`RequestContext::uninterruptible`] are running
-    uninterruptible: AtomicUsize,
+    /// Wake the futures of [`RequestContext::interruptible`] that wait, which are all that
+    /// wait for an interrupt. A method may run several at once, each with a waker of its own
+    wakers: Mutex<Vec<Waker>>,
 }
 
 impl Interrupt {
@@ -152,8 +152,8 @@ impl Interrupt {
         self.interrupted.store(true, Ordering::SeqCst);
         // Taken once the request is interrupted, so that `poll_interrupted` either sees that
         // it is or has left its waker here by now
-        let waker = self.waker.lock().take();
-        if let Some(waker) = waker {
+        let wakers = mem::take(&mut *self.wakers.lock());
+        for waker in wakers {
             waker.wake();
         }
     }
@@ -163,14 +163,11 @@ impl Interrupt {
         if self.interrupted.load(Ordering::SeqCst) {
             return true;
         }
-        let mut waker = self.waker.lock();
-        if !waker
-            .as_ref()
-            .is_some_and(|kept| kept.will_wake(cx.waker()))
-        {
-            *waker = Some(cx.waker().clone());
+        let mut wakers = self.wakers.lock();
+        if !wakers.iter().any(|kept| kept.will_wake(cx.waker())) {
+            wakers.push(cx.waker().clone());
         }
-        drop(waker);
+        drop(wakers);
         // Checked again: an interrupt that came since the first check found no waker to wake
         self.interrupted.load(Ordering::SeqCst)
     }
@@ -271,26 +268,29 @@ impl RequestContext {
         })
     }
 
-    /// Runs `future`, during which the method is not dropped, even if the request is
-    /// interrupted.
+    /// Runs `future`, unless the request is [interrupted](AsyncFilesystem#interrupted-requests)
+    /// first. For a part of a method that may wait long, such as a wait for a lock, or for a
+    /// server that may not answer.
     ///
-    /// For what must not be left half done, such as a change made in several steps. An
-    /// interrupt that comes meanwhile is not lost: the method is dropped where it next waits
-    /// once `future` has completed, unless it returns first, when the request is answered as
-    /// it would have been. The process waiting for the request cannot be killed while `future`
-    /// runs, so it is best kept short.
-    pub async fn uninterruptible<F: Future>(&self, future: F) -> F::Output {
-        struct Running<'a>(&'a AtomicUsize);
-        impl Drop for Running<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
+    /// If the request is interrupted while `future` runs, `future` is dropped where it waits,
+    /// and this returns `Err(EINTR)`. If the request was interrupted before, `future` is not
+    /// run at all, and this returns `Err(EINTR)` at once. Otherwise this returns what `future`
+    /// does.
+    ///
+    /// The method goes on after an error as it chooses. Returning the error, as `?` does,
+    /// answers the request `EINTR`. What `future` did before it was dropped stays done, as
+    /// with any future that is dropped.
+    ///
+    /// In [`flush`](AsyncFilesystem::flush), this never returns an error: see there why.
+    pub async fn interruptible<F: Future>(&self, future: F) -> Result<F::Output> {
+        let mut future = pin!(future);
+        poll_fn(|cx| {
+            if self.interrupt.poll_interrupted(cx) {
+                return Poll::Ready(Err(Errno::EINTR));
             }
-        }
-        let running = &self.interrupt.uninterruptible;
-        running.fetch_add(1, Ordering::Relaxed);
-        // Kept until after the await: dropped once `future` has completed, or with it
-        let _running = Running(running);
-        future.await
+            future.as_mut().poll(cx).map(Ok)
+        })
+        .await
     }
 }
 
@@ -739,29 +739,13 @@ type Interruptible = Mutex<HashMap<RequestId, Arc<Interrupt>>>;
 struct InterruptibleRequest {
     interruptible: Arc<Interruptible>,
     request_id: RequestId,
-    interrupt: Arc<Interrupt>,
 }
 
 impl InterruptibleRequest {
-    /// Runs `method` until it returns, or until the request is interrupted and nothing of
-    /// `method` is uninterruptible, when it is dropped and `EINTR` returned in its place. The
+    /// Runs `method`, during which an interrupt of the request reaches its context. The
     /// request cannot be interrupted afterwards
-    async fn run<O>(self, method: impl Future<Output = Result<O>>) -> Result<O> {
-        let mut method = pin!(method);
-        poll_fn(|cx| {
-            if let Poll::Ready(output) = method.as_mut().poll(cx) {
-                return Poll::Ready(output);
-            }
-            let was_interrupted = self.interrupt.poll_interrupted(cx);
-            // Only `method`, polled just now, changes how much of it is uninterruptible
-            let uninterruptible = self.interrupt.uninterruptible.load(Ordering::Relaxed);
-            if was_interrupted && uninterruptible == 0 {
-                Poll::Ready(Err(Errno::EINTR))
-            } else {
-                Poll::Pending
-            }
-        })
-        .await
+    async fn run<O>(self, method: impl Future<Output = O>) -> O {
+        method.await
     }
 }
 
@@ -1124,7 +1108,7 @@ use executor::Executor;
 ///
 /// Each method runs as a task of a tokio runtime. A method that waits holds up no other
 /// request, however many threads the session has. When the session ends, the methods that
-/// still run are dropped: see [`AsyncFilesystem::destroy`].
+/// still run are interrupted, and waited for: see [`AsyncFilesystem::destroy`].
 ///
 /// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
 /// has no other async code.
@@ -1200,7 +1184,6 @@ impl<T: AsyncFilesystem> AsyncAdapter<T> {
         let request = InterruptibleRequest {
             interruptible: self.interruptible.clone(),
             request_id: context.request_id,
-            interrupt: context.interrupt.clone(),
         };
         self.interruptible
             .lock()
@@ -1216,13 +1199,14 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
 
     fn destroy(&self) {
         // The filesystem is unmounted, so that no process waits for the requests that still
-        // run: their methods are dropped, as when interrupted. No request is passed on once
-        // this is called, nor an interrupt. Without tokio none still runs, as the session
-        // has waited for every handler, and a handler returns once its method has
+        // run: they are interrupted, which ends what of their methods is interruptible. No
+        // request is passed on once this is called, nor an interrupt. Without tokio none
+        // still runs, as the session has waited for every handler, and a handler returns once
+        // its method has
         for interrupt in self.interruptible.lock().values() {
             interrupt.interrupt();
         }
-        // Once what is never dropped has completed
+        // Once every method has returned
         let destroyed = self.executor.finish(self.inner.destroy());
         if let Err(error) = destroyed {
             error!("Failed to run destroy(): {error}");
@@ -1640,12 +1624,14 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        let (context, request) = self.interruptible(req);
+        let (mut context, request) = self.interruptible(req);
+        // Never interrupted, though its interrupt is taken in as any other: the kernel sends
+        // no second flush, and it interrupts at once each flush of a process that is killed,
+        // which closes its files as it dies
+        context.interrupt = Arc::default();
         let inner = self.inner.clone();
         self.spawn(async move {
-            // Never dropped: the kernel sends no second flush, and it interrupts at once
-            // each flush of a process that is killed, which closes its files as it dies
-            let flush = context.uninterruptible(inner.flush(&context, ino, fh, lock_owner));
+            let flush = inner.flush(&context, ino, fh, lock_owner);
             match request.run(flush).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
@@ -2156,14 +2142,56 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
 /// # Interrupted requests
 ///
 /// The kernel interrupts a request when the process waiting for it is signalled, as by Ctrl-C
-/// or `kill`. The future of the method handling that request is then dropped, at the `.await`
-/// where it waits or the next one it reaches, and the request is answered `EINTR`, which is
-/// what the process's system call fails with if the signal did not end it. A method that
-/// waits for something slow therefore needs no code of its own for its caller to be
-/// interruptible.
+/// or `kill`. A method is never dropped for it: it goes on, and answers the request as usual.
+/// This is how a local filesystem such as ext4 behaves, where a signal does not cut short a
+/// `stat(2)` or a read of a file.
 ///
-/// What a method did before it was dropped stays done, as with any future that is dropped. A
-/// part that must not be left half done runs within [`RequestContext::uninterruptible`].
+/// While a method runs, the process waiting for its request cannot be ended, not even by
+/// `SIGKILL`: the kernel waits for the answer. So a part of a method that may wait long, such
+/// as a wait for a lock, or for a server that may not answer, should run within
+/// [`RequestContext::interruptible`]. That part is dropped when the request is interrupted,
+/// and returns `EINTR`, which the method can answer with:
+///
+/// ```
+/// use fuser::asynchronous::{AsyncFilesystem, ReadResponse, RequestContext, Result};
+/// use fuser::{FileHandle, INodeNo, LockOwner, OpenFlags};
+///
+/// struct Remote;
+///
+/// impl Remote {
+///     /// Asks a server for `size` bytes of the file `ino` from `offset` on
+///     async fn fetch(&self, ino: INodeNo, offset: u64, size: u32) -> Vec<u8> {
+///         // ...
+///         # Vec::new()
+///     }
+/// }
+///
+/// impl AsyncFilesystem for Remote {
+///     async fn read(
+///         &self,
+///         context: &RequestContext,
+///         ino: INodeNo,
+///         _file_handle: FileHandle,
+///         offset: u64,
+///         size: u32,
+///         _flags: OpenFlags,
+///         _lock: Option<LockOwner>,
+///     ) -> Result<ReadResponse> {
+///         let bytes = context.interruptible(self.fetch(ino, offset, size)).await?;
+///         Ok(ReadResponse::new(bytes))
+///     }
+/// }
+/// ```
+///
+/// The system call of an interrupted process then fails with `EINTR`, if the signal did not
+/// end the process. It fails even where the process asked for system calls to be restarted
+/// after a signal, with `SA_RESTART`. A wait for a lock is the exception, which the kernel
+/// restarts itself.
+///
+/// The kernel does not tell which signal it was. Any signal that the process handles
+/// interrupts its request, and so does one that ends the process. One that it ignores does
+/// not. On FreeBSD only `SIGKILL` interrupts a request, unless the filesystem is mounted with
+/// the `intr` option.
 ///
 /// [`forget`](Self::forget), [`flush`](Self::flush), [`release`](Self::release) and
 /// [`releasedir`](Self::releasedir) are never interrupted, as the kernel asks for each only
@@ -2189,14 +2217,15 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// once, when [`Filesystem::destroy`] is.
     ///
     /// No other method runs while it does or after it. Requests that are still running by
-    /// then have their methods dropped, as [interrupted requests](Self#interrupted-requests)
-    /// do, and what is never dropped is completed first: forgets, flushes, releases, and
-    /// what runs within [`RequestContext::uninterruptible`]. Tasks that the filesystem
-    /// spawned itself are its own to stop, for which this is the place. It must not access
-    /// the mountpoint, which is being unmounted.
+    /// then are [interrupted](Self#interrupted-requests), which ends what their methods run
+    /// within [`RequestContext::interruptible`], and this is called once their methods have
+    /// returned. A method that waits for something that never comes, outside of
+    /// `interruptible()`, keeps this from being called. Tasks that the filesystem spawned
+    /// itself are its own to stop, for which this is the place. It must not access the
+    /// mountpoint, which is being unmounted.
     ///
-    /// Without the `tokio` feature of fuser, no request is still running by then, and no
-    /// method is dropped for it: the session waits for each method to return first.
+    /// Without the `tokio` feature of fuser, no request is still running by then, and none
+    /// is interrupted: the session waits for each method to return first.
     ///
     /// The default does nothing.
     fn destroy(&self) -> impl Future<Output = ()> + Send {
@@ -2659,11 +2688,11 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// the place to report an error of earlier writes, which the `close(2)` then fails
     /// with, and for a filesystem with file locks to release those of `lock_owner`.
     ///
-    /// A flush is never [interrupted](Self#interrupted-requests): its future is not dropped
-    /// when the process is signalled. The kernel asks for a flush only once, and a
-    /// `close(2)` cannot be tried again. A process that is killed closes its files as it
-    /// dies, and the kernel interrupts each of those flushes at once. If they were dropped,
-    /// the locks of every killed process would stay held.
+    /// A flush is never [interrupted](Self#interrupted-requests): within it,
+    /// [`RequestContext::interruptible`] never ends early. The kernel asks for a flush only
+    /// once, and a `close(2)` cannot be tried again. A process that is killed closes its
+    /// files as it dies, and the kernel interrupts each of those flushes at once. If they
+    /// were cut short, the locks of every killed process would stay held.
     ///
     /// The process dies only once its flushes have returned, so keep a flush short.
     ///
@@ -2759,9 +2788,13 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// is 0.
     ///
     /// If a lock of another owner conflicts, what to do depends on `non_blocking`. If it is
-    /// true, answer `EAGAIN` at once. If it is false, wait until the lock can be taken. A
-    /// caller that waits can be interrupted. This method is then dropped where it waits,
-    /// like any other method, and the lock must not be granted to that caller afterwards.
+    /// true, answer `EAGAIN` at once. If it is false, wait until the lock can be taken.
+    ///
+    /// Wait within [`RequestContext::interruptible`], so that the caller can be interrupted,
+    /// as it can on a local filesystem. When it is, answer `EINTR`, and do not grant the lock
+    /// to that caller afterwards. After a signal that the caller handles with `SA_RESTART`,
+    /// the kernel then asks for the lock again. A wait outside of `interruptible()` cannot be
+    /// ended, not even by killing the caller.
     ///
     /// A POSIX lock belongs to `lock_owner`, which stands for a process, and not to the
     /// open file. All that an owner holds on a file is to be released when it closes any
@@ -2796,7 +2829,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Take, change or release a BSD lock on an open file, for `flock(2)`.
     ///
     /// A BSD lock always covers the whole file. `lock_type`, `pid` and `non_blocking` are
-    /// as for [`setlk`](Self::setlk), and a caller that waits can be interrupted in the
+    /// as for [`setlk`](Self::setlk), and a wait for the lock is made interruptible in the
     /// same way. `non_blocking` is true for `LOCK_NB`, when a lock that cannot be taken at
     /// once is answered `EWOULDBLOCK`.
     ///
@@ -2908,14 +2941,12 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     ///
     /// * The entries named `.` and `..` never count.
     /// * An entry that did not fit, for which `add()` returned `true`, does not count.
-    /// * No entry counts if this method returns an error, or if the request is
-    ///   [interrupted](Self#interrupted-requests). The method then returns no list, so
-    ///   the kernel receives none of the entries, not even those that `add()` accepted.
+    /// * No entry counts if this method returns an error. The method then returns no list,
+    ///   so the kernel receives none of the entries, not even those that `add()` accepted.
     ///
-    /// Because of the last case, count the lookups at a point after which the method can
-    /// neither fail nor be interrupted. The simplest way is to fetch everything first,
-    /// and then to add the entries, count them and return the list without an `.await`
-    /// in between.
+    /// Because of the last case, count the lookups at a point after which the method cannot
+    /// fail. The simplest way is to fetch everything first, and then to add the entries,
+    /// count them and return the list.
     ///
     /// The default answers `ENOSYS`.
     fn readdirplus(
@@ -3338,7 +3369,9 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+    use std::task::Wake;
     use std::thread;
     use std::time::UNIX_EPOCH;
 
@@ -3531,16 +3564,17 @@ mod tests {
     /// What a `Waiter` did
     #[derive(Debug, PartialEq)]
     enum Event {
+        /// A wait started
         Started,
         Dropped,
         Destroyed,
     }
 
-    /// The inode whose `getattr` waits until it is dropped, as that of the root does
+    /// The inode whose `getattr` waits within `interruptible()`, as that of the root does
     const WAITS: INodeNo = INodeNo(20);
-    /// The inode whose `getattr` waits to be let go where it cannot be dropped, and answers
+    /// The inode whose `getattr` waits to be let go outside of `interruptible()`, and answers
     const ANSWERS: INodeNo = INodeNo(21);
-    /// The inode whose `getattr` waits to be let go where it cannot be dropped, and then as
+    /// The inode whose `getattr` waits to be let go outside of `interruptible()`, and then as
     /// that of `WAITS` does
     const WAITS_AFTER: INodeNo = INodeNo(22);
 
@@ -3577,9 +3611,9 @@ mod tests {
     /// name: a file to open, and to flush by closing it, where the filesystem is mounted
     struct Waiter {
         events: mpsc::Sender<Event>,
-        /// Ends one wait: of what is uninterruptible; of a `flush` or a `release`; or of a
-        /// `getattr` that is to be dropped, with an error, so that a test of one that is
-        /// not fails rather than hangs
+        /// Ends one wait: of a `getattr` outside of `interruptible()`; of a `flush` or a
+        /// `release`; or of what is interruptible, with an error, so that a test of a wait
+        /// that is not interrupted fails rather than hangs
         let_go: Arc<Notify>,
         /// The thread whose requests for the root wait, where the filesystem is mounted:
         /// others fail
@@ -3623,20 +3657,21 @@ mod tests {
                 return Err(Errno::EIO);
             }
             if ino == ANSWERS || ino == WAITS_AFTER {
-                context
-                    .uninterruptible(async {
-                        self.send(Event::Started);
-                        self.let_go.notified().await;
-                    })
-                    .await;
+                self.send(Event::Started);
+                self.let_go.notified().await;
                 if ino == ANSWERS {
                     return Ok(AttrResponse::new(Duration::ZERO, ANSWER));
                 }
-            } else {
-                self.send(Event::Started);
             }
-            let _dropped = OnDrop(self.events.clone());
-            self.let_go.notified().await;
+            context
+                .interruptible(async {
+                    // Sent once there is a guard to drop, so that an interrupt sent after it
+                    // is seen to drop it
+                    let _dropped = OnDrop(self.events.clone());
+                    self.send(Event::Started);
+                    self.let_go.notified().await;
+                })
+                .await?;
             Err(Errno::EIO)
         }
 
@@ -3647,14 +3682,14 @@ mod tests {
 
         async fn flush(
             &self,
-            _: &RequestContext,
+            context: &RequestContext,
             _: INodeNo,
             _: FileHandle,
             _: LockOwner,
         ) -> Result<()> {
             self.send(Event::Started);
-            self.let_go.notified().await;
-            Ok(())
+            // Never ends early, as a flush is not interrupted
+            context.interruptible(self.let_go.notified()).await
         }
 
         async fn release(
@@ -4272,7 +4307,7 @@ mod tests {
 
         async fn setlk(
             &self,
-            _: &RequestContext,
+            context: &RequestContext,
             ino: INodeNo,
             file_handle: FileHandle,
             lock_owner: LockOwner,
@@ -4300,7 +4335,7 @@ mod tests {
                 return Err(Errno::EAGAIN);
             }
             let _abandon = Abandon(self.0.clone());
-            std::future::pending().await
+            context.interruptible(std::future::pending()).await?
         }
     }
 
@@ -5763,9 +5798,10 @@ mod tests {
         assert_eq!(statfs_out(&mut kernel), ([0; 5], [512, 255, 0]));
     }
 
-    /// The method of an interrupted request is dropped where it waits, and the kernel told so
+    /// What a method runs within `interruptible()` is dropped where it waits when its request
+    /// is interrupted, and the method answers `EINTR`
     #[test]
-    fn an_interrupted_request_is_dropped_and_answered_eintr() {
+    fn what_is_interruptible_is_dropped_when_its_request_is_interrupted() {
         let (fs, events) = Waiter::new();
         let (se, mut kernel) = event_loop(fs);
         let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -5781,25 +5817,23 @@ mod tests {
     }
 
     /// The kernel sends an interrupt as soon as its request was read, so that another event
-    /// loop may read it before the request is passed to its method
+    /// loop may read it before the request is passed to its method. The session passes it on
+    /// once the request is, before or after the method reaches `interruptible()`
     #[test]
     fn an_interrupt_read_before_its_request_reaches_it() {
-        let (fs, events) = Waiter::new();
+        let (fs, _events) = Waiter::new();
         let (se, mut kernel) = event_loop(fs);
-        let event = || events.recv_timeout(Duration::from_secs(10)).unwrap();
 
         let getattr = getattr_request(WAITS);
         dispatch(&se, interrupt_request(getattr.unique()));
         dispatch(&se, getattr);
-        assert_eq!(event(), Event::Started);
-        assert_eq!(event(), Event::Dropped);
         assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
     }
 
-    /// What is uninterruptible is not dropped where it waits, and a method that returns after
-    /// it answers the request itself
+    /// A method is not dropped when its request is interrupted: it goes on, and answers the
+    /// request itself
     #[test]
-    fn what_is_uninterruptible_is_not_dropped() {
+    fn a_method_is_not_dropped_when_its_request_is_interrupted() {
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
         let (se, mut kernel) = event_loop(fs);
@@ -5819,10 +5853,10 @@ mod tests {
         handled.join().unwrap();
     }
 
-    /// An interrupt that comes for what is uninterruptible is not lost: the method is dropped
-    /// where it next waits
+    /// An interrupt that comes before a method runs `interruptible()` is not lost: what the
+    /// method then runs within it is not run at all, and the method answers `EINTR`
     #[test]
-    fn an_interrupt_drops_the_method_once_nothing_is_uninterruptible() {
+    fn an_interrupt_that_came_before_ends_what_is_interruptible_at_once() {
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
         let (se, mut kernel) = event_loop(fs);
@@ -5836,9 +5870,10 @@ mod tests {
         // The method is polled meanwhile, so that the interrupt is one kept for later
         assert_unanswered(&mut kernel);
         let_go.notify_one();
-        assert_eq!(event(), Event::Dropped);
         assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
         handled.join().unwrap();
+        // What would have waited within `interruptible()` was never started, so never dropped
+        assert!(events.try_recv().is_err());
     }
 
     /// A release of the file `FILE_HANDLE`: fuse_release_in is the handle, the flags of the
@@ -5888,7 +5923,7 @@ mod tests {
     /// The kernel interrupts such a flush as soon as it was read, so that another event loop
     /// may read the interrupt before the flush is passed to its method
     #[test]
-    fn an_interrupt_read_before_its_flush_does_not_drop_it() {
+    fn an_interrupt_read_before_its_flush_does_not_reach_it() {
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
         let (se, mut kernel) = event_loop(fs);
@@ -6060,8 +6095,8 @@ mod tests {
         assert!(locked.try_recv().is_err());
     }
 
-    /// The wait for a lock is dropped when its request is interrupted, as the process that
-    /// waits is signalled
+    /// A wait for a lock within `interruptible()` is dropped when its request is interrupted,
+    /// as the process that waits is signalled
     #[test]
     fn a_wait_for_a_lock_is_interrupted() {
         let (sender, locked) = mpsc::channel();
@@ -7119,8 +7154,8 @@ mod tests {
     #[test]
     fn an_interrupt_that_finds_no_waker_yet_is_seen_by_the_poll_that_keeps_one() {
         let interrupt = Arc::new(Interrupt::default());
-        // Holds up the poll where it keeps its waker, and the interrupt where it takes one
-        let kept = interrupt.waker.lock();
+        // Holds up the poll where it keeps its waker, and the interrupt where it takes them
+        let kept = interrupt.wakers.lock();
         let polling = {
             let interrupt = interrupt.clone();
             thread::spawn(move || {
@@ -7142,6 +7177,34 @@ mod tests {
         interrupting.join().unwrap();
     }
 
+    /// Counts how often it was woken
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A method may wait within several `interruptible()` at once, each polled with a waker of
+    /// its own, as in a set of futures that are run together: an interrupt wakes them all
+    #[test]
+    fn an_interrupt_wakes_every_future_that_waits_for_it() {
+        let interrupt = Interrupt::default();
+        let woken: [Arc<Woken>; 2] = Default::default();
+        for each in &woken {
+            let waker = Waker::from(each.clone());
+            let mut context = Context::from_waker(&waker);
+            // As a future that is polled again, with the same waker
+            assert!(!interrupt.poll_interrupted(&mut context));
+            assert!(!interrupt.poll_interrupted(&mut context));
+        }
+        interrupt.interrupt();
+        let counts = woken.each_ref().map(|each| each.0.load(Ordering::SeqCst));
+        assert_eq!(counts, [1, 1]);
+    }
+
     /// An interrupt may be read before the handler of its request has recorded the request.
     /// With tokio the handler returns at once, and the session passes the interrupt on again
     /// then. Without tokio the handler returns only once its method has, so the session is
@@ -7157,12 +7220,13 @@ mod tests {
         assert_eq!(answer, Err(Errno::EAGAIN));
     }
 
-    /// When the filesystem is destroyed, nothing waits for a request that still runs: its
-    /// method is dropped where it waits. Without tokio none still runs by then, as the
-    /// session waits for the handlers, each of which returns once its method has
+    /// When the filesystem is destroyed, nothing waits for a request that still runs: it is
+    /// interrupted, which drops what its method runs within `interruptible()`. Without tokio
+    /// none still runs by then, as the session waits for the handlers, each of which returns
+    /// once its method has
     #[cfg(feature = "tokio")]
     #[test]
-    fn destroy_drops_the_requests_that_still_run() {
+    fn destroy_interrupts_the_requests_that_still_run() {
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
         let (se, mut kernel) = event_loop(fs);
@@ -7184,7 +7248,7 @@ mod tests {
         assert_eq!(reply(&mut kernel), (libc::EINTR, vec![]));
     }
 
-    /// Destroys a `Waiter` while the method of `request` waits where it is not dropped, and
+    /// Destroys a `Waiter` while the method of `request` waits where it is not interrupted, and
     /// returns the reply to it: the filesystem is destroyed only once the method was let go
     fn reply_before_destroy(request: AlignedRequest) -> (i32, Vec<u8>) {
         let (fs, events) = Waiter::new();
@@ -7220,10 +7284,10 @@ mod tests {
         assert_eq!(reply_before_destroy(flush_request()), (0, vec![]));
     }
 
-    /// What is uninterruptible is completed before the filesystem is destroyed, and a method
-    /// that returns after it answers the request itself
+    /// A method is waited for before the filesystem is destroyed: what it runs outside of
+    /// `interruptible()` is not ended, and it answers the request itself
     #[test]
-    fn destroy_waits_for_what_is_uninterruptible() {
+    fn destroy_waits_for_a_method_to_return() {
         let (error, attr_out) = reply_before_destroy(getattr_request(ANSWERS));
         assert_eq!(error, 0);
         // fuse_attr_out is how long the attributes are valid, then the attributes, inode first
@@ -7312,7 +7376,8 @@ mod tests {
     }
 
     /// A thread that waits for a request of a mounted filesystem is signalled: the kernel
-    /// interrupts the request, and the thread's system call fails with `EINTR`
+    /// interrupts the request, which ends what its method runs within `interruptible()`, and
+    /// the thread's system call fails with `EINTR`
     #[cfg(target_os = "linux")]
     #[test]
     fn a_signal_interrupts_a_request_of_a_mounted_filesystem() {
