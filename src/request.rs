@@ -852,13 +852,13 @@ mod test {
 
     impl Filesystem for HoldingFs {
         fn getattr(&self, req: &Request, _ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-            if !self.block.contains(&req.unique()) {
-                self.held.lock().push((req.unique(), reply));
+            if !self.block.contains(&req.request_id()) {
+                self.held.lock().push((req.request_id(), reply));
                 return;
             }
-            self.running.lock().push(req.unique());
+            self.running.lock().push(req.request_id());
             let mut aborted = self.aborted.lock();
-            while !aborted.contains(&req.unique()) {
+            while !aborted.contains(&req.request_id()) {
                 self.abort.wait(&mut aborted);
             }
             reply.error(Errno::EINTR);

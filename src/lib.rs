@@ -715,7 +715,7 @@ pub trait Filesystem: Send + Sync + 'static {
 
     /// Interrupt a request that is in progress.
     ///
-    /// The kernel sends this when the process waiting on request `unique` was signalled.
+    /// The kernel sends this when the process waiting on request `request_id` was signalled.
     /// The implementation should abort that request and reply to it, normally with `EINTR`;
     /// the request still needs exactly one reply.
     ///
@@ -741,8 +741,8 @@ pub trait Filesystem: Send + Sync + 'static {
     /// Note: A handler blocked on the only session thread cannot see the interrupt; run slow
     /// handlers on another thread or set [`Config::n_threads`](crate::Config::n_threads)
     /// above 1.
-    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
-        warn!("[Not Implemented] interrupt(unique: {unique:?})");
+    fn interrupt(&self, _req: &Request, request_id: RequestId) -> Result<(), Errno> {
+        warn!("[Not Implemented] interrupt(request_id: {request_id:?})");
         Err(Errno::ENOSYS)
     }
 

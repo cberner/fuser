@@ -190,7 +190,7 @@ pub struct RequestContext {
 impl RequestContext {
     /// The context of `req`
     fn of(req: &Request) -> Self {
-        Self::new(req.uid(), req.gid(), req.pid(), req.unique())
+        Self::new(req.uid(), req.gid(), req.pid(), req.request_id())
     }
 
     fn new(uid: Option<u32>, gid: Option<u32>, pid: u32, request_id: RequestId) -> Self {
@@ -1262,8 +1262,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         }
     }
 
-    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<()> {
-        let interrupt = self.interruptible.lock().get(&unique).cloned();
+    fn interrupt(&self, _req: &Request, request_id: RequestId) -> Result<()> {
+        let interrupt = self.interruptible.lock().get(&request_id).cloned();
         match interrupt {
             Some(interrupt) => {
                 interrupt.interrupt();

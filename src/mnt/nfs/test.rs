@@ -963,7 +963,7 @@ impl Filesystem for MemFs {
         {
             reply.error(Errno::EIO);
         } else if self.counters.interruptible_fsyncs.load(Ordering::SeqCst) {
-            let held = (req.unique(), reply);
+            let held = (req.request_id(), reply);
             self.counters.fsyncs_until_interrupted.lock().push(held);
         } else {
             self.counters.answer(Held::Fsyncs, reply, ReplyEmpty::ok);

@@ -17,8 +17,15 @@ impl Request {
 
     /// Returns the unique identifier of this request
     #[inline]
-    pub fn unique(&self) -> ll::RequestId {
+    pub fn request_id(&self) -> ll::RequestId {
         ll::RequestId(self.header.unique)
+    }
+
+    /// Returns the unique identifier of this request
+    #[deprecated(note = "use request_id() instead")]
+    #[inline]
+    pub fn unique(&self) -> ll::RequestId {
+        self.request_id()
     }
 
     /// Returns the uid of the process that triggered this request, or `None` when the kernel
