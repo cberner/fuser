@@ -66,6 +66,7 @@ use crate::ReplyStatfs;
 use crate::ReplyWrite;
 use crate::Request;
 use crate::RequestId;
+use crate::SecurityContext;
 use crate::Session;
 use crate::SessionACL;
 use crate::TimeOrNow;
@@ -762,6 +763,7 @@ impl Filesystem for MemFs {
         mode: u32,
         _umask: u32,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         match self.add(parent.0, name, FileType::Directory, (mode & 0o7777) as u16) {
@@ -799,6 +801,7 @@ impl Filesystem for MemFs {
         link_name: &OsStr,
         target: &Path,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         match self.add(parent.0, link_name, FileType::Symlink, 0o777) {
@@ -1108,6 +1111,7 @@ impl Filesystem for MemFs {
         _flags: i32,
         _kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         self.counters.creates.fetch_add(1, Ordering::SeqCst);
@@ -1170,6 +1174,7 @@ impl Filesystem for MemFs {
         _umask: u32,
         rdev: u32,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         // S_IFMT, S_IFIFO, S_IFCHR and S_IFREG, whose type differs between platforms

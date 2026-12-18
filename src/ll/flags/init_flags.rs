@@ -130,7 +130,10 @@ bitflags! {
         /// reserved, do not use
         #[cfg(not(target_os = "macos"))]
         const FUSE_INIT_RESERVED = 1 << 31;
-        /// add security context to create/mkdir/symlink/mknod
+        /// the requests that create an inode carry the security labels it is to have, as
+        /// [`SecurityContext`](crate::SecurityContext)s. Refused by
+        /// [`KernelConfig::add_capabilities`](crate::KernelConfig::add_capabilities) from a
+        /// kernel older than ABI 7.38, which sends them in a layout fuser does not read
         #[cfg(not(target_os = "macos"))]
         const FUSE_SECURITY_CTX = 1 << 32;
         /// filesystem supports per-inode DAX

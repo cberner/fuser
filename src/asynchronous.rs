@@ -125,6 +125,7 @@ use crate::ReplyWrite;
 use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
+use crate::SecurityContext;
 use crate::StatxAttr;
 use crate::StatxMask;
 use crate::TimeOrNow;
@@ -801,6 +802,28 @@ fn raw_lock_type(lock_type: LockType) -> i32 {
 }
 
 /// The permission bits of `mode`, without the type of file that a mode holds too
+/// The security contexts of a request that creates an inode, copied out of the request for
+/// the filesystem method that runs after its buffer is reused
+struct Labels(Vec<(OsString, Vec<u8>)>);
+
+impl Labels {
+    fn of(contexts: &[SecurityContext<'_>]) -> Self {
+        Self(
+            contexts
+                .iter()
+                .map(|context| (context.name.to_os_string(), context.value.to_vec()))
+                .collect(),
+        )
+    }
+
+    fn contexts(&self) -> Vec<SecurityContext<'_>> {
+        self.0
+            .iter()
+            .map(|(name, value)| SecurityContext { name, value })
+            .collect()
+    }
+}
+
 fn permissions(mode: u32) -> Mode {
     Mode::from_bits_truncate(mode as u16)
 }
@@ -1387,6 +1410,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         umask: u32,
         rdev: u32,
         owner: Owner,
+        security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let Some(kind) = file_type(mode) else {
@@ -1395,9 +1419,13 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         let (context, request) = self.interruptible(req);
         let name = name.to_os_string();
         let (mode, umask) = (permissions(mode), permissions(umask));
+        let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let mknod = inner.mknod(&context, parent, &name, kind, mode, umask, rdev, owner);
+            let contexts = labels.contexts();
+            let mknod = inner.mknod(
+                &context, parent, &name, kind, mode, umask, rdev, owner, &contexts,
+            );
             reply_entry(reply, request.run(mknod).await);
         });
     }
@@ -1410,14 +1438,17 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         mode: u32,
         umask: u32,
         owner: Owner,
+        security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let (context, request) = self.interruptible(req);
         let name = name.to_os_string();
         let (mode, umask) = (permissions(mode), permissions(umask));
+        let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let mkdir = inner.mkdir(&context, parent, &name, mode, umask, owner);
+            let contexts = labels.contexts();
+            let mkdir = inner.mkdir(&context, parent, &name, mode, umask, owner, &contexts);
             reply_entry(reply, request.run(mkdir).await);
         });
     }
@@ -1429,14 +1460,17 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         link_name: &OsStr,
         target: &Path,
         owner: Owner,
+        security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let (context, request) = self.interruptible(req);
         let link_name = link_name.to_os_string();
         let target = target.to_path_buf();
+        let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let symlink = inner.symlink(&context, parent, &link_name, &target, owner);
+            let contexts = labels.contexts();
+            let symlink = inner.symlink(&context, parent, &link_name, &target, owner, &contexts);
             reply_entry(reply, request.run(symlink).await);
         });
     }
@@ -1451,6 +1485,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         flags: i32,
         kill_suid_gid: bool,
         owner: Owner,
+        security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let (mut context, request) = self.interruptible(req);
@@ -1458,8 +1493,10 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         let name = name.to_os_string();
         let (mode, umask) = (permissions(mode), permissions(umask));
         let flags = OpenFlags(flags);
+        let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
+            let contexts = labels.contexts();
             let create = inner.create(
                 &context,
                 parent,
@@ -1469,6 +1506,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
                 flags,
                 kill_suid_gid,
                 owner,
+                &contexts,
             );
             reply_created(reply, request.run(create).await);
         });
@@ -1483,15 +1521,27 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         flags: i32,
         kill_suid_gid: bool,
         owner: Owner,
+        security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let (mut context, request) = self.interruptible(req);
         context.channel = Some(reply.channel().clone());
         let (mode, umask) = (permissions(mode), permissions(umask));
         let flags = OpenFlags(flags);
+        let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let tmpfile = inner.tmpfile(&context, parent, mode, umask, flags, kill_suid_gid, owner);
+            let contexts = labels.contexts();
+            let tmpfile = inner.tmpfile(
+                &context,
+                parent,
+                mode,
+                umask,
+                flags,
+                kill_suid_gid,
+                owner,
+                &contexts,
+            );
             reply_created(reply, request.run(tmpfile).await);
         });
     }
@@ -2402,8 +2452,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// `mode` is the permissions of the file. The kernel has taken the caller's `umask` out
     /// of it already, unless [`FUSE_DONT_MASK`](crate::InitFlags::FUSE_DONT_MASK) was
     /// negotiated. `owner` is who the file is to belong to, which is not always the caller:
-    /// see [`Owner`]. The entry answered counts as a [`lookup`](Self::lookup) of the inode,
-    /// to be given back by a [`forget`](Self::forget).
+    /// see [`Owner`]. `security_contexts` are the labels it is to have, as extended
+    /// attributes: see [`SecurityContext`]. The entry answered counts as a
+    /// [`lookup`](Self::lookup) of the inode, to be given back by a [`forget`](Self::forget).
     ///
     /// The default answers `ENOSYS`.
     fn mknod(
@@ -2416,6 +2467,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         umask: Mode,
         rdev: u32,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
     ) -> impl Future<Output = Result<EntryResponse>> + Send {
         async move {
             warn!(
@@ -2426,8 +2478,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         }
     }
 
-    /// Make a directory. `mode`, `umask` and `owner` are as for [`mknod`](Self::mknod), and
-    /// the entry answered counts as its does.
+    /// Make a directory. `mode`, `umask`, `owner` and `security_contexts` are as for
+    /// [`mknod`](Self::mknod), and the entry answered counts as its does.
     ///
     /// The default answers `ENOSYS`.
     fn mkdir(
@@ -2438,6 +2490,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         mode: Mode,
         umask: Mode,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
     ) -> impl Future<Output = Result<EntryResponse>> + Send {
         async move {
             warn!(
@@ -2449,8 +2502,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     }
 
     /// Make a symbolic link named `link_name` that leads to `target`, which is kept as it
-    /// is given and need not exist. `owner` is as for [`mknod`](Self::mknod), and the entry
-    /// answered counts as its does.
+    /// is given and need not exist. `owner` and `security_contexts` are as for
+    /// [`mknod`](Self::mknod), and the entry answered counts as its does.
     ///
     /// The default answers `EPERM`, which is what `symlink(2)` fails with on a filesystem
     /// that has no symbolic links.
@@ -2461,6 +2514,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         link_name: &OsStr,
         target: &Path,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
     ) -> impl Future<Output = Result<EntryResponse>> + Send {
         async move {
             warn!(
@@ -2476,8 +2530,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// released by a [`release`](Self::release) in time.
     ///
     /// `flags` are those of the `open(2)` that led here, and `kill_suid_gid` is as
-    /// [`Filesystem::create`] describes. `mode`, `umask` and `owner` are as for
-    /// [`mknod`](Self::mknod).
+    /// [`Filesystem::create`] describes. `mode`, `umask`, `owner` and `security_contexts` are
+    /// as for [`mknod`](Self::mknod).
     ///
     /// The default answers `ENOSYS`, after which the kernel makes each file with
     /// [`mknod`](Self::mknod) and then opens it with [`open`](Self::open), without asking
@@ -2492,6 +2546,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         flags: OpenFlags,
         kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
     ) -> impl Future<Output = Result<(EntryResponse, OpenResponse)>> + Send {
         async move {
             warn!(
@@ -2524,6 +2579,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         flags: OpenFlags,
         kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
     ) -> impl Future<Output = Result<(EntryResponse, OpenResponse)>> + Send {
         async move {
             warn!(
@@ -3599,6 +3655,7 @@ mod tests {
             _: OpenFlags,
             _: bool,
             _: Owner,
+            _: &[SecurityContext<'_>],
         ) -> Result<(EntryResponse, OpenResponse)> {
             let entry = EntryResponse::new(ATTR_TTL, ENTRY_TTL, ANSWER, Generation(5));
             Ok((entry, self.opened(context)))
@@ -3613,6 +3670,7 @@ mod tests {
             _: OpenFlags,
             _: bool,
             _: Owner,
+            _: &[SecurityContext<'_>],
         ) -> Result<(EntryResponse, OpenResponse)> {
             let entry = EntryResponse::new(ATTR_TTL, ENTRY_TTL, ANSWER, Generation(5));
             Ok((entry, self.opened(context)))
@@ -3839,6 +3897,7 @@ mod tests {
             flags: OpenFlags,
             kill_suid_gid: bool,
             owner: Owner,
+            _: &[SecurityContext<'_>],
         ) -> Result<(EntryResponse, OpenResponse)> {
             let tmpfile = Extended::TmpFile(parent, mode, umask, flags, kill_suid_gid, owner);
             self.asked(parent, tmpfile)?;
@@ -3891,6 +3950,7 @@ mod tests {
             umask: Mode,
             rdev: u32,
             owner: Owner,
+            _: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let name_made = name.to_os_string();
             let node = Made::Node(parent, name_made, kind, mode, umask, rdev, owner);
@@ -3905,6 +3965,7 @@ mod tests {
             mode: Mode,
             umask: Mode,
             owner: Owner,
+            _: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let dir = Made::Dir(parent, name.to_os_string(), mode, umask, owner);
             self.made(name, dir)
@@ -3917,6 +3978,7 @@ mod tests {
             link_name: &OsStr,
             target: &Path,
             owner: Owner,
+            _: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let link = Made::Link(
                 parent,
@@ -3937,6 +3999,7 @@ mod tests {
             flags: OpenFlags,
             kill_suid_gid: bool,
             owner: Owner,
+            _: &[SecurityContext<'_>],
         ) -> Result<(EntryResponse, OpenResponse)> {
             let name_made = name.to_os_string();
             let file = Made::File(parent, name_made, mode, umask, flags, kill_suid_gid, owner);
@@ -5446,6 +5509,54 @@ mod tests {
         assert_eq!(reply(&mut kernel), (libc::EEXIST, vec![]));
         let create = raw_request(fuse_opcode::FUSE_CREATE, parent.0, &[0, 0, taken]);
         dispatch(&se, create);
+        assert_eq!(reply(&mut kernel), (libc::EEXIST, vec![]));
+    }
+
+    /// Sends on the labels of each directory it is asked to make
+    struct Labeller(mpsc::Sender<Vec<(OsString, Vec<u8>)>>);
+
+    impl AsyncFilesystem for Labeller {
+        async fn mkdir(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: &OsStr,
+            _: Mode,
+            _: Mode,
+            _: Owner,
+            security_contexts: &[SecurityContext<'_>],
+        ) -> Result<EntryResponse> {
+            let labels = security_contexts
+                .iter()
+                .map(|context| (context.name.to_os_string(), context.value.to_vec()))
+                .collect();
+            self.0.send(labels).unwrap();
+            Err(Errno::EEXIST)
+        }
+    }
+
+    /// The labels of a new inode reach the filesystem, which runs after the buffer of the
+    /// request they came in is reused
+    #[test]
+    fn security_contexts_reach_the_filesystem() {
+        let (sender, labelled) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Labeller(sender));
+        // fuse_mkdir_in and the name, then a security context extension: its header, which
+        // counts one, a fuse_secctx with the length of the value, the name and the value
+        let mkdir_in = [
+            pair(0o040_755, 0o022),
+            u64::from_ne_bytes(*NEW),
+            pair(40, 1),
+            pair(7, 0),
+            u64::from_ne_bytes(*b"security"),
+            u64::from_ne_bytes(*b".test\0ab"),
+            u64::from_ne_bytes(*b"cdefg\0\0\0"),
+        ];
+        let mut mkdir = raw_request(fuse_opcode::FUSE_MKDIR, 7, &mkdir_in);
+        mkdir.0[36..38].copy_from_slice(&5u16.to_ne_bytes()); // total_extlen
+        dispatch(&se, mkdir);
+        let labels = labelled.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(labels, [("security.test".into(), b"abcdefg".to_vec())]);
         assert_eq!(reply(&mut kernel), (libc::EEXIST, vec![]));
     }
 
