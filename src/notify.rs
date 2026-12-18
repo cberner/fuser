@@ -12,6 +12,7 @@ use crate::ll::fuse_abi::FUSE_EXPIRE_ONLY;
 use crate::ll::fuse_abi::FUSE_KERNEL_MINOR_VERSION;
 use crate::ll::fuse_abi::FUSE_KERNEL_VERSION;
 use crate::ll::fuse_abi::FUSE_NOTIFY_INC_EPOCH_VERSION;
+use crate::ll::fuse_abi::FUSE_NOTIFY_PRUNE_VERSION;
 use crate::ll::fuse_abi::fuse_notify_code as notify_code;
 use crate::ll::notify::Notification;
 
@@ -169,6 +170,31 @@ impl Notifier {
         self.send(notify_code::FUSE_NOTIFY_INC_EPOCH, &notif)
     }
 
+    /// Ask the kernel to drop the given inodes from its cache, where nothing uses them, so that
+    /// the filesystem can free what it keeps for them.
+    ///
+    /// The kernel drops the cached names of each of these inodes that it holds, and with the
+    /// last of them the inode, which it then [forgets](crate::Filesystem::forget). An inode in
+    /// use, such as by an open file, a working directory or a cached name beneath it, is left
+    /// as it is, and so are ids the kernel does not hold. Neither is an error.
+    ///
+    /// # Errors
+    /// Returns `ENOTSUP` if the connection settled on an ABI older than 7.45, which has no case
+    /// for this notification, for the reasons given at [`inc_epoch()`](Self::inc_epoch).
+    /// Returns an error if the notification data is too large.
+    /// Returns an error if the kernel rejects the notification.
+    pub fn prune(&self, inos: &[INodeNo]) -> io::Result<()> {
+        // None before init has run, which is also a connection nothing can be sent on yet
+        if self
+            .negotiated_abi()
+            .is_none_or(|v| v < FUSE_NOTIFY_PRUNE_VERSION)
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
+        let notif = Notification::new_prune(inos).map_err(Self::too_big_err)?;
+        self.send(notify_code::FUSE_NOTIFY_PRUNE, &notif)
+    }
+
     /// What the connection actually speaks: the lower of what the kernel offered during init
     /// and what this crate replied with.
     ///
@@ -313,6 +339,22 @@ mod test {
                 .inc_epoch()
                 .is_ok();
             assert_eq!(sent, this_crate_reaches_it, "{abi:?}");
+        }
+    }
+
+    /// Pruning keys on the ABI version too, 7.45, which this crate reaches everywhere but on
+    /// macOS
+    #[test]
+    fn prune_sent_only_from_its_abi_version() {
+        for abi in [None, Some(Version(7, 44)), Some(Version(7, 6))] {
+            let err = notifier_with_abi(InitFlags::all(), abi)
+                .prune(&[INodeNo(2)])
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENOTSUP), "{abi:?}");
+        }
+        for abi in [Version(7, 45), Version(7, 99)] {
+            let sent = notifier_with_abi(InitFlags::empty(), Some(abi)).prune(&[INodeNo(2)]);
+            assert_eq!(sent.is_ok(), cfg!(not(target_os = "macos")), "{abi:?}");
         }
     }
 

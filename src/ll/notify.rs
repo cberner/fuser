@@ -121,6 +121,21 @@ impl<'a> Notification<'a> {
         Self::Bare(NotificationBuf::new())
     }
 
+    /// The node ids follow the struct, so the whole notification is built in one buffer
+    pub(crate) fn new_prune(inos: &[INodeNo]) -> Result<Self, TryFromIntError> {
+        let r = abi::fuse_notify_prune_out {
+            count: inos.len().try_into()?,
+            padding: 0,
+            spare: 0,
+        };
+        let mut buf = NotificationBuf::from_slice(r.as_bytes());
+        buf.reserve(size_of_val(inos));
+        for ino in inos {
+            buf.extend_from_slice(&ino.0.to_ne_bytes());
+        }
+        Ok(Self::Bare(buf))
+    }
+
     pub(crate) fn new_poll(kh: PollHandle) -> Self {
         let r = abi::fuse_notify_poll_wakeup_out { kh: kh.0 };
         Self::from_struct(&r)
@@ -243,6 +258,22 @@ mod test {
         let expected = vec![
             0x10, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
+        ];
+        assert_eq!(n, expected);
+    }
+
+    /// `fuse_notify_prune_out` with the count, then each node id
+    #[test]
+    fn prune() {
+        let n = Notification::new_prune(&[INodeNo(0x42), INodeNo(0x1234)])
+            .unwrap()
+            .with_iovec(abi::fuse_notify_code::FUSE_NOTIFY_PRUNE, ioslice_to_vec)
+            .unwrap();
+        let expected = vec![
+            0x30, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x12,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
         assert_eq!(n, expected);
     }

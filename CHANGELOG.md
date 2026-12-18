@@ -1,5 +1,12 @@
 # FUSE for Rust - Changelog
 
+## Unreleased
+
+New features:
+* Add `Notifier::prune()`, which asks the kernel to drop inodes that nothing uses from its cache,
+  so that it forgets them and the filesystem can free what it keeps for them. It needs ABI 7.45,
+  which fuser now declares
+
 ## 0.21.0 - 2026-12-18
 
 ## Async API
