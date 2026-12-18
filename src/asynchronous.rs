@@ -398,7 +398,6 @@ impl DirEntPlusListBuilder {
         entry: &EntryResponse,
     ) -> std::result::Result<(), ListFull> {
         let full = self.entries.push(&reply::DirEntryPlus::new(
-            entry.attr.ino,
             entry.generation,
             reply::DirEntOffset(offset),
             name.as_ref(),
@@ -407,6 +406,33 @@ impl DirEntPlusListBuilder {
             entry.attr_ttl,
         ));
         if full { Err(ListFull) } else { Ok(()) }
+    }
+
+    /// Adds an entry without the attributes of its file, as [`DirEntListBuilder::add`]
+    /// does.
+    ///
+    /// The kernel lists the entry but does not look it up: it caches nothing about the
+    /// inode, and the entry does not count as a lookup. A later `stat(2)` or `open(2)` of it
+    /// calls [`lookup`](AsyncFilesystem::lookup). This suits an entry whose attributes are
+    /// not at hand.
+    ///
+    /// `ino` is the inode number that programs listing the directory see. Some of them,
+    /// such as Go's `os.ReadDir`, skip an entry whose number is 0.
+    ///
+    /// Returns `Err(ListFull)` if the entry did not fit in the reply, as `add()` does.
+    pub fn add_without_attr<T: AsRef<OsStr>>(
+        &mut self,
+        offset: u64,
+        name: T,
+        ino: INodeNo,
+        kind: FileType,
+    ) -> std::result::Result<(), ListFull> {
+        let entry = reply::DirEntry::new(ino, reply::DirEntOffset(offset), kind, name.as_ref());
+        if self.entries.push_without_attr(&entry) {
+            Err(ListFull)
+        } else {
+            Ok(())
+        }
     }
 
     /// Bytes still available for entries in this reply.
@@ -3042,6 +3068,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Some entries do not count:
     ///
     /// * The entries named `.` and `..` never count.
+    /// * An entry added with [`DirEntPlusListBuilder::add_without_attr`] does not count.
     /// * An entry that did not fit, for which `add()` returned `ListFull`, does not count.
     /// * No entry counts if this method returns an error. The method then returns no list,
     ///   so the kernel receives none of the entries, not even those that `add()` accepted.
@@ -6767,6 +6794,45 @@ mod tests {
         let end = answer(readdirplus_request(directory, 4, 4096));
         assert_eq!(asked(), (directory, FILE_HANDLE, 4, vec![]));
         assert_eq!(end, (0, vec![]));
+    }
+
+    /// Lists one regular file, inode 42, without its attributes
+    struct Unattributed;
+
+    impl AsyncFilesystem for Unattributed {
+        async fn readdirplus(
+            &self,
+            _: &RequestContext,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            mut builder: DirEntPlusListBuilder,
+        ) -> Result<DirEntPlusList> {
+            if offset == 0 {
+                let file = FileType::RegularFile;
+                builder
+                    .add_without_attr(1, "file", INodeNo(42), file)
+                    .unwrap();
+            }
+            Ok(builder.build())
+        }
+    }
+
+    /// An entry without attributes reaches the kernel with a node id of 0, so that it is
+    /// listed and not looked up, and with its inode number where the listing shows it
+    #[test]
+    fn a_readdirplus_entry_can_go_without_attributes() {
+        let (se, mut kernel) = event_loop(Unattributed);
+        dispatch(&se, readdirplus_request(INodeNo(5), 0, 4096));
+        let (error, entries) = reply(&mut kernel);
+        let unlooked = PlusEntry {
+            name: "file".to_string(),
+            offset: 1,
+            listed_as: (INodeNo(42), libc::DT_REG.into()),
+            entry: (INodeNo(0), Generation(0), Duration::ZERO, Duration::ZERO),
+            size: 0,
+        };
+        assert_eq!((error, plus_entries(&entries)), (0, vec![unlooked]));
     }
 
     /// An entry that does not fit is refused by the builder, and is not sent

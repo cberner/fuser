@@ -7,6 +7,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use smallvec::SmallVec;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
@@ -514,6 +515,16 @@ impl<T: AsRef<Path>> DirEntry<T> {
             name,
         }
     }
+
+    /// The `fuse_dirent` that comes before `name` in a reply
+    fn header(&self, name: &[u8]) -> abi::fuse_dirent {
+        abi::fuse_dirent {
+            ino: self.ino.into(),
+            off: self.offset.0,
+            namelen: name.len().try_into().expect("Name too long"),
+            typ: mode_from_kind_and_perm(self.kind, 0) >> 12,
+        }
+    }
 }
 
 /// Data buffer used to respond to [`Readdir`] requests.
@@ -539,20 +550,12 @@ impl DirEntList {
     #[must_use]
     pub(crate) fn push<T: AsRef<Path>>(&mut self, ent: &DirEntry<T>) -> bool {
         let name = ent.name.as_ref().as_os_str().as_bytes();
-        let header = abi::fuse_dirent {
-            ino: ent.ino.into(),
-            off: ent.offset.0,
-            namelen: name.len().try_into().expect("Name too long"),
-            typ: mode_from_kind_and_perm(ent.kind, 0) >> 12,
-        };
-        self.0.push([header.as_bytes(), name])
+        self.0.push([ent.header(name).as_bytes(), name])
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct DirEntryPlus<T: AsRef<Path>> {
-    #[allow(unused)] // We use `attr.ino` instead
-    ino: INodeNo,
     generation: Generation,
     offset: DirEntOffset,
     name: T,
@@ -563,7 +566,6 @@ pub(crate) struct DirEntryPlus<T: AsRef<Path>> {
 
 impl<T: AsRef<Path>> DirEntryPlus<T> {
     pub(crate) fn new(
-        ino: INodeNo,
         generation: Generation,
         offset: DirEntOffset,
         name: T,
@@ -572,7 +574,6 @@ impl<T: AsRef<Path>> DirEntryPlus<T> {
         attr_valid: Duration,
     ) -> Self {
         Self {
-            ino,
             generation,
             offset,
             name,
@@ -622,6 +623,19 @@ impl DirEntPlusList {
                 namelen: name.len().try_into().expect("Name too long"),
                 typ: x.attr.attr.mode >> 12,
             },
+        };
+        self.0.push([header.as_bytes(), name])
+    }
+
+    /// Add an entry as a readdir would, without attributes. Its node id of 0 tells the kernel
+    /// to list it without linking an inode to it, so it is not a lookup. Returns true if the
+    /// buffer is full
+    #[must_use]
+    pub(crate) fn push_without_attr<T: AsRef<Path>>(&mut self, ent: &DirEntry<T>) -> bool {
+        let name = ent.name.as_ref().as_os_str().as_bytes();
+        let header = abi::fuse_direntplus {
+            entry_out: abi::fuse_entry_out::new_zeroed(),
+            dirent: ent.header(name),
         };
         self.0.push([header.as_bytes(), name])
     }
@@ -988,6 +1002,73 @@ mod test {
         assert_eq!(
             r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
             expected
+        );
+    }
+
+    /// An entry without attributes has a node id of 0, which the kernel takes as nothing to
+    /// look up, and keeps in its dirent the inode number that a program listing the
+    /// directory sees. An entry with attributes leads to their inode in both
+    #[test]
+    fn reply_directory_plus_without_attr() {
+        let attr = crate::FileAttr {
+            ino: INodeNo(0x11),
+            size: 0,
+            blocks: 0,
+            atime: UNIX_EPOCH,
+            mtime: UNIX_EPOCH,
+            ctime: UNIX_EPOCH,
+            crtime: UNIX_EPOCH,
+            kind: FileType::RegularFile,
+            perm: 0o644,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            flags: 0,
+            blksize: 512,
+        };
+        let mut buf = DirEntPlusList::new(4096);
+        let ttl = Duration::ZERO;
+        let with_attr = DirEntryPlus::new(
+            Generation(0xaa),
+            DirEntOffset(1),
+            "hello",
+            ttl,
+            (&attr).into(),
+            ttl,
+        );
+        assert!(!buf.push(&with_attr));
+        let ino = INodeNo(0xccdd);
+        let without_attr = DirEntry::new(ino, DirEntOffset(2), FileType::Directory, "world.rs");
+        assert!(!buf.push_without_attr(&without_attr));
+        let r: ResponseData = buf.into();
+        let sent = r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec);
+
+        // A fuse_dirent: the inode number, the offset, the length of the name and the type
+        let word = |at: usize| u64::from_ne_bytes(sent[at..at + 8].try_into().unwrap());
+        let half = |at: usize| u32::from_ne_bytes(sent[at..at + 4].try_into().unwrap());
+        let dirent = |at: usize| (word(at), word(at + 8), half(at + 16), half(at + 20));
+        let entry_out = size_of::<abi::fuse_entry_out>();
+
+        // After the fuse_out_header, the entry with attributes, whose fuse_entry_out starts
+        // with its node id
+        let first = size_of::<abi::fuse_out_header>();
+        assert_eq!(word(first), 0x11);
+        assert_eq!(dirent(first + entry_out), (0x11, 1, 5, libc::DT_REG.into()));
+
+        let second = first + (entry_out + size_of::<abi::fuse_dirent>() + 5).next_multiple_of(8);
+        assert!(
+            sent[second..second + entry_out]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert_eq!(
+            dirent(second + entry_out),
+            (0xccdd, 2, 8, libc::DT_DIR.into())
+        );
+        assert_eq!(
+            &sent[second + entry_out + size_of::<abi::fuse_dirent>()..],
+            b"world.rs"
         );
     }
 

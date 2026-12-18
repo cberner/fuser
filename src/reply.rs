@@ -913,19 +913,23 @@ impl ReplyDirectoryPlus {
         self.buf.remaining_capacity()
     }
 
-    /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
+    /// Add an entry to the directory reply buffer, with the attributes of the inode it leads
+    /// to, `attr.ino`. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
+    ///
+    /// The entry counts as a lookup of `attr.ino`, as if `lookup()` had answered with it,
+    /// unless it is named `.` or `..` or did not fit. An entry whose attributes are not at
+    /// hand can be added with [`add_without_attr()`](Self::add_without_attr) instead.
     pub fn add<T: AsRef<OsStr>>(
         &mut self,
-        ino: INodeNo,
         offset: u64,
         name: T,
         ttl: &Duration,
         attr: &FileAttr,
         generation: Generation,
     ) -> bool {
-        self.add_with_ttls(ino, offset, name, ttl, ttl, attr, generation)
+        self.add_with_ttls(offset, name, ttl, ttl, attr, generation)
     }
 
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
@@ -939,10 +943,8 @@ impl ReplyDirectoryPlus {
     /// * `entry_ttl` - Time-to-live for the directory entry (name-to-inode mapping).
     ///   Controls how long the kernel will cache the existence of this
     ///   path without issuing a new `LOOKUP` request.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_with_ttls<T: AsRef<OsStr>>(
         &mut self,
-        ino: INodeNo,
         offset: u64,
         name: T,
         attr_ttl: &Duration,
@@ -952,7 +954,6 @@ impl ReplyDirectoryPlus {
     ) -> bool {
         let name = name.as_ref();
         self.buf.push(&DirEntryPlus::new(
-            ino,
             generation,
             DirEntOffset(offset),
             name,
@@ -960,6 +961,25 @@ impl ReplyDirectoryPlus {
             attr.into(),
             *attr_ttl,
         ))
+    }
+
+    /// Add an entry without the attributes of its inode, as [`ReplyDirectory::add`] would.
+    /// Returns true if the buffer is full.
+    ///
+    /// The kernel lists the entry but does not look it up: it caches nothing about the
+    /// inode, and the entry does not count as a lookup. A later `stat()` or `open()` of it
+    /// calls `lookup()`. `ino` is the inode number that programs listing the directory see,
+    /// and some of them, such as Go's `os.ReadDir`, skip an entry whose number is 0.
+    pub fn add_without_attr<T: AsRef<OsStr>>(
+        &mut self,
+        ino: INodeNo,
+        offset: u64,
+        kind: FileType,
+        name: T,
+    ) -> bool {
+        let name = name.as_ref();
+        self.buf
+            .push_without_attr(&DirEntry::new(ino, DirEntOffset(offset), kind, name))
     }
 
     /// Reply to a request with the filled directory buffer
@@ -1489,7 +1509,6 @@ mod test {
         let attr_ttl = Duration::new(1, 2);
         let entry_ttl = Duration::new(3600, 4);
         assert!(!reply.add_with_ttls(
-            INodeNo(0x11),
             1,
             "hello",
             &attr_ttl,
@@ -1611,14 +1630,7 @@ mod test {
             flags: 0,
             blksize: 512,
         };
-        assert!(!reply.add(
-            INodeNo(1),
-            1,
-            "hello",
-            &Duration::ZERO,
-            &attr,
-            ll::Generation(0)
-        ));
+        assert!(!reply.add(1, "hello", &Duration::ZERO, &attr, ll::Generation(0)));
         // An entry here carries a full set of attributes, so it costs far more than a
         // plain readdir entry
         assert!(reply.remaining_capacity() < 4096 - 100);

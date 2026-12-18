@@ -12,6 +12,8 @@ Breaking changes:
 * `Owner` has a new field, `supplementary_gid`
 * `mknod()`, `mkdir()`, `symlink()`, `create()` and `tmpfile()` take a `security_contexts`
   argument, in `Filesystem` and in `AsyncFilesystem`
+* `ReplyDirectoryPlus::add()` and `add_with_ttls()` no longer take an `ino` argument, which was
+  ignored: the entry leads to `attr.ino`
 
 New features:
 * A single `copy_file_range(2)` can copy 4 GiB or more, on kernels with ABI 7.45 or later. Each
@@ -35,6 +37,10 @@ New features:
   With it, the requests that create an inode carry the labels that a security module such as
   SELinux gives the inode, as `SecurityContext`s for the filesystem to store as extended
   attributes
+* Add `ReplyDirectoryPlus::add_without_attr()` and `DirEntPlusListBuilder::add_without_attr()`,
+  which add an entry to a readdirplus reply without the attributes of its inode, as readdir would.
+  The kernel lists it without looking it up, so it does not count as a lookup, and it keeps its
+  inode number, which programs such as Go's `os.ReadDir` need to be other than 0
 
 ## 0.21.0 - 2026-12-18
 
