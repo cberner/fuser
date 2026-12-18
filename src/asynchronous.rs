@@ -34,20 +34,21 @@
 //! }
 //!
 //! fn main() -> std::io::Result<()> {
-//!     fuser::mount(AsyncAdapter::new(Empty), "/mnt/empty", &Config::default())
+//!     let adapter = AsyncAdapter::on_session_threads(Empty);
+//!     fuser::mount(adapter, "/mnt/empty", &Config::default())
 //! }
 //! ```
 //!
 //! `examples/async_hello.rs` in the repository is a filesystem with one file in it.
 //!
-//! # The `tokio` feature
+//! # How the methods run
 //!
-//! How the adapter runs the methods depends on the `tokio` feature of fuser.
+//! [`AsyncAdapter::on_session_threads`] runs each method on the session thread that read its
+//! request.
 //!
-//! With the feature, each method runs as a task of a tokio runtime.
-//!
-//! Without the feature, fuser does not depend on tokio, and each method runs on the session
-//! thread that read its request.
+//! With the `tokio` feature of fuser, `AsyncAdapter::with_own_runtime()` and
+//! `AsyncAdapter::with_runtime()` run each method as a task of a tokio runtime instead.
+//! Without the feature, fuser does not depend on tokio.
 //!
 //! [`AsyncAdapter`] says what else differs between the two.
 
@@ -879,10 +880,9 @@ fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
     }
 }
 
-/// What runs the methods of a filesystem when fuser is built with its `tokio` feature: each
-/// one as a task of a tokio runtime
+/// Runs each method of a filesystem as a task of a tokio runtime
 #[cfg(feature = "tokio")]
-mod executor {
+mod tokio_executor {
     use std::io;
     use std::panic::resume_unwind;
     use std::sync::Arc;
@@ -892,10 +892,8 @@ mod executor {
     use tokio::runtime::Runtime;
     use tokio::sync::RwLock;
 
-    use crate::Errno;
-
     #[derive(Debug)]
-    pub(super) struct Executor {
+    pub(super) struct TokioExecutor {
         /// The runtime that the methods run on
         runtime: Handle,
         /// The runtime that `new()` started, which is shut down with the executor. `None`
@@ -906,12 +904,7 @@ mod executor {
         running: Arc<RwLock<()>>,
     }
 
-    impl Executor {
-        /// What an interrupt is answered when no handler has recorded its request. The
-        /// handler of a request returns once it has recorded the request and started its
-        /// task. The session passes the interrupt on again then, when it finds the request
-        pub(super) const UNRECORDED: Result<(), Errno> = Ok(());
-
+    impl TokioExecutor {
         /// On a multi-thread runtime of its own, with every driver that tokio is built with
         /// enabled
         pub(super) fn new() -> Self {
@@ -974,7 +967,7 @@ mod executor {
         }
     }
 
-    impl Drop for Executor {
+    impl Drop for TokioExecutor {
         fn drop(&mut self) {
             let Some(runtime) = self.owned_runtime.take() else {
                 return;
@@ -989,11 +982,9 @@ mod executor {
     }
 }
 
-/// What runs the methods of a filesystem when fuser is built without its `tokio` feature:
-/// the thread that asks for each one, which waits for it
-#[cfg(not(feature = "tokio"))]
-mod executor {
-    use std::io;
+/// Runs a future on the thread that asks for it, which waits for it: how a method runs on
+/// the session threads
+mod session_thread {
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -1004,37 +995,6 @@ mod executor {
     use std::task::Waker;
     use std::thread;
     use std::thread::Thread;
-
-    use crate::Errno;
-
-    #[derive(Debug)]
-    pub(super) struct Executor;
-
-    impl Executor {
-        /// What an interrupt is answered when no handler has recorded its request: that the
-        /// session is to pass it on again a little later. A handler returns only once its
-        /// method has, so that the session's own pass after the handler would come too late
-        pub(super) const UNRECORDED: Result<(), Errno> = Err(Errno::EAGAIN);
-
-        pub(super) fn new() -> Self {
-            Self
-        }
-
-        /// Runs `method` on this thread, and returns once it has completed
-        pub(super) fn spawn(&self, method: impl Future<Output = ()>) {
-            run(method);
-        }
-
-        /// Runs `future` on this thread and waits for it, which never fails
-        pub(super) fn block_on<O>(&self, future: impl Future<Output = O>) -> io::Result<O> {
-            Ok(run(future))
-        }
-
-        /// Runs `last`, as every method that `spawn` ran has completed, and waits for it
-        pub(super) fn finish(&self, last: impl Future<Output = ()>) -> io::Result<()> {
-            self.block_on(last)
-        }
-    }
 
     /// Wakes the thread that runs a future
     struct Sleeper {
@@ -1076,15 +1036,73 @@ mod executor {
     }
 }
 
-use executor::Executor;
+#[cfg(feature = "tokio")]
+use tokio_executor::TokioExecutor;
+
+/// What runs the methods of a filesystem, as its adapter was created to
+#[derive(Debug)]
+enum Executor {
+    /// Each method on the session thread that read its request, which waits for it
+    SessionThread,
+    /// Each method as a task of a tokio runtime
+    #[cfg(feature = "tokio")]
+    Tokio(TokioExecutor),
+}
+
+impl Executor {
+    /// What an interrupt is answered when no handler has recorded its request
+    fn unrecorded(&self) -> Result<()> {
+        match self {
+            // That the session is to pass it on again a little later. A handler returns only
+            // once its method has, so that the session's own pass after the handler would
+            // come too late
+            Self::SessionThread => Err(Errno::EAGAIN),
+            // The handler of a request returns once it has recorded the request and started
+            // its task. The session passes the interrupt on again then, when it finds the
+            // request
+            #[cfg(feature = "tokio")]
+            Self::Tokio(_) => Ok(()),
+        }
+    }
+
+    /// Runs `method`, and on the session thread returns once it has completed
+    fn spawn(&self, method: impl Future<Output = ()> + Send + 'static) {
+        match self {
+            Self::SessionThread => session_thread::run(method),
+            #[cfg(feature = "tokio")]
+            Self::Tokio(tokio) => tokio.spawn(method),
+        }
+    }
+
+    /// Runs `future` and waits for it
+    fn block_on<O: Send>(&self, future: impl Future<Output = O> + Send) -> io::Result<O> {
+        match self {
+            Self::SessionThread => Ok(session_thread::run(future)),
+            #[cfg(feature = "tokio")]
+            Self::Tokio(tokio) => tokio.block_on(future),
+        }
+    }
+
+    /// Runs `last` once every method that `spawn` started has completed, and waits for it
+    fn finish(&self, last: impl Future<Output = ()> + Send) -> io::Result<()> {
+        match self {
+            // As each `spawn` returned once its method had
+            Self::SessionThread => self.block_on(last),
+            #[cfg(feature = "tokio")]
+            Self::Tokio(tokio) => tokio.finish(last),
+        }
+    }
+}
 
 /// Serves an [`AsyncFilesystem`] as a [`Filesystem`], which is what a session is given.
 ///
-/// How it runs the methods of the filesystem depends on whether fuser is built with its
-/// `tokio` feature. Like any Cargo feature, that one is on for the whole build once any
-/// crate of the build turns it on.
+/// How it runs the methods of the filesystem is chosen by the function that creates it:
+/// [`on_session_threads()`](Self::on_session_threads) runs them on the session threads, and
+/// `with_own_runtime()` and `with_runtime()` on a tokio runtime. The last two only exist with
+/// the `tokio` feature of fuser. The feature changes nothing else, so an adapter runs its
+/// methods the same way whichever crates of a build turn it on.
 ///
-/// # Without the `tokio` feature
+/// # On the session threads
 ///
 /// Each method runs on the session thread that read its request. That thread sleeps while
 /// the method waits, and reads its next request once the method has returned.
@@ -1092,6 +1110,11 @@ use executor::Executor;
 /// A session has one thread unless [`Config::n_threads`](crate::Config::n_threads) asks
 /// for more, so by default the requests are handled one at a time. With more threads, as
 /// many requests are handled at once as there are threads.
+///
+/// A method that waits for another request to be handled, as a wait for a lock waits for
+/// the request that releases it, holds its thread meanwhile. Once every session thread
+/// waits, no request is read, not even the one waited for, and the filesystem hangs for
+/// good: its session does not end even when it is unmounted by force.
 ///
 /// A request is [interrupted](AsyncFilesystem#interrupted-requests) only if another session
 /// thread is free to read the interrupt. With one thread, no request is interrupted.
@@ -1104,19 +1127,19 @@ use executor::Executor;
 /// a timer or a socket of tokio, does not work in a method, unless the filesystem starts
 /// that runtime itself and spawns the future on it.
 ///
-/// # With the `tokio` feature
+/// # On a tokio runtime
 ///
 /// Each method runs as a task of a tokio runtime. A method that waits holds up no other
 /// request, however many threads the session has. When the session ends, the methods that
 /// still run are interrupted, and waited for: see [`AsyncFilesystem::destroy`].
 ///
-/// [`new()`](Self::new) starts a runtime for the filesystem alone. Use it in a program that
+/// `with_own_runtime()` starts a runtime for the filesystem alone. Use it in a program that
 /// has no other async code.
 ///
-/// `with_runtime()`, which only exists with the feature, runs the filesystem on a runtime
-/// that the program already has. Use it in a program that runs tokio anyway. The methods of
-/// the filesystem then run on the same runtime as the rest of the program, and can use the
-/// connections, the tasks and the timers that belong to it.
+/// `with_runtime()` runs the filesystem on a runtime that the program already has. Use it in
+/// a program that runs tokio anyway. The methods of the filesystem then run on the same
+/// runtime as the rest of the program, and can use the connections, the tasks and the
+/// timers that belong to it.
 #[derive(Debug)]
 pub struct AsyncAdapter<T: AsyncFilesystem> {
     inner: Arc<T>,
@@ -1127,22 +1150,28 @@ pub struct AsyncAdapter<T: AsyncFilesystem> {
 }
 
 impl<T: AsyncFilesystem> AsyncAdapter<T> {
-    /// Serves `inner`, whose methods run as the `tokio` feature of fuser decides: see
+    /// Serves `inner`, whose methods run on the session threads, with no async runtime: see
     /// [`AsyncAdapter`].
+    pub fn on_session_threads(inner: T) -> Self {
+        Self::on(inner, Executor::SessionThread)
+    }
+
+    /// Serves `inner`, whose methods run as tasks of a runtime of the adapter's own: a
+    /// multi-thread tokio runtime, with every driver that tokio is built with enabled, as by
+    /// `Builder::enable_all`. The runtime is shut down when the adapter is dropped.
     ///
-    /// With the feature, they run on a runtime of the adapter's own: a multi-thread runtime,
-    /// with every driver that tokio is built with enabled, as by `Builder::enable_all`. The
-    /// runtime is shut down when the adapter is dropped.
+    /// Only with the `tokio` feature of fuser.
     ///
     /// # Panics
     ///
-    /// With the feature, if the runtime cannot be started.
-    pub fn new(inner: T) -> Self {
-        Self::on(inner, Executor::new())
+    /// If the runtime cannot be started.
+    #[cfg(feature = "tokio")]
+    pub fn with_own_runtime(inner: T) -> Self {
+        Self::on(inner, Executor::Tokio(TokioExecutor::new()))
     }
 
-    /// Runs `inner` on `runtime`, a runtime of the caller's. In async code,
-    /// `Handle::current()` is the runtime that the code is running on.
+    /// Serves `inner`, whose methods run as tasks of `runtime`, a runtime of the caller's. In
+    /// async code, `Handle::current()` is the runtime that the code is running on.
     ///
     /// Only with the `tokio` feature of fuser.
     ///
@@ -1161,7 +1190,7 @@ impl<T: AsyncFilesystem> AsyncAdapter<T> {
     /// runtime, what they wait for would never run.
     #[cfg(feature = "tokio")]
     pub fn with_runtime(inner: T, runtime: Handle) -> Self {
-        Self::on(inner, Executor::on(runtime))
+        Self::on(inner, Executor::Tokio(TokioExecutor::on(runtime)))
     }
 
     fn on(inner: T, executor: Executor) -> Self {
@@ -1200,9 +1229,9 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
     fn destroy(&self) {
         // The filesystem is unmounted, so that no process waits for the requests that still
         // run: they are interrupted, which ends what of their methods is interruptible. No
-        // request is passed on once this is called, nor an interrupt. Without tokio none
-        // still runs, as the session has waited for every handler, and a handler returns once
-        // its method has
+        // request is passed on once this is called, nor an interrupt. On the session threads
+        // none still runs, as the session has waited for every handler, and a handler returns
+        // once its method has
         for interrupt in self.interruptible.lock().values() {
             interrupt.interrupt();
         }
@@ -1222,7 +1251,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
             }
             // One that is not found cannot be interrupted, or is yet to be recorded by its
             // handler: see `interruptible`
-            None => Executor::UNRECORDED,
+            None => self.executor.unrecorded(),
         }
     }
 
@@ -2197,8 +2226,8 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
 /// [`releasedir`](Self::releasedir) are never interrupted, as the kernel asks for each only
 /// once.
 ///
-/// Without the `tokio` feature of fuser, a request is interrupted only if another session
-/// thread is free to read the interrupt: see [`AsyncAdapter`].
+/// Where the methods run [on the session threads](AsyncAdapter::on_session_threads), a
+/// request is interrupted only if another session thread is free to read the interrupt.
 #[allow(clippy::too_many_arguments)]
 pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Initialize the filesystem, before any other method is called.
@@ -2224,8 +2253,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// itself are its own to stop, for which this is the place. It must not access the
     /// mountpoint, which is being unmounted.
     ///
-    /// Without the `tokio` feature of fuser, no request is still running by then, and none
-    /// is interrupted: the session waits for each method to return first.
+    /// Where the methods run [on the session threads](AsyncAdapter::on_session_threads), no
+    /// request is still running by then, and none is interrupted: the session waits for each
+    /// method to return first.
     ///
     /// The default does nothing.
     fn destroy(&self) -> impl Future<Output = ()> + Send {
@@ -2796,6 +2826,13 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// the kernel then asks for the lock again. A wait outside of `interruptible()` cannot be
     /// ended, not even by killing the caller.
     ///
+    /// Where the methods run [on the session threads](AsyncAdapter::on_session_threads), a
+    /// wait holds a session thread until another request releases the lock, and only a free
+    /// session thread can read that request. With one session thread, as by default, neither
+    /// that request nor an interrupt is ever read: the wait never ends, and the filesystem
+    /// hangs for good. There, wait only with session threads to spare, or run the methods on
+    /// a tokio runtime instead.
+    ///
     /// A POSIX lock belongs to `lock_owner`, which stands for a process, and not to the
     /// open file. All that an owner holds on a file is to be released when it closes any
     /// descriptor of that file, which arrives as a [`flush`](Self::flush) with the same
@@ -2829,9 +2866,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Take, change or release a BSD lock on an open file, for `flock(2)`.
     ///
     /// A BSD lock always covers the whole file. `lock_type`, `pid` and `non_blocking` are
-    /// as for [`setlk`](Self::setlk), and a wait for the lock is made interruptible in the
-    /// same way. `non_blocking` is true for `LOCK_NB`, when a lock that cannot be taken at
-    /// once is answered `EWOULDBLOCK`.
+    /// as for [`setlk`](Self::setlk), and a wait for the lock is made interruptible, and
+    /// holds a session thread, in the same way. `non_blocking` is true for `LOCK_NB`, when a
+    /// lock that cannot be taken at once is answered `EWOULDBLOCK`.
     ///
     /// A BSD lock belongs to the open file, which `lock_owner` stands for here, and not to
     /// a process. It is shared by the descriptors that were duplicated from the one that
@@ -4801,10 +4838,24 @@ mod tests {
         (ch, kernel)
     }
 
+    /// The adapter that a test serves `fs` through, unless it names one: on a tokio runtime
+    /// where fuser has the feature, and on the session threads otherwise, so that the tests
+    /// of the two builds cover the two
+    #[cfg(feature = "tokio")]
+    fn adapter<T: AsyncFilesystem>(fs: T) -> AsyncAdapter<T> {
+        AsyncAdapter::with_own_runtime(fs)
+    }
+
+    /// The adapter of the tests where fuser has no `tokio` feature: see the other `adapter`
+    #[cfg(not(feature = "tokio"))]
+    fn adapter<T: AsyncFilesystem>(fs: T) -> AsyncAdapter<T> {
+        AsyncAdapter::on_session_threads(fs)
+    }
+
     /// A session that serves `fs`, if the kernel's FUSE_INIT led to one, and the kernel's end
     /// of its connection, where FUSE_INIT is answered
     fn handshake<T: AsyncFilesystem>(fs: T) -> (io::Result<Session<AsyncAdapter<T>>>, UnixStream) {
-        handshake_with(AsyncAdapter::new(fs))
+        handshake_with(adapter(fs))
     }
 
     /// As `handshake`, for a filesystem that is in its adapter already
@@ -4835,7 +4886,7 @@ mod tests {
 
     /// An event loop that serves `fs`, and the kernel's end of its connection
     fn event_loop<T: AsyncFilesystem>(fs: T) -> (SessionEventLoop<AsyncAdapter<T>>, UnixStream) {
-        event_loop_with(AsyncAdapter::new(fs))
+        event_loop_with(adapter(fs))
     }
 
     /// As `event_loop`, for a filesystem that is in its adapter already
@@ -4870,8 +4921,8 @@ mod tests {
     }
 
     /// Passes `request` on from a second event loop of the session of `se`, on a thread of
-    /// its own, as a session with two threads would. For a request whose method waits:
-    /// without tokio the handler of a request runs its method, and so returns only once the
+    /// its own, as a session with two threads would. For a request whose method waits: on the
+    /// session threads the handler of a request runs its method, and so returns only once the
     /// method has. The thread ends when the handler has returned
     fn dispatch_apart<T: AsyncFilesystem>(
         se: &SessionEventLoop<AsyncAdapter<T>>,
@@ -6214,7 +6265,7 @@ mod tests {
     /// one at a position, as macOS can
     #[test]
     fn a_setxattr_at_a_position_is_refused() {
-        let adapter = AsyncAdapter::new(Attributed::default());
+        let adapter = adapter(Attributed::default());
         let header = fuse_abi::fuse_in_header::new_zeroed();
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let reply = ReplyEmpty::new(RequestId(0), ReplySender::Capture(sent.clone()));
@@ -6959,15 +7010,15 @@ mod tests {
         assert_eq!(still_runs.unwrap(), GIVEN);
     }
 
-    /// An adapter that is given no runtime runs its filesystem on one of its own
+    /// An adapter created by `with_own_runtime()` runs its filesystem on a runtime of its own
     #[cfg(feature = "tokio")]
     #[test]
-    fn a_filesystem_runs_on_a_runtime_of_its_adapter_by_default() {
+    fn a_filesystem_runs_on_the_runtime_that_its_adapter_starts() {
         let given = given_runtime();
         let (fs, threads) = Spawner::new();
         // Even where a runtime is at hand
         let _in_given = given.enter();
-        let (se, mut kernel) = event_loop(fs);
+        let (se, mut kernel) = event_loop_with(AsyncAdapter::with_own_runtime(fs));
         dispatch(&se, getattr_request(INodeNo::ROOT));
         assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
         let thread = threads.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -6990,17 +7041,14 @@ mod tests {
     }
 
     /// Sends on the thread that runs each of its `init`, its `getattr` and its `destroy`
-    #[cfg(not(feature = "tokio"))]
     struct ThreadTeller(mpsc::Sender<thread::ThreadId>);
 
-    #[cfg(not(feature = "tokio"))]
     impl ThreadTeller {
         fn tell(&self) {
             self.0.send(thread::current().id()).unwrap();
         }
     }
 
-    #[cfg(not(feature = "tokio"))]
     impl AsyncFilesystem for ThreadTeller {
         async fn init(&self, _: &mut KernelConfig) -> io::Result<()> {
             self.tell();
@@ -7022,16 +7070,17 @@ mod tests {
         }
     }
 
-    /// Without tokio, a method runs on the thread that asks for it, and has returned by the
-    /// time that thread goes on: the one that creates the session for `init`, the one that
-    /// passes a request on for its method, and the one that ends the session for `destroy`
-    #[cfg(not(feature = "tokio"))]
+    /// On the session threads, a method runs on the thread that asks for it, and has returned
+    /// by the time that thread goes on: the one that creates the session for `init`, the one
+    /// that passes a request on for its method, and the one that ends the session for
+    /// `destroy`. So it does where fuser has the `tokio` feature too
     #[test]
-    fn without_tokio_a_method_runs_on_the_thread_that_asks_for_it() {
+    fn on_the_session_threads_a_method_runs_on_the_thread_that_asks_for_it() {
         let this_thread = Ok(thread::current().id());
 
         let (sender, threads) = mpsc::channel();
-        let (session, mut kernel) = handshake(ThreadTeller(sender));
+        let adapter = AsyncAdapter::on_session_threads(ThreadTeller(sender));
+        let (session, mut kernel) = handshake_with(adapter);
         let session = session.unwrap();
         assert_eq!(threads.try_recv(), this_thread);
         negotiated(&mut kernel);
@@ -7040,24 +7089,49 @@ mod tests {
         drop(session);
 
         let (sender, threads) = mpsc::channel();
-        let (se, mut kernel) = event_loop(ThreadTeller(sender));
+        let adapter = AsyncAdapter::on_session_threads(ThreadTeller(sender));
+        let (se, mut kernel) = event_loop_with(adapter);
         dispatch(&se, getattr_request(INodeNo::ROOT));
         assert_eq!(threads.try_recv(), this_thread);
         assert_eq!(reply(&mut kernel), (libc::ENOENT, vec![]));
     }
 
-    /// Runs `future` as a method is run without tokio, on a thread of its own, and returns
-    /// its output, or `None` if it has not completed after a while
-    #[cfg(not(feature = "tokio"))]
+    /// Holds a runtime of its own, which it drops in its `destroy`
+    #[cfg(feature = "tokio")]
+    struct RuntimeOwner(Mutex<Option<Runtime>>);
+
+    #[cfg(feature = "tokio")]
+    impl AsyncFilesystem for RuntimeOwner {
+        async fn destroy(&self) {
+            drop(self.0.lock().take());
+        }
+    }
+
+    /// On the session threads no runtime runs a method, even where fuser has the `tokio`
+    /// feature. So a filesystem may drop a runtime of its own in `destroy`, which tokio
+    /// refuses with a panic in async code that a runtime runs
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn on_the_session_threads_a_filesystem_may_drop_its_own_runtime() {
+        let fs = RuntimeOwner(Mutex::new(Some(Runtime::new().unwrap())));
+        let (session, mut kernel) = handshake_with(AsyncAdapter::on_session_threads(fs));
+        let session = session.unwrap();
+        negotiated(&mut kernel);
+        session.filesystem.destroy();
+        let adapter = session.filesystem.fs.as_ref().unwrap();
+        assert!(adapter.inner.0.lock().is_none());
+    }
+
+    /// Runs `future` as a method is run on the session threads, on a thread of its own, and
+    /// returns its output, or `None` if it has not completed after a while
     fn run_apart<O: Send + 'static>(future: impl Future<Output = O> + Send + 'static) -> Option<O> {
         let (sender, output) = mpsc::channel();
-        thread::spawn(move || sender.send(executor::run(future)));
+        thread::spawn(move || sender.send(session_thread::run(future)));
         output.recv_timeout(Duration::from_secs(10)).ok()
     }
 
     /// The thread that runs a future polls it again once it was woken: by the future itself,
     /// which is woken before it has returned, and by another thread, while this one sleeps
-    #[cfg(not(feature = "tokio"))]
     #[test]
     fn a_future_that_was_woken_is_polled_again() {
         let mut polls = 0;
@@ -7093,7 +7167,6 @@ mod tests {
 
     /// A blocking call in a future may sleep and be woken by the same means as the thread
     /// that runs the future. A wake of the future is not lost to it
-    #[cfg(not(feature = "tokio"))]
     #[test]
     fn a_wake_is_not_lost_to_code_that_parks_the_thread() {
         let mut woken = false;
@@ -7112,7 +7185,6 @@ mod tests {
 
     /// The thread that runs a future polls it once for each time that it was woken, and
     /// sleeps otherwise: it does not take a wake that it has polled the future for as another
-    #[cfg(not(feature = "tokio"))]
     #[test]
     fn a_future_that_was_not_woken_again_is_not_polled_again() {
         let polls = Arc::new(AtomicUsize::new(0));
@@ -7206,24 +7278,25 @@ mod tests {
     }
 
     /// An interrupt may be read before the handler of its request has recorded the request.
-    /// With tokio the handler returns at once, and the session passes the interrupt on again
-    /// then. Without tokio the handler returns only once its method has, so the session is
-    /// asked to pass the interrupt on again a little later
+    /// On a tokio runtime the handler returns at once, and the session passes the interrupt on
+    /// again then. On the session threads the handler returns only once its method has, so the
+    /// session is asked to pass the interrupt on again a little later
     #[test]
     fn an_interrupt_of_a_request_that_is_not_recorded_is_passed_on_again() {
-        let adapter = AsyncAdapter::new(Nothing);
         let header = fuse_abi::fuse_in_header::new_zeroed();
-        let answer = adapter.interrupt(Request::ref_cast(&header), RequestId(7));
+        let answer = |adapter: AsyncAdapter<Nothing>| {
+            adapter.interrupt(Request::ref_cast(&header), RequestId(7))
+        };
+        let on_session_threads = answer(AsyncAdapter::on_session_threads(Nothing));
+        assert_eq!(on_session_threads, Err(Errno::EAGAIN));
         #[cfg(feature = "tokio")]
-        assert_eq!(answer, Ok(()));
-        #[cfg(not(feature = "tokio"))]
-        assert_eq!(answer, Err(Errno::EAGAIN));
+        assert_eq!(answer(AsyncAdapter::with_own_runtime(Nothing)), Ok(()));
     }
 
     /// When the filesystem is destroyed, nothing waits for a request that still runs: it is
-    /// interrupted, which drops what its method runs within `interruptible()`. Without tokio
-    /// none still runs by then, as the session waits for the handlers, each of which returns
-    /// once its method has
+    /// interrupted, which drops what its method runs within `interruptible()`. On the session
+    /// threads none still runs by then, as the session waits for the handlers, each of which
+    /// returns once its method has
     #[cfg(feature = "tokio")]
     #[test]
     fn destroy_interrupts_the_requests_that_still_run() {
@@ -7303,7 +7376,7 @@ mod tests {
 
         let (fs, destroyed) = LockAsker::new(false);
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
-        let bg = Session::new(AsyncAdapter::new(fs), tmp.path(), &Config::default())
+        let bg = Session::new(adapter(fs), tmp.path(), &Config::default())
             .unwrap()
             .spawn()
             .unwrap();
@@ -7324,7 +7397,7 @@ mod tests {
         // More than the kernel asks for in one read
         let content: Arc<[u8]> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
-        let lender = AsyncAdapter::new(Lender(content.clone()));
+        let lender = adapter(Lender(content.clone()));
         let bg = Session::new(lender, tmp.path(), &Config::default())
             .unwrap()
             .spawn()
@@ -7388,12 +7461,13 @@ mod tests {
         let caller_tid = fs.caller.clone();
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
         let mountpoint = tmp.path().canonicalize().unwrap();
-        // Two session threads: without tokio, the one that runs the method reads no interrupt
+        // Two session threads: on the session threads, the one that runs the method reads no
+        // interrupt
         let config = Config {
             n_threads: Some(2),
             ..Config::default()
         };
-        let bg = Session::new(AsyncAdapter::new(fs), &mountpoint, &config)
+        let bg = Session::new(adapter(fs), &mountpoint, &config)
             .unwrap()
             .spawn()
             .unwrap();
@@ -7441,12 +7515,13 @@ mod tests {
         let let_go = fs.let_go.clone();
         let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
         let mountpoint = tmp.path().canonicalize().unwrap();
-        // Two session threads: without tokio, the one that runs the method reads no interrupt
+        // Two session threads: on the session threads, the one that runs the method reads no
+        // interrupt
         let config = Config {
             n_threads: Some(2),
             ..Config::default()
         };
-        let bg = Session::new(AsyncAdapter::new(fs), &mountpoint, &config)
+        let bg = Session::new(adapter(fs), &mountpoint, &config)
             .unwrap()
             .spawn()
             .unwrap();

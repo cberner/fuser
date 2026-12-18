@@ -61,8 +61,8 @@ libfuse = []
 libfuse2 = ["libfuse"]
 libfuse3 = ["libfuse"]
 serializable = ["serde"]
-# Run the methods of an `AsyncFilesystem` as tasks of a tokio runtime. Without it, each runs on
-# the session thread that read its request
+# Adds `AsyncAdapter::with_own_runtime()` and `with_runtime()`, which run the methods of an
+# `AsyncFilesystem` as tasks of a tokio runtime
 tokio = ["dep:tokio"]
 
 [[example]]
@@ -90,5 +90,5 @@ name = "passthrough"
 name = "passthrough_fork"
 
 [package.metadata.docs.rs]
-# For `AsyncAdapter::with_runtime()`, which only exists with it
+# For the constructors of `AsyncAdapter` that only exist with it
 features = ["tokio"]

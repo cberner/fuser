@@ -156,7 +156,7 @@ fuser = "0.15"
 
 To create a new filesystem, implement the trait `fuser::Filesystem`. See the [documentation] for details or the `examples` directory for some basic examples.
 
-A filesystem can also be written with `async fn`: implement the trait `fuser::asynchronous::AsyncFilesystem`, and mount it through `fuser::asynchronous::AsyncAdapter`. With the `tokio` feature, the adapter runs the filesystem on a [tokio] runtime. Without it, fuser does not depend on tokio, and each request is handled on the thread that read it. `examples/async_hello.rs` is a basic example of it.
+A filesystem can also be written with `async fn`: implement the trait `fuser::asynchronous::AsyncFilesystem`, and mount it through `fuser::asynchronous::AsyncAdapter`. `AsyncAdapter::on_session_threads()` handles each request on the session thread that read it. With the `tokio` feature, `AsyncAdapter::with_own_runtime()` and `with_runtime()` run the filesystem on a [tokio] runtime instead. Without the feature, fuser does not depend on tokio. `examples/async_hello.rs` is a basic example of it.
 
 ## To Do
 
