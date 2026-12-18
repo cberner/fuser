@@ -339,11 +339,10 @@ impl DirEntListBuilder {
 
     /// Bytes still available for entries in this reply.
     ///
-    /// Before any entry is added this is the buffer size the kernel asked for, which lets
-    /// a filesystem size a batch of work up front rather than discovering the limit only
-    /// when [`add()`](Self::add) reports the buffer full. Each entry costs its name plus a
-    /// fixed header, padded for alignment, so this is a budget rather than an entry count;
-    /// `add()` remains the authority on whether a particular entry fits.
+    /// Before any entry is added, this is the size of the buffer that the kernel asked
+    /// for. Each entry takes a fixed header plus its name, rounded up for alignment. A
+    /// filesystem that has to fetch the entries can use this number to fetch no more than
+    /// will fit. [`add()`](Self::add) still decides whether a particular entry fits.
     pub fn remaining_capacity(&self) -> usize {
         self.entries.remaining_capacity()
     }
@@ -551,8 +550,8 @@ pub struct OpenResponse {
 
 impl OpenResponse {
     /// `file_handle` is given to every later request on this open file or directory, up to
-    /// and including its release. A filesystem that keeps nothing per open can use any value
-    /// `flags` say how the kernel is to treat it, such as whether to cache its data
+    /// and including its release. A filesystem that keeps nothing per open can use any value.
+    /// `flags` say how the kernel is to treat it, such as whether to cache its data.
     ///
     /// # Panics
     /// When `flags` contains `FOPEN_PASSTHROUGH`. Use [`passthrough`](Self::passthrough)
@@ -2224,7 +2223,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
 ///         offset: u64,
 ///         size: u32,
 ///         _flags: OpenFlags,
-///         _lock: Option<LockOwner>,
+///         _lock_owner: Option<LockOwner>,
 ///     ) -> Result<ReadResponse> {
 ///         let bytes = context.interruptible(self.fetch(ino, offset, size)).await?;
 ///         Ok(ReadResponse::new(bytes))
@@ -2686,12 +2685,12 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         offset: u64,
         size: u32,
         flags: OpenFlags,
-        lock: Option<LockOwner>,
+        lock_owner: Option<LockOwner>,
     ) -> impl Future<Output = Result<ReadResponse>> + Send {
         async move {
             warn!(
                 "[Not Implemented] read(ino: {ino:#x?}, fh: {file_handle}, offset: {offset}, \
-                size: {size}, flags: {flags:#x?}, lock_owner: {lock:?})"
+                size: {size}, flags: {flags:#x?}, lock_owner: {lock_owner:?})"
             );
             Err(Errno::ENOSYS)
         }
