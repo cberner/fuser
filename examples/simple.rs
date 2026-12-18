@@ -3263,9 +3263,9 @@ mod async_api {
     impl From<&RequestContext> for Caller {
         fn from(context: &RequestContext) -> Self {
             Caller {
-                uid: context.user_id(),
-                gid: context.group_id(),
-                pid: context.process_id(),
+                uid: context.uid(),
+                gid: context.gid(),
+                pid: context.pid(),
             }
         }
     }
@@ -3586,7 +3586,7 @@ mod async_api {
         ) -> Result<DirEntList> {
             let fs = self.0.lock().await;
             fs.readdir(ino, offset, |ino, offset, kind, name| {
-                builder.add(ino, offset, kind, name)
+                builder.add(offset, name, ino, kind).is_err()
             })?;
             Ok(builder.build())
         }
@@ -3613,16 +3613,16 @@ mod async_api {
 
         async fn statfs(&self, _context: &RequestContext, _ino: INodeNo) -> Result<StatfsResponse> {
             let capacity = self.0.lock().await.statfs()?;
-            Ok(StatfsResponse::new(
-                capacity.blocks,
-                capacity.blocks_free,
-                capacity.blocks_available,
-                capacity.files,
-                capacity.files_free,
-                BLOCK_SIZE,
-                MAX_NAME_LENGTH,
-                BLOCK_SIZE,
-            ))
+            let mut response = StatfsResponse::default();
+            response.blocks = capacity.blocks;
+            response.bfree = capacity.blocks_free;
+            response.bavail = capacity.blocks_available;
+            response.files = capacity.files;
+            response.ffree = capacity.files_free;
+            response.bsize = BLOCK_SIZE;
+            response.namelen = MAX_NAME_LENGTH;
+            response.frsize = BLOCK_SIZE;
+            Ok(response)
         }
 
         async fn access(

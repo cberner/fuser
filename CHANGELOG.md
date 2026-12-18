@@ -30,6 +30,12 @@ Breaking changes:
   `DirEntList`, which the new `DirEntListBuilder::build()` makes, instead of leaving them in the
   builder. An implementation ends with `Ok(builder.build())` in place of `Ok(())`.
   `DirEntListBuilder` no longer has a lifetime parameter
+* `DirEntListBuilder::add()` of the async API takes the offset and the name first, as
+  `add(offset, name, ino, kind)`, like `DirEntPlusListBuilder::add()`. It returns `Err(ListFull)`
+  for an entry that did not fit, where it returned `true`
+* `RequestContext::user_id()`, `group_id()` and `process_id()` of the async API are renamed
+  `uid()`, `gid()` and `pid()`, as on `Request`. `RequestContext` no longer implements
+  `From<&Request>`
 
 New features:
 * Add `AsyncFilesystem::forget()` to the experimental async API. It is given single and batched
