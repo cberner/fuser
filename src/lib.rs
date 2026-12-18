@@ -122,10 +122,16 @@ mod time;
 mod whence;
 mod xattr_flags;
 
-/// We generally support async reads
+/// What every mount asks for. A default may change how the kernel submits requests, never
+/// what a filesystem has to do with them: a capability that hands it a duty
+/// (`FUSE_ATOMIC_O_TRUNC` truncating in `open()`, `FUSE_EXPORT_SUPPORT` looking up "." and
+/// "..") or that needs a method fuser cannot see is implemented (locks, readdirplus) is for
+/// the filesystem to add.
 #[cfg(not(target_os = "macos"))]
-const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ.union(InitFlags::FUSE_BIG_WRITES);
-// TODO: Add FUSE_EXPORT_SUPPORT
+const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ
+    .union(InitFlags::FUSE_BIG_WRITES)
+    .union(InitFlags::FUSE_ASYNC_DIO)
+    .union(InitFlags::FUSE_SETXATTR_EXT);
 
 /// On macOS, we additionally support volume renames and the extended rename operations. A
 /// filesystem that is case-insensitive requests `InitFlags::FUSE_CASE_INSENSITIVE` itself.
@@ -631,6 +637,10 @@ impl KernelConfig {
     }
 
     /// Add a set of capabilities.
+    ///
+    /// On Linux fuser asks for `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, `FUSE_MAX_PAGES`,
+    /// `FUSE_ASYNC_DIO` and `FUSE_SETXATTR_EXT` itself, none of which changes what a
+    /// filesystem has to do. Every other capability is negotiated only once added here.
     ///
     /// `InitFlags::FUSE_ALLOW_IDMAP` is accepted only where it can be honored: the session
     /// must allow other users, and `default_permissions` must be in force, whether from
@@ -1232,9 +1242,9 @@ pub trait Filesystem: Send + Sync + 'static {
     ///
     /// `kill_sgid` asks the filesystem to clear the sgid bit of the file as it sets
     /// `system.posix_acl_access`, because the caller is neither in the file's group nor has
-    /// `CAP_FSETID`, as `chmod(2)` would. It is only ever set once both
-    /// `InitFlags::FUSE_POSIX_ACL` and `InitFlags::FUSE_SETXATTR_EXT` have been negotiated: a
-    /// filesystem that asks for the former without the latter is never told.
+    /// `CAP_FSETID`, as `chmod(2)` would. It is only ever set once
+    /// `InitFlags::FUSE_POSIX_ACL` has been negotiated, and only by a kernel that offers
+    /// `InitFlags::FUSE_SETXATTR_EXT` (Linux 5.13), which fuser asks for by default.
     fn setxattr(
         &self,
         _req: &Request,
@@ -2340,6 +2350,35 @@ mod tests {
         // Refusing a bit fuser goes on to request would be incoherent, and on macOS would break
         // the operations built on it, so the two sets must stay disjoint on every platform
         assert!(UNSUPPORTED_CAPABILITIES.intersection(INIT_FLAGS).is_empty());
+    }
+
+    /// A filesystem written before a capability became a default must go on working, so the
+    /// defaults never include one that makes a request its duty or changes what one means
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn defaults_hand_the_filesystem_no_duties() {
+        let defaults = default_init_flags(InitFlags::all());
+        assert_eq!(
+            defaults,
+            InitFlags::FUSE_ASYNC_READ
+                | InitFlags::FUSE_BIG_WRITES
+                | InitFlags::FUSE_MAX_PAGES
+                | InitFlags::FUSE_ASYNC_DIO
+                | InitFlags::FUSE_SETXATTR_EXT
+        );
+        // open() would have to truncate, lookup() to resolve "." and "..", the lock and
+        // readdirplus methods to exist, and the filesystem to drop privileges itself
+        let duties = InitFlags::FUSE_ATOMIC_O_TRUNC
+            | InitFlags::FUSE_EXPORT_SUPPORT
+            | InitFlags::FUSE_POSIX_LOCKS
+            | InitFlags::FUSE_FLOCK_LOCKS
+            | InitFlags::FUSE_DO_READDIRPLUS
+            | InitFlags::FUSE_READDIRPLUS_AUTO
+            | InitFlags::FUSE_HANDLE_KILLPRIV
+            | InitFlags::FUSE_HANDLE_KILLPRIV_V2;
+        assert!(defaults.intersection(duties).is_empty());
+        // Only what the kernel offers is asked of it
+        assert_eq!(default_init_flags(InitFlags::empty()), INIT_FLAGS);
     }
 
     /// A macOS filesystem is case-sensitive unless it asks otherwise (#749)

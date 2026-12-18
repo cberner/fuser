@@ -3214,9 +3214,9 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     ///
     /// `kill_sgid` asks for the file's sgid bit to be cleared as `system.posix_acl_access` is
     /// set, because the caller is neither in the file's group nor has `CAP_FSETID`, as
-    /// `chmod(2)` would. It is only ever set once both `InitFlags::FUSE_POSIX_ACL` and
-    /// `InitFlags::FUSE_SETXATTR_EXT` have been negotiated: a filesystem that asks for the
-    /// former without the latter is never told.
+    /// `chmod(2)` would. It is only ever set once `InitFlags::FUSE_POSIX_ACL` has been
+    /// negotiated, and only by a kernel that offers `InitFlags::FUSE_SETXATTR_EXT`
+    /// (Linux 5.13), which fuser asks for by default.
     ///
     /// The default answers `ENOSYS`, after which the kernel fails every such request itself,
     /// as not supported.

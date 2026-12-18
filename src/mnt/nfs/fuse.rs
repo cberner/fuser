@@ -259,12 +259,12 @@ const NODE_RWLOCK: InitFlags = InitFlags::empty();
 /// What a filesystem asks for at INIT to be presented as case-insensitive, as one over a
 /// default APFS volume is: macFUSE's `FUSE_CASE_INSENSITIVE`. The client is told so, and then
 /// asks to rename between two names of one node, which may differ only in case: see
-/// `Fuse::rename`. Elsewhere, where this side is built only for its tests, the same bit stands
-/// in: `FUSE_SETXATTR_EXT`, which changes only requests that this side does not send
+/// `Fuse::rename`. Elsewhere, where this side is built only for its tests, a capability that
+/// no session asks for by default and that changes no request stands in: `FUSE_CACHE_SYMLINKS`
 #[cfg(target_os = "macos")]
 pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_CASE_INSENSITIVE;
 #[cfg(not(target_os = "macos"))]
-pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_SETXATTR_EXT;
+pub(crate) const CASE_INSENSITIVE: InitFlags = InitFlags::FUSE_CACHE_SYMLINKS;
 
 /// The FUSE "kernel" side of a session
 #[derive(Debug, Clone)]

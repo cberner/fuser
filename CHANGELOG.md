@@ -41,6 +41,10 @@ New features:
   which add an entry to a readdirplus reply without the attributes of its inode, as readdir would.
   The kernel lists it without looking it up, so it does not count as a lookup, and it keeps its
   inode number, which programs such as Go's `os.ReadDir` need to be other than 0
+* On Linux fuser asks for `FUSE_ASYNC_DIO` and `FUSE_SETXATTR_EXT` by default. With the first,
+  `O_DIRECT` I/O submitted through AIO or io_uring no longer waits for the reply, and the requests
+  of one large direct read or write are sent together. With the second, a filesystem that
+  negotiates `FUSE_POSIX_ACL` is told of `kill_sgid` without asking for anything more
 
 ## 0.21.0 - 2026-12-18
 
