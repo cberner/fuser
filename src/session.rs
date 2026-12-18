@@ -1820,7 +1820,7 @@ mod test {
             ) {
                 // Only the thread the test signals is held; the mount's own lookups are not
                 if req.pid() == self.caller.load(Ordering::SeqCst) {
-                    self.pending.lock().insert(req.unique(), reply);
+                    self.pending.lock().insert(req.request_id(), reply);
                 } else {
                     reply.error(Errno::EIO);
                 }

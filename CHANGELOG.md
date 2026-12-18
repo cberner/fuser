@@ -96,6 +96,8 @@ New features:
 * Add `AsyncFilesystem::write()`, `flush()`, `fsync()` and `fsyncdir()` to the async API, with the
   defaults of `Filesystem`. `write()` is given the data as a `WriteData`, which derefs to the bytes
   and is the filesystem's to keep, and answers with how many bytes it wrote
+* Add `Request::request_id()`, the name that `RequestContext` of the async API uses too. It
+  replaces `Request::unique()`, which is deprecated
 
 Bug fixes:
 * Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
