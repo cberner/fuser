@@ -163,6 +163,17 @@ bitflags! {
         /// kernel supports request timeout
         #[cfg(not(target_os = "macos"))]
         const FUSE_REQUEST_TIMEOUT = 1 << 42;
+        /// kernel supports io_uring buffer pools
+        #[cfg(not(target_os = "macos"))]
+        const FUSE_HAS_IO_URING_BUFPOOL = 1 << 43;
+        /// `syncfs(2)` and `sync(2)` reach [`Filesystem::syncfs()`](crate::Filesystem::syncfs).
+        /// The kernel offers this only where `/dev/fuse` was opened with `CAP_SYS_ADMIN` in the
+        /// initial user namespace, since a filesystem that is slow to answer stalls `sync(2)`
+        #[cfg(not(target_os = "macos"))]
+        const FUSE_HAS_SYNCFS = 1 << 44;
+        /// passthrough with 64 bit backing ids that the filesystem allocates
+        #[cfg(not(target_os = "macos"))]
+        const FUSE_PASSTHROUGH_V2 = 1 << 45;
 
         /// `access()` requests carry macFUSE's extended permission mask (delete, append,
         /// attribute, extended-attribute and ownership rights) instead of plain read, write and

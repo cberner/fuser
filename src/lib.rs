@@ -178,10 +178,17 @@ const UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty()
     // caller's fsgid in exactly the case the extension exists to correct
     .union(InitFlags::FUSE_CREATE_SUPP_GROUP)
     // Selecting DAX per inode requires FUSE_ATTR_DAX in the flags field of fuse_attr, which
-    // fuser sends as padding. Only a DAX-capable transport (virtiofs) advertises this
+    // fuser sends as padding. On /dev/fuse it also means passthrough extent maps on a DAX
+    // device, which need FUSE_PASSTHROUGH_V2
     .union(InitFlags::FUSE_HAS_INODE_DAX)
     // The kernel would route requests to io_uring queues that fuser never creates
     .union(InitFlags::FUSE_OVER_IO_URING)
+    // Buffer pools are a part of io_uring, as above
+    .union(InitFlags::FUSE_HAS_IO_URING_BUFPOOL)
+    // The kernel would read the backing id of a passthrough open from `backing_id_64`, which
+    // fuser does not send, and take backing files that FUSE_DEV_IOC_BACKING_CREATE registers
+    // rather than the FUSE_DEV_IOC_BACKING_OPEN that fuser uses
+    .union(InitFlags::FUSE_PASSTHROUGH_V2)
     // Announces that the filesystem copes with requests the kernel resends. fuser cannot send
     // the FUSE_NOTIFY_RESEND notification that asks for a resend in the first place
     .union(InitFlags::FUSE_HAS_RESEND);
@@ -1519,10 +1526,13 @@ pub trait Filesystem: Send + Sync + 'static {
     /// better off leaving this unimplemented, which reports `ENOSYS` and makes the kernel
     /// stop asking for the lifetime of the connection.
     ///
-    /// Note that the kernel only propagates `syncfs(2)` on `fuseblk` and virtiofs
-    /// connections. A filesystem mounted by fuser is neither, so this is reachable only
-    /// for a session built with [`Session::from_fd`] on such a connection. Everywhere
-    /// else `syncfs(2)` succeeds without asking the filesystem anything.
+    /// On a mount that fuser makes, the kernel calls this only once the filesystem has added
+    /// `InitFlags::FUSE_HAS_SYNCFS` in [`init()`](Self::init), and from then on for `sync(2)`
+    /// too. It offers that capability from ABI 7.47, and only where `/dev/fuse` was opened with
+    /// `CAP_SYS_ADMIN` in the initial user namespace, since a filesystem that is slow to answer
+    /// stalls `sync(2)`. Otherwise `syncfs(2)` succeeds without asking the filesystem anything.
+    /// `fuseblk` and virtiofs connections, which fuser reaches only through
+    /// [`Session::from_fd`], get this call regardless.
     fn syncfs(&self, _req: &Request, ino: INodeNo, reply: ReplyEmpty) {
         warn!("[Not Implemented] syncfs(ino: {ino:#x?})");
         reply.error(Errno::ENOSYS);
@@ -2058,6 +2068,36 @@ mod tests {
             config.requested,
             before | InitFlags::FUSE_HANDLE_KILLPRIV_V2 | InitFlags::FUSE_POSIX_ACL
         );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn syncfs_is_requested_only_where_offered() {
+        // The kernel offers FUSE_HAS_SYNCFS only to a server with CAP_SYS_ADMIN, so the same
+        // request has to succeed or fail depending on what it advertised
+        let mut offered = KernelConfig::new(
+            InitFlags::FUSE_HAS_SYNCFS,
+            65536,
+            Version(7, 47),
+            true,
+            SessionACL::All,
+        );
+        let before = offered.requested;
+        assert_eq!(offered.add_capabilities(InitFlags::FUSE_HAS_SYNCFS), Ok(()));
+        assert_eq!(offered.requested, before | InitFlags::FUSE_HAS_SYNCFS);
+
+        let mut withheld = KernelConfig::new(
+            InitFlags::empty(),
+            65536,
+            Version(7, 47),
+            true,
+            SessionACL::All,
+        );
+        assert_eq!(
+            withheld.add_capabilities(InitFlags::FUSE_HAS_SYNCFS),
+            Err(InitFlags::FUSE_HAS_SYNCFS)
+        );
+        assert!(!withheld.requested.contains(InitFlags::FUSE_HAS_SYNCFS));
     }
 
     #[test]

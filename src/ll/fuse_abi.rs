@@ -40,13 +40,15 @@ pub(crate) const FUSE_KERNEL_MINOR_VERSION: u32 = if cfg!(target_os = "macos") {
     // So let's declare protocol version 19 to be safe.
     19
 } else {
-    // 7.45 is what `FUSE_NOTIFY_PRUNE` needs, and 7.44 what `FUSE_NOTIFY_INC_EPOCH` does.
-    // Everything 7.41 through 7.43 added is a capability the kernel only acts on once
-    // negotiated: `FUSE_ALLOW_IDMAP` is accepted only where it can be honored, and the other
-    // two are refused in `UNSUPPORTED_CAPABILITIES`. The kernel sends 7.45's
-    // `FUSE_COPY_FILE_RANGE_64` whatever is declared, and falls back once it is answered
-    // `ENOSYS`, so declaring this adds no obligation beyond the notifications themselves
-    45
+    // 7.47 is what `FUSE_HAS_SYNCFS` needs. Everything else 7.41 through 7.47 added is a
+    // capability the kernel only acts on once negotiated, of which `FUSE_ALLOW_IDMAP` is
+    // accepted only where it can be honored and the rest that fuser does not implement are
+    // refused in `UNSUPPORTED_CAPABILITIES`; a notification the filesystem chooses to send; a
+    // request the kernel sends whatever is declared, `FUSE_COPY_FILE_RANGE_64`; or
+    // `backing_id_64` at the end of `fuse_open_out`, which the kernel reads only with
+    // `FUSE_PASSTHROUGH_V2` and otherwise accepts a reply without. So declaring this adds no
+    // obligation of its own
+    47
 };
 
 #[repr(C)]

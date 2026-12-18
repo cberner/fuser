@@ -3092,10 +3092,13 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Write everything that the filesystem holds to stable storage, for `syncfs(2)`, and
     /// respond once that is done. `ino` is the root of the filesystem.
     ///
-    /// The kernel calls this only for a filesystem on a block device (`fuseblk`) and for
-    /// virtiofs. fuser mounts neither, so this is reached only through a
-    /// [`Session::from_fd`](crate::Session::from_fd) on such a connection. For any other
-    /// filesystem, `syncfs(2)` succeeds without this being called.
+    /// On a mount that fuser makes, the kernel calls this only once the filesystem has added
+    /// `InitFlags::FUSE_HAS_SYNCFS` in [`init()`](Self::init), and from then on for `sync(2)`
+    /// too. It offers that capability from ABI 7.47, and only where `/dev/fuse` was opened with
+    /// `CAP_SYS_ADMIN` in the initial user namespace, since a filesystem that is slow to answer
+    /// stalls `sync(2)`. Otherwise `syncfs(2)` succeeds without this being called. `fuseblk`
+    /// and virtiofs connections, which fuser reaches only through a
+    /// [`Session::from_fd`](crate::Session::from_fd), get this call regardless.
     ///
     /// The default answers `ENOSYS`. The kernel then stops asking.
     fn syncfs(
