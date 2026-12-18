@@ -40,11 +40,13 @@ pub(crate) const FUSE_KERNEL_MINOR_VERSION: u32 = if cfg!(target_os = "macos") {
     // So let's declare protocol version 19 to be safe.
     19
 } else {
-    // 7.44 is what `FUSE_NOTIFY_INC_EPOCH` needs. Everything 7.41 through 7.43 added is a
-    // capability the kernel only acts on once negotiated: `FUSE_ALLOW_IDMAP` is accepted only
-    // where it can be honored, and the other two are refused in `UNSUPPORTED_CAPABILITIES`,
-    // so declaring this adds no obligation beyond the notification itself
-    44
+    // 7.45 is what `FUSE_NOTIFY_PRUNE` needs, and 7.44 what `FUSE_NOTIFY_INC_EPOCH` does.
+    // Everything 7.41 through 7.43 added is a capability the kernel only acts on once
+    // negotiated: `FUSE_ALLOW_IDMAP` is accepted only where it can be honored, and the other
+    // two are refused in `UNSUPPORTED_CAPABILITIES`. The kernel sends 7.45's
+    // `FUSE_COPY_FILE_RANGE_64` whatever is declared, and falls back once it is answered
+    // `ENOSYS`, so declaring this adds no obligation beyond the notifications themselves
+    45
 };
 
 #[repr(C)]
@@ -187,11 +189,15 @@ pub(crate) enum fuse_notify_code {
     FUSE_NOTIFY_DELETE = 6,
     FUSE_NOTIFY_RESEND = 7,
     FUSE_NOTIFY_INC_EPOCH = 8,
+    FUSE_NOTIFY_PRUNE = 9,
 }
 
 /// ABI version that added `FUSE_NOTIFY_INC_EPOCH`. An older kernel has no case for the
 /// code and answers the write with `EINVAL`
 pub(crate) const FUSE_NOTIFY_INC_EPOCH_VERSION: Version = Version(7, 44);
+
+/// ABI version that added `FUSE_NOTIFY_PRUNE`, which an older kernel answers with `EINVAL`
+pub(crate) const FUSE_NOTIFY_PRUNE_VERSION: Version = Version(7, 45);
 
 /// ABI version that added `FUSE_STATX`. An older kernel never sends the opcode, and answers
 /// `statx(2)` out of what `FUSE_GETATTR` gives it, so nothing outside the tests has to ask -
@@ -779,6 +785,15 @@ pub(crate) struct fuse_notify_delete_out {
     pub(crate) child: u64,
     pub(crate) namelen: u32,
     pub(crate) padding: u32,
+}
+
+/// Followed by `count` node ids
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_notify_prune_out {
+    pub(crate) count: u32,
+    pub(crate) padding: u32,
+    pub(crate) spare: u64,
 }
 
 #[repr(C)]
