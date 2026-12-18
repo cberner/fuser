@@ -189,10 +189,7 @@ const UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty()
     // The kernel would read the backing id of a passthrough open from `backing_id_64`, which
     // fuser does not send, and take backing files that FUSE_DEV_IOC_BACKING_CREATE registers
     // rather than the FUSE_DEV_IOC_BACKING_OPEN that fuser uses
-    .union(InitFlags::FUSE_PASSTHROUGH_V2)
-    // Announces that the filesystem copes with requests the kernel resends. fuser cannot send
-    // the FUSE_NOTIFY_RESEND notification that asks for a resend in the first place
-    .union(InitFlags::FUSE_HAS_RESEND);
+    .union(InitFlags::FUSE_PASSTHROUGH_V2);
 #[cfg(target_os = "macos")]
 const UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty();
 

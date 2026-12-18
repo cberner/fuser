@@ -21,6 +21,9 @@ New features:
   only to a server that opened `/dev/fuse` with `CAP_SYS_ADMIN`
 * Add `InitFlags::FUSE_HAS_IO_URING_BUFPOOL` and `InitFlags::FUSE_PASSTHROUGH_V2`, which
   `add_capabilities()` refuses since fuser does not implement them
+* Add `Notifier::resend()`, which asks the kernel to send again every request that the filesystem
+  has not answered, for a filesystem that lost some. It needs a kernel that advertises
+  `FUSE_HAS_RESEND`, which `add_capabilities()` no longer refuses
 
 ## 0.21.0 - 2026-12-18
 

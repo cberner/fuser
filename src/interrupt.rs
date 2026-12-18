@@ -253,7 +253,11 @@ impl InFlight {
         if interrupt.is_some() {
             requests.interrupted.fetch_add(1, Ordering::Relaxed);
         }
-        map.insert(unique, interrupt.map(Interrupt::new));
+        // The kernel resends a request under the same unique when it resends it again, which can
+        // be while the copy before is still running
+        if let Some(Some(_)) = map.insert(unique, interrupt.map(Interrupt::new)) {
+            requests.interrupted.fetch_sub(1, Ordering::Relaxed);
+        }
         if !early {
             return Begun::Tracked;
         }
@@ -886,6 +890,27 @@ mod test {
         let parked = in_flight.parked.lock();
         assert_eq!(parked.len(), PARKED_MAX);
         assert_eq!(parked[0].target, 12);
+    }
+
+    /// A request resent a second time comes under the unique it was resent with before, maybe
+    /// while that copy is still running and interrupted. The new copy has no interrupt yet, and
+    /// the count of those that do stays true
+    #[test]
+    fn a_request_begun_again_under_its_unique_replaces_the_one_before() {
+        let sender = sender();
+        let in_flight = InFlight::new([sender.clone()]);
+        let resent = 6 | (1 << 63);
+        let interrupted = || in_flight.loops[0].interrupted.load(Ordering::Relaxed);
+        assert_eq!(in_flight.begin(0, resent), Begun::Tracked);
+        assert!(matches!(
+            in_flight.interrupted(&interrupt(resent), resent, &sender),
+            Interrupted::PassOn(0)
+        ));
+        assert_eq!(interrupted(), 1);
+
+        assert_eq!(in_flight.begin(0, resent), Begun::Tracked);
+        assert_eq!(interrupted(), 0);
+        assert!(in_flight.returned(0, resent).is_none());
     }
 
     /// An interrupt that comes before its request is tracked is kept for as long as the event

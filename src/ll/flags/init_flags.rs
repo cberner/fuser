@@ -151,7 +151,8 @@ bitflags! {
         /// filesystem does not support export
         #[cfg(not(target_os = "macos"))]
         const FUSE_NO_EXPORT_SUPPORT = 1 << 38;
-        /// kernel supports resend requests
+        /// kernel resends the requests that are not answered on
+        /// [`Notifier::resend()`](crate::Notifier::resend), with the top bit of their id set
         #[cfg(not(target_os = "macos"))]
         const FUSE_HAS_RESEND = 1 << 39;
         /// allow idmapped mounts

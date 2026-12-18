@@ -195,6 +195,35 @@ impl Notifier {
         self.send(notify_code::FUSE_NOTIFY_PRUNE, &notif)
     }
 
+    /// Ask the kernel to send again every request that the filesystem has been given and has
+    /// not answered.
+    ///
+    /// This is for a filesystem that lost requests and so cannot answer them. The kernel sends
+    /// each again with the top bit of its [id](crate::Request::request_id) set, `1 << 63`, and
+    /// takes an answer only under that id from then on. Requests that are still being handled
+    /// reach the filesystem a second time too, and the answer to the copy given before is
+    /// refused, so this suits only a filesystem whose operations can be repeated, or that
+    /// recognizes the copies.
+    ///
+    /// # Errors
+    /// Returns `ENOTSUP` if the kernel did not advertise `InitFlags::FUSE_HAS_RESEND`, which it
+    /// does from ABI 7.40. An older kernel rejects the notification with an `EINVAL` that says
+    /// nothing about why.
+    /// Returns an error if the kernel rejects the notification.
+    pub fn resend(&self) -> io::Result<()> {
+        // macFUSE has no FUSE_HAS_RESEND
+        #[cfg(target_os = "macos")]
+        let resends = false;
+        #[cfg(not(target_os = "macos"))]
+        let resends = self
+            .kernel_capabilities
+            .contains(InitFlags::FUSE_HAS_RESEND);
+        if !resends {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
+        self.send(notify_code::FUSE_NOTIFY_RESEND, &Notification::new_resend())
+    }
+
     /// What the connection actually speaks: the lower of what the kernel offered during init
     /// and what this crate replied with.
     ///
@@ -305,6 +334,19 @@ mod test {
         notifier(InitFlags::FUSE_HAS_EXPIRE_ONLY)
             .expire_entry(INodeNo::ROOT, OsStr::new("x"))
             .unwrap();
+    }
+
+    /// A kernel that did not advertise resending has no case for the notification
+    #[test]
+    fn resend_refused_without_kernel_support() {
+        let err = notifier(InitFlags::empty()).resend().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSUP));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn resend_sent_with_kernel_support() {
+        notifier(InitFlags::FUSE_HAS_RESEND).resend().unwrap();
     }
 
     /// Invalidating is unconditional: it does not depend on the expire capability.
