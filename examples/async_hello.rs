@@ -114,7 +114,7 @@ impl AsyncFilesystem for HelloFS {
         offset: u64,
         _size: u32,
         _flags: OpenFlags,
-        _lock: Option<LockOwner>,
+        _lock_owner: Option<LockOwner>,
     ) -> asynchronous::Result<ReadResponse> {
         if ino.0 == 2 {
             // All of the file from `offset` on, lent as it is, without a copy. The kernel is

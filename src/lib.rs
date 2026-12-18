@@ -14,6 +14,10 @@
     rust_2018_idioms,
     unreachable_pub
 )]
+// On docs.rs, marks what only exists with a feature or on some platforms. The cfg hidden is
+// std's own, which shows on the methods of `[u8]` that `WriteData` derefs to
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(docsrs, doc(auto_cfg(hide(no_global_oom_handling))))]
 
 use std::cmp::max;
 use std::cmp::min;
