@@ -146,7 +146,10 @@ impl AsyncFilesystem for HelloFS {
 
         for (i, entry) in entries.into_iter().enumerate().skip(offset as usize) {
             // i + 1 means the index of the next entry
-            if builder.add(INodeNo(entry.0), (i + 1) as u64, entry.1, entry.2) {
+            if builder
+                .add((i + 1) as u64, entry.2, INodeNo(entry.0), entry.1)
+                .is_err()
+            {
                 break;
             }
         }

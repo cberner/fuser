@@ -188,6 +188,11 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    /// The context of `req`
+    fn of(req: &Request) -> Self {
+        Self::new(req.uid(), req.gid(), req.pid(), req.unique())
+    }
+
     fn new(uid: Option<u32>, gid: Option<u32>, pid: u32, request_id: RequestId) -> Self {
         Self {
             uid,
@@ -201,18 +206,18 @@ impl RequestContext {
 
     /// The user making the request, or `None` where the kernel withheld it. See
     /// [`Request::uid`] for when that is
-    pub fn user_id(&self) -> Option<u32> {
+    pub fn uid(&self) -> Option<u32> {
         self.uid
     }
 
     /// The group the user belongs to, or `None` where the kernel withheld it. See
     /// [`Request::uid`] for when that is
-    pub fn group_id(&self) -> Option<u32> {
+    pub fn gid(&self) -> Option<u32> {
         self.gid
     }
 
     /// The process ID of the process that made the request
-    pub fn process_id(&self) -> u32 {
+    pub fn pid(&self) -> u32 {
         self.pid
     }
 
@@ -295,12 +300,6 @@ impl RequestContext {
     }
 }
 
-impl From<&Request> for RequestContext {
-    fn from(req: &Request) -> Self {
-        Self::new(req.uid(), req.gid(), req.pid(), req.unique())
-    }
-}
-
 /// Collects the entries that [`AsyncFilesystem::readdir`] answers with.
 ///
 /// `readdir()` is given a builder that is empty, and that has room for as many bytes of
@@ -312,19 +311,30 @@ pub struct DirEntListBuilder {
 }
 
 impl DirEntListBuilder {
-    /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
-    /// A transparent offset value can be provided for each entry. The kernel uses these
-    /// value to request the next entries in further readdir calls
-    #[must_use]
+    /// Adds an entry to the reply.
+    ///
+    /// `name` is the name of the entry, and `ino` and `kind` are the inode it leads to and
+    /// that inode's type.
+    ///
+    /// `offset` is a number that the filesystem chooses for the entry. When the kernel
+    /// wants the entries that come after this one, it calls
+    /// [`readdir`](AsyncFilesystem::readdir) again with this number as its `offset`.
+    ///
+    /// Returns `Err(ListFull)` if the entry did not fit in the reply. The entry was then not
+    /// added, and the filesystem should stop adding entries.
     pub fn add<T: AsRef<OsStr>>(
         &mut self,
-        ino: INodeNo,
         offset: u64,
-        kind: FileType,
         name: T,
-    ) -> bool {
+        ino: INodeNo,
+        kind: FileType,
+    ) -> std::result::Result<(), ListFull> {
         let entry = reply::DirEntry::new(ino, reply::DirEntOffset(offset), kind, name.as_ref());
-        self.entries.push(&entry)
+        if self.entries.push(&entry) {
+            Err(ListFull)
+        } else {
+            Ok(())
+        }
     }
 
     /// Bytes still available for entries in this reply.
@@ -345,6 +355,11 @@ impl DirEntListBuilder {
         DirEntList(self.entries)
     }
 }
+
+/// That an entry did not fit in the reply, from [`DirEntListBuilder::add`] and
+/// [`DirEntPlusListBuilder::add`]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListFull;
 
 /// The entries of a directory: the response from [`AsyncFilesystem::readdir`].
 ///
@@ -373,11 +388,15 @@ impl DirEntPlusListBuilder {
     /// [`readdirplus`](AsyncFilesystem::readdirplus) again with this number as its
     /// `offset`.
     ///
-    /// Returns `true` if the entry did not fit in the reply. The entry was then not added,
-    /// and the filesystem should stop adding entries.
-    #[must_use]
-    pub fn add<T: AsRef<OsStr>>(&mut self, offset: u64, name: T, entry: &EntryResponse) -> bool {
-        self.entries.push(&reply::DirEntryPlus::new(
+    /// Returns `Err(ListFull)` if the entry did not fit in the reply. The entry was then not
+    /// added, and the filesystem should stop adding entries.
+    pub fn add<T: AsRef<OsStr>>(
+        &mut self,
+        offset: u64,
+        name: T,
+        entry: &EntryResponse,
+    ) -> std::result::Result<(), ListFull> {
+        let full = self.entries.push(&reply::DirEntryPlus::new(
             entry.attr.ino,
             entry.generation,
             reply::DirEntOffset(offset),
@@ -385,7 +404,8 @@ impl DirEntPlusListBuilder {
             entry.entry_ttl,
             (&entry.attr).into(),
             entry.attr_ttl,
-        ))
+        ));
+        if full { Err(ListFull) } else { Ok(()) }
     }
 
     /// Bytes still available for entries in this reply.
@@ -487,8 +507,12 @@ impl StatxResponse {
 }
 
 /// What a [`setattr`](AsyncFilesystem::setattr) is to change of a file's attributes: each
-/// one that is set here, and no other
+/// one that is set here, and no other.
+///
+/// It is `#[non_exhaustive]`, so that the attributes of later kernels can be added: create
+/// one with `SetAttr::default()`, as for a test, and set its fields.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct SetAttr {
     /// The permissions, as `chmod(2)` changes them
     pub mode: Option<Mode>,
@@ -665,47 +689,43 @@ impl IoctlResponse {
     }
 }
 
-/// Response from [`AsyncFilesystem::statfs`]
-#[derive(Debug)]
+/// Response from [`AsyncFilesystem::statfs`]: the fields of `statvfs(3)`.
+///
+/// It is `#[non_exhaustive]`: create one with `StatfsResponse::default()`, which describes an
+/// empty filesystem, and set its fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct StatfsResponse {
-    blocks: u64,
-    bfree: u64,
-    bavail: u64,
-    files: u64,
-    ffree: u64,
-    bsize: u32,
-    namelen: u32,
-    frsize: u32,
+    /// The size of the filesystem, in units of `frsize` bytes
+    pub blocks: u64,
+    /// How much of the filesystem is free, in units of `frsize` bytes
+    pub bfree: u64,
+    /// How much of what is free an unprivileged user may use, in units of `frsize` bytes
+    pub bavail: u64,
+    /// The number of inodes
+    pub files: u64,
+    /// How many of the inodes are free
+    pub ffree: u64,
+    /// The preferred size of a read or a write, in bytes
+    pub bsize: u32,
+    /// The greatest length of a file name
+    pub namelen: u32,
+    /// The size of the units of `blocks`, `bfree` and `bavail`, in bytes
+    pub frsize: u32,
 }
 
-impl StatfsResponse {
-    /// The fields of `statvfs(3)`, in the order of [`ReplyStatfs::statfs`]
-    ///
-    /// `blocks` is the size of the filesystem, `bfree` how much of it is free, and `bavail`
-    /// how much of that an unprivileged user may use, each in units of `frsize` bytes
-    /// `files` is the number of inodes, and `ffree` how many of them are free
-    /// `bsize` is the preferred size of a read or write, in bytes
-    /// `namelen` is the greatest length of a file name
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        blocks: u64,
-        bfree: u64,
-        bavail: u64,
-        files: u64,
-        ffree: u64,
-        bsize: u32,
-        namelen: u32,
-        frsize: u32,
-    ) -> Self {
+impl Default for StatfsResponse {
+    /// An empty filesystem, as the default of [`Filesystem::statfs`] describes
+    fn default() -> Self {
         Self {
-            blocks,
-            bfree,
-            bavail,
-            files,
-            ffree,
-            bsize,
-            namelen,
-            frsize,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            bsize: 512,
+            namelen: 255,
+            frsize: 0,
         }
     }
 }
@@ -1209,7 +1229,7 @@ impl<T: AsyncFilesystem> AsyncAdapter<T> {
     /// The context of `req`, which can be interrupted from now on: before its handler
     /// returns, so that an interrupt read sooner, which is passed on again then, finds it
     fn interruptible(&self, req: &Request) -> (RequestContext, InterruptibleRequest) {
-        let context = RequestContext::from(req);
+        let context = RequestContext::of(req);
         let request = InterruptibleRequest {
             interruptible: self.interruptible.clone(),
             request_id: context.request_id,
@@ -2910,8 +2930,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     ///
     /// `builder` is empty, and has room for as many bytes of entries as the kernel asked
     /// for. Add the entries of the directory to it, and stop when
-    /// [`DirEntListBuilder::add`] returns `true`, which says that the reply is full. Then
-    /// return the list that [`DirEntListBuilder::build`] makes. The kernel is sent the
+    /// [`DirEntListBuilder::add`] returns [`ListFull`], which says that the reply is full.
+    /// Then return the list that [`DirEntListBuilder::build`] makes. The kernel is sent the
     /// list that this method returns, and nothing if it returns an error.
     ///
     /// `offset` says where to start. It is 0 at the start of the directory. Otherwise it
@@ -2945,7 +2965,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// `ino`, `file_handle` and `offset` mean what they do for `readdir()`, and `builder`
     /// is used in the same way. It is empty, and has room for as many bytes of entries as
     /// the kernel asked for. Add the entries to it, and stop when
-    /// [`DirEntPlusListBuilder::add`] returns `true`, which says that the reply is full.
+    /// [`DirEntPlusListBuilder::add`] returns [`ListFull`], which says that the reply is full.
     /// Then return the list that [`DirEntPlusListBuilder::build`] makes. The kernel is
     /// sent the list that this method returns, and nothing if it returns an error.
     ///
@@ -2977,7 +2997,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// Some entries do not count:
     ///
     /// * The entries named `.` and `..` never count.
-    /// * An entry that did not fit, for which `add()` returned `true`, does not count.
+    /// * An entry that did not fit, for which `add()` returned `ListFull`, does not count.
     /// * No entry counts if this method returns an error. The method then returns no list,
     ///   so the kernel receives none of the entries, not even those that `add()` accepted.
     ///
@@ -3067,7 +3087,7 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         _context: &RequestContext,
         _ino: INodeNo,
     ) -> impl Future<Output = Result<StatfsResponse>> + Send {
-        async move { Ok(StatfsResponse::new(0, 0, 0, 0, 0, 512, 255, 0)) }
+        async move { Ok(StatfsResponse::default()) }
     }
 
     /// Write everything that the filesystem holds to stable storage, for `syncfs(2)`, and
@@ -3690,7 +3710,7 @@ mod tests {
             _: Option<FileHandle>,
         ) -> Result<AttrResponse> {
             let caller = self.caller.load(Ordering::SeqCst);
-            if ino == INodeNo::ROOT && context.process_id() != caller {
+            if ino == INodeNo::ROOT && context.pid() != caller {
                 return Err(Errno::EIO);
             }
             if ino == ANSWERS || ino == WAITS_AFTER {
@@ -4015,7 +4035,16 @@ mod tests {
             if ino != LINK {
                 return Err(Errno::EIO);
             }
-            Ok(StatfsResponse::new(1, 2, 3, 4, 5, 6, 7, 8))
+            Ok(StatfsResponse {
+                blocks: 1,
+                bfree: 2,
+                bavail: 3,
+                files: 4,
+                ffree: 5,
+                bsize: 6,
+                namelen: 7,
+                frsize: 8,
+            })
         }
 
         async fn access(&self, _: &RequestContext, ino: INodeNo, mask: AccessFlags) -> Result<()> {
@@ -6488,7 +6517,10 @@ mod tests {
             let mut fitted = Vec::new();
             for (index, name) in LISTED.iter().enumerate().skip(offset as usize) {
                 let attr = Self::entry(index).attr;
-                if builder.add(attr.ino, index as u64 + 1, attr.kind, name) {
+                if builder
+                    .add(index as u64 + 1, name, attr.ino, attr.kind)
+                    .is_err()
+                {
                     break;
                 }
                 fitted.push(*name);
@@ -6510,7 +6542,10 @@ mod tests {
         ) -> Result<DirEntPlusList> {
             let mut fitted = Vec::new();
             for (index, name) in LISTED.iter().enumerate().skip(offset as usize) {
-                if builder.add(index as u64 + 1, name, &Self::entry(index)) {
+                if builder
+                    .add(index as u64 + 1, name, &Self::entry(index))
+                    .is_err()
+                {
                     break;
                 }
                 fitted.push(*name);
