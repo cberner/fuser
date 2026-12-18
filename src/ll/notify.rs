@@ -121,6 +121,11 @@ impl<'a> Notification<'a> {
         Self::Bare(NotificationBuf::new())
     }
 
+    /// No payload either, for the same reason as [`Self::new_inc_epoch`]
+    pub(crate) fn new_resend() -> Self {
+        Self::Bare(NotificationBuf::new())
+    }
+
     /// The node ids follow the struct, so the whole notification is built in one buffer
     pub(crate) fn new_prune(inos: &[INodeNo]) -> Result<Self, TryFromIntError> {
         let r = abi::fuse_notify_prune_out {
@@ -257,6 +262,19 @@ mod test {
             .unwrap();
         let expected = vec![
             0x10, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(n, expected);
+    }
+
+    /// The header alone, as for `inc_epoch`
+    #[test]
+    fn resend() {
+        let n = Notification::new_resend()
+            .with_iovec(abi::fuse_notify_code::FUSE_NOTIFY_RESEND, ioslice_to_vec)
+            .unwrap();
+        let expected = vec![
+            0x10, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
         ];
         assert_eq!(n, expected);
