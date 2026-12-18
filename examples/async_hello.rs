@@ -162,7 +162,7 @@ fn main() {
     cfg.mount_options
         .extend([MountOption::RO, MountOption::FSName("hello".to_string())]);
     fuser::mount(
-        AsyncAdapter::new(HelloFS),
+        AsyncAdapter::on_session_threads(HelloFS),
         &args.common_args.mount_point,
         &cfg,
     )

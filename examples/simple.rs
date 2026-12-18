@@ -116,7 +116,8 @@ struct Args {
     n_threads: usize,
 
     /// Serve the filesystem through the async API instead of through `Filesystem`. The
-    /// filesystem is the same one either way
+    /// filesystem is the same one either way. Built with the `tokio` feature, its methods run
+    /// on a tokio runtime, and otherwise on the session threads
     #[clap(long = "async")]
     async_api: bool,
 
@@ -4011,7 +4012,11 @@ fn main() {
     let fs = SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap);
     let result = if args.async_api {
         info!("serving through the async API");
-        let fs = fuser::asynchronous::AsyncAdapter::new(async_api::AsyncSimpleFS::new(fs));
+        let fs = async_api::AsyncSimpleFS::new(fs);
+        #[cfg(feature = "tokio")]
+        let fs = fuser::asynchronous::AsyncAdapter::with_own_runtime(fs);
+        #[cfg(not(feature = "tokio"))]
+        let fs = fuser::asynchronous::AsyncAdapter::on_session_threads(fs);
         fuser::mount(fs, &args.mount_point, &cfg)
     } else {
         fuser::mount(SyncSimpleFS(fs), &args.mount_point, &cfg)

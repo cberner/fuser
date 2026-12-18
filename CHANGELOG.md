@@ -6,11 +6,11 @@ Breaking changes:
 * The `experimental` feature is removed, and the async API is part of every build. Its module is
   renamed from `fuser::experimental` to `fuser::asynchronous`. Remove `"experimental"` from the
   features of a dependency on fuser
-* `TokioAdapter` of the async API is renamed `AsyncAdapter`. It runs the methods of the
-  filesystem as tasks of a tokio runtime only if fuser is built with the new `tokio` feature,
-  which a filesystem that relies on that now turns on. Without the feature tokio is not a
-  dependency, and each method runs on the session thread that read its request, so that
-  requests are handled one at a time unless `Config::n_threads` asks for more threads
+* `TokioAdapter` of the async API is renamed `AsyncAdapter`, and `TokioAdapter::new()` becomes
+  `AsyncAdapter::with_own_runtime()`, which only exists with the new `tokio` feature. Without the
+  feature tokio is not a dependency. The new `AsyncAdapter::on_session_threads()` runs each
+  method on the session thread that read its request instead, so that requests are handled one
+  at a time unless `Config::n_threads` asks for more threads
 * `AsyncFilesystem::read()` of the experimental async API returns a `ReadResponse` instead of
   filling a `Vec<u8>`. `ReadResponse::new()` takes whatever holds the bytes and keeps it until the
   kernel is answered, so that bytes that exist already, as in a cache or in a buffer pool of the
