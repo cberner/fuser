@@ -3,109 +3,38 @@
 ## Unreleased
 
 Breaking changes:
-* The `experimental` feature is removed, and the async API is part of every build. Its module is
-  renamed from `fuser::experimental` to `fuser::asynchronous`. Remove `"experimental"` from the
-  features of a dependency on fuser
-* `TokioAdapter` of the async API is renamed `AsyncAdapter`, and `TokioAdapter::new()` becomes
-  `AsyncAdapter::with_own_runtime()`, which only exists with the new `tokio` feature. Without the
-  feature tokio is not a dependency. The new `AsyncAdapter::on_session_threads()` runs each
-  method on the session thread that read its request instead, so that requests are handled one
-  at a time unless `Config::n_threads` asks for more threads
-* `AsyncFilesystem::read()` of the async API returns a `ReadResponse` instead of filling a
-  `Vec<u8>`. `ReadResponse::new()` takes whatever holds the bytes and keeps it until the kernel is
-  answered, so that bytes that exist already, as in a cache or in a buffer pool of the filesystem's
-  own, are not copied
-* `AsyncFilesystem` of the async API is declared with the `async fn` of the language instead of the
-  `async-trait` crate, which is no longer a dependency. An implementation drops its `#[async_trait]`
-  attribute and is otherwise unchanged. No future is boxed per call any more, and the trait is no
-  longer dyn compatible
-* `LookupResponse::new()` of the async API takes two TTLs instead of one, as
-  `ReplyEntry::entry_with_ttls()` does: the first is for the attributes and the second for the
-  entry. Pass the old TTL as both to keep the old behaviour
-* `LookupResponse` of the async API is renamed `EntryResponse`, as the methods that make an inode
-  answer with it too
-* `GetAttrResponse` of the async API is renamed `AttrResponse`, as `setattr()` answers with it too
-* `AsyncFilesystem::readdir()` of the async API returns its entries as a `DirEntList`, which the new
-  `DirEntListBuilder::build()` makes, instead of leaving them in the builder. An implementation ends
-  with `Ok(builder.build())` in place of `Ok(())`. `DirEntListBuilder` no longer has a lifetime
-  parameter
-* `DirEntListBuilder::add()` of the async API takes the offset and the name first, as
-  `add(offset, name, ino, kind)`, like `DirEntPlusListBuilder::add()`. It returns `Err(ListFull)`
-  for an entry that did not fit, where it returned `true`
-* `RequestContext::user_id()`, `group_id()` and `process_id()` of the async API are renamed
-  `uid()`, `gid()` and `pid()`, as on `Request`. `RequestContext` no longer implements
-  `From<&Request>`
+* The async API is no longer experimental. Remove the `experimental` feature flag, and replace
+  `fuser::experimental` with `fuser::asynchronous`
+* Rename `TokioAdapter` to `AsyncAdapter`, and replace `TokioAdapter::new()` with
+  `AsyncAdapter::with_own_runtime()`, which requires the new `tokio` feature flag
+* `AsyncFilesystem` uses native `async fn` instead of `async-trait`. Remove `#[async_trait]` from
+  implementations
+* `AsyncFilesystem::read()` returns a `ReadResponse` instead of filling a `Vec<u8>`
+* `AsyncFilesystem::readdir()` returns the `DirEntList` that `DirEntListBuilder::build()` makes
+* `DirEntListBuilder::add()` takes `(offset, name, ino, kind)`, and returns `Err(ListFull)` when
+  the reply is full
+* Rename `LookupResponse` to `EntryResponse`, and `GetAttrResponse` to `AttrResponse`
+* `EntryResponse::new()` takes separate attribute and entry TTLs
+* Rename `RequestContext::user_id()`, `group_id()` and `process_id()` to `uid()`, `gid()` and
+  `pid()`
+* Remove `impl From<&Request> for RequestContext`
 
 New features:
-* Add `AsyncFilesystem::forget()` to the async API. It is given single and batched forgets alike, as
-  a slice of `Forget`
-* Add `AsyncFilesystem::open()`, `release()`, `opendir()` and `releasedir()` to the async API, so
-  that an async filesystem can refuse an open, and choose its file handle and `FopenFlags`
-* The async API can open files in passthrough mode, in which the kernel reads and writes a backing
-  file itself. `RequestContext::open_backing()` registers the backing file in `open()`, `create()`
-  or `tmpfile()`, and `OpenResponse::passthrough()` answers with it
-* The async API can interrupt requests. `RequestContext::interruptible()` runs a part of a method
-  that may wait long, such as a wait for a lock or for a server. When the process waiting for the
-  request is signalled, that part is dropped and returns `EINTR`, so that the process can be killed.
-  A method is otherwise never cut short, and nothing within `flush()` is: the kernel asks for a
-  flush only once, and it interrupts every flush of a process that is killed, which closes its files
-  as it dies
-* Add `AsyncFilesystem::init()` and `destroy()` to the async API. `init()` can configure the
-  connection through `KernelConfig`, and fail the mount. `destroy()` runs once no other method does:
-  when the filesystem is unmounted, the requests that still run are interrupted, and their methods
-  are waited for
-* Add `AsyncAdapter::with_runtime()` to the async API, with the `tokio` feature, which runs the
-  filesystem on a tokio runtime of the caller's instead of one that the adapter starts. An adapter
-  can now be dropped in async code, where it used to panic
-* `AsyncFilesystem::lookup()`, `getattr()`, `read()` and `readdir()` have defaults, which answer
-  `ENOSYS` as those of `Filesystem` do, so that an async filesystem implements only the methods
-  it needs
-* Add `AsyncFilesystem::readlink()`, `statfs()` and `access()` to the async API, with the defaults
-  of `Filesystem`: `statfs()` describes an empty filesystem, and the other two answer `ENOSYS`
-* Add `AsyncFilesystem::poll()`, `ioctl()`, `bmap()` and, on macOS, `setvolname()` to the async API,
-  with the defaults of `Filesystem`. `poll()` is given a `PollNotifier` only when something waits
-  for the file, and `ioctl()` answers with an `IoctlResponse`
-* Add `AsyncFilesystem::readdirplus()` to the async API, with the default of `Filesystem`. It adds
-  each entry to a `DirEntPlusListBuilder` as an `EntryResponse`, which is what `lookup()` answers
-  with, and returns the `DirEntPlusList` that the builder makes. The async trait now has every
-  operation of `Filesystem`
-* Add `AsyncFilesystem::setxattr()`, `getxattr()`, `listxattr()` and `removexattr()` to the async
-  API. `getxattr()` returns the value and `listxattr()` the names, and the kernel is answered from
-  them whether it asked for the data or only for its length. `setxattr()` is given its flags as the
-  new `XattrFlags`, and always the whole value: a write at a position within an attribute, which
-  only macOS asks for, is answered `EINVAL`
-* Add `AsyncFilesystem::getlk()`, `setlk()` and `flock()` to the async API, with the defaults of
-  `Filesystem`. The type of a lock is given as the new `LockType`, and `getlk()` answers with the
-  lock that conflicts, as a `LockResponse`, or with `None`
-* Add `AsyncFilesystem::mknod()`, `mkdir()`, `symlink()` and `create()` to the async API, with the
-  defaults of `Filesystem`. Each answers with the `EntryResponse` of what it made, and `create()`
-  with the `OpenResponse` of the open file as well. The permissions and the umask are given as the
-  new `Mode`, and `mknod()` is given the type of file to make as a `FileType`
-* Add `AsyncFilesystem::tmpfile()`, `statx()` and `syncfs()` to the async API, with the defaults of
-  `Filesystem`. `tmpfile()` answers as `create()` does, and `statx()` with a `StatxResponse`, which
-  can report when a file was created
-* Add `AsyncFilesystem::unlink()`, `rmdir()`, `rename()` and `link()` to the async API, with the
-  defaults of `Filesystem`. `rename()` is given the flags of both kinds of rename request, and
-  `link()` answers with the `EntryResponse` of the link
-* Add `AsyncFilesystem::fallocate()`, `lseek()` and `copy_file_range()` to the async API, with the
-  defaults of `Filesystem`. `fallocate()` is given its mode as the new `FallocateFlags`, and
-  `lseek()` what it looks for as the new `Whence`
-* Add `AsyncFilesystem::setattr()` to the async API, with the default of `Filesystem`. The
-  attributes to change are the fields of a `SetAttr` that are set, and it answers with the
-  `AttrResponse` of the file
-* Add `AsyncFilesystem::write()`, `flush()`, `fsync()` and `fsyncdir()` to the async API, with the
-  defaults of `Filesystem`. `write()` is given the data as a `WriteData`, which derefs to the bytes
-  and is the filesystem's to keep, and answers with how many bytes it wrote
-* Add `Request::request_id()`, the name that `RequestContext` of the async API uses too. It
-  replaces `Request::unique()`, which is deprecated
+* Add the remaining `Filesystem` operations to `AsyncFilesystem`. Every method has a default, as
+  in `Filesystem`
+* Add `AsyncAdapter::on_session_threads()`, which runs an `AsyncFilesystem` without tokio
+* Add `AsyncAdapter::with_runtime()`, which runs an `AsyncFilesystem` on an existing tokio runtime
+* Add `RequestContext::interruptible()`, for work that should stop when its request is interrupted
+* Add passthrough support to the async API, via `RequestContext::open_backing()` and
+  `OpenResponse::passthrough()`
+* Add `FallocateFlags`, `LockType`, `Mode`, `Whence` and `XattrFlags`, used by the async API
+* Add `Request::request_id()`, and deprecate `Request::unique()`
 
 Bug fixes:
-* Export the argument type of `Filesystem::batch_forget()`, so that it can be implemented outside
-  the crate. It is renamed from `ForgetOne` to `Forget`, and its `nodeid()` to `ino()`
-* `AsyncFilesystem::read()` may respond with more bytes than were asked for, such as all of the
-  file from the offset on. The kernel is sent as many as it asked for. Such a read used to fail
-  with `EIO`
-* Android: `XattrFlags` and `FallocateFlags` have their named flags, as on Linux
+* Export `Forget`, the argument type of `Filesystem::batch_forget()`, so that it can be
+  implemented
+* Fix `AsyncFilesystem::read()` failing with `EIO` when it returns more data than requested
+* Fix a panic when dropping an `AsyncAdapter` from async code
 
 ## 0.20.0 - 2026-12-13
 
