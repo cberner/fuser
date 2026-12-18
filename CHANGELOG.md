@@ -1,6 +1,10 @@
 # FUSE for Rust - Changelog
 
-## Unreleased
+## 0.21.0 - 2026-12-18
+
+## Async API
+
+This release stabilizes the async API
 
 Breaking changes:
 * The async API is no longer experimental. Remove the `experimental` feature flag, and replace
@@ -37,6 +41,9 @@ Bug fixes:
 * Fix a panic when dropping an `AsyncAdapter` from async code
 
 ## 0.20.0 - 2026-12-13
+
+## Mac support
+This release improves support for MacOS
 
 Breaking changes:
 * `Filesystem::destroy()` takes `&self`, and is called before `FUSE_DESTROY` is answered, as in
