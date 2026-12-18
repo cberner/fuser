@@ -28,6 +28,7 @@ use crate::ll::Errno;
 use crate::ll::ResponseData;
 use crate::ll::ResponseErrno;
 use crate::ll::flags::init_flags::InitFlags;
+use crate::ll::fuse_abi::FUSE_SETXATTR_ACL_KILL_SGID;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::request::RequestError;
 use crate::reply::Reply;
@@ -464,12 +465,9 @@ impl<'a> RequestWithSender<'a> {
                 filesystem.statfs(self.request_header(), self.request.nodeid(), self.reply());
             }
             ll::Operation::SetXAttr(x) => {
-                // The only flag defined here is FUSE_SETXATTR_ACL_KILL_SGID, which asks
-                // the filesystem to drop SGID as part of an ACL update. Filesystem cannot
-                // be told about it yet, and acknowledging a request to drop privileges
-                // without dropping them would leave SGID set on a file the kernel wanted
-                // it cleared on, so refuse the request instead
-                if x.setxattr_flags() != 0 {
+                // A flag the filesystem cannot be told of may ask it to drop privileges, and
+                // acknowledging that without doing so would leave them in place
+                if x.setxattr_flags() & !FUSE_SETXATTR_ACL_KILL_SGID != 0 {
                     return Err(Errno::ENOTSUP);
                 }
                 filesystem.setxattr(
@@ -479,6 +477,7 @@ impl<'a> RequestWithSender<'a> {
                     x.value(),
                     x.flags(),
                     x.position(),
+                    x.setxattr_flags() & FUSE_SETXATTR_ACL_KILL_SGID != 0,
                     self.reply(),
                 );
             }

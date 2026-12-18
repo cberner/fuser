@@ -1939,6 +1939,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         value: &[u8],
         flags: i32,
         position: u32,
+        kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
         // Only macOS sends a position, to write its resource fork in parts
@@ -1952,7 +1953,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         let flags = XattrFlags::from_bits_retain(flags);
         let inner = self.inner.clone();
         self.spawn(async move {
-            let setxattr = inner.setxattr(&context, ino, &name, &value, flags);
+            let setxattr = inner.setxattr(&context, ino, &name, &value, flags, kill_sgid);
             match request.run(setxattr).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
@@ -3125,6 +3126,12 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// `value` is the whole of the attribute. macOS can write its resource fork in parts,
     /// each at a position: that is answered `EINVAL`, without this being called.
     ///
+    /// `kill_sgid` asks for the file's sgid bit to be cleared as `system.posix_acl_access` is
+    /// set, because the caller is neither in the file's group nor has `CAP_FSETID`, as
+    /// `chmod(2)` would. It is only ever set once both `InitFlags::FUSE_POSIX_ACL` and
+    /// `InitFlags::FUSE_SETXATTR_EXT` have been negotiated: a filesystem that asks for the
+    /// former without the latter is never told.
+    ///
     /// The default answers `ENOSYS`, after which the kernel fails every such request itself,
     /// as not supported.
     fn setxattr(
@@ -3134,9 +3141,13 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
         name: &OsStr,
         _value: &[u8],
         flags: XattrFlags,
+        kill_sgid: bool,
     ) -> impl Future<Output = Result<()>> + Send {
         async move {
-            warn!("[Not Implemented] setxattr(ino: {ino:#x?}, name: {name:?}, flags: {flags:?})");
+            warn!(
+                "[Not Implemented] setxattr(ino: {ino:#x?}, name: {name:?}, flags: {flags:?}, \
+                kill_sgid: {kill_sgid})"
+            );
             Err(Errno::ENOSYS)
         }
     }
@@ -4472,6 +4483,7 @@ mod tests {
             name: &OsStr,
             value: &[u8],
             flags: XattrFlags,
+            _: bool,
         ) -> Result<()> {
             let mut attributes = self.0.lock();
             let key = (ino, name.to_os_string());
@@ -6287,7 +6299,7 @@ mod tests {
         let reply = ReplyEmpty::new(RequestId(0), ReplySender::Capture(sent.clone()));
         let (request, name) = (Request::ref_cast(&header), OsStr::new("user.kv"));
 
-        adapter.setxattr(request, INodeNo(2), name, b"a part", 0, 1, reply);
+        adapter.setxattr(request, INodeNo(2), name, b"a part", 0, 1, false, reply);
 
         // What is sent starts with fuse_out_header, which is a length and an error
         let error = i32::from_ne_bytes(sent.lock().unwrap()[4..8].try_into().unwrap());
