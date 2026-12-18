@@ -1717,9 +1717,10 @@ mod op {
 
     /// Synchronize the whole filesystem.
     ///
-    /// The kernel sends this for `syncfs(2)`, and only on connections where it
-    /// propagates that call at all, which are `fuseblk` and virtiofs mounts. It carries
-    /// no arguments beyond the root inode the request is addressed to.
+    /// The kernel sends this for `syncfs(2)` and `sync(2)`, and only on connections where it
+    /// propagates those calls at all: `fuseblk` and virtiofs mounts, and those that negotiated
+    /// `FUSE_HAS_SYNCFS`. It carries no arguments beyond the root inode the request is
+    /// addressed to.
     #[derive(Debug)]
     pub(crate) struct SyncFs<'a> {
         #[expect(dead_code)]

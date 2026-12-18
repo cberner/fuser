@@ -12,6 +12,11 @@ New features:
 * Add `Notifier::prune()`, which asks the kernel to drop inodes that nothing uses from its cache,
   so that it forgets them and the filesystem can free what it keeps for them. It needs ABI 7.45,
   which fuser now declares
+* Add `InitFlags::FUSE_HAS_SYNCFS`, which a filesystem can add in `init()` so that `syncfs(2)` and
+  `sync(2)` reach `syncfs()`. The kernel offers it from ABI 7.47, which fuser now declares, and
+  only to a server that opened `/dev/fuse` with `CAP_SYS_ADMIN`
+* Add `InitFlags::FUSE_HAS_IO_URING_BUFPOOL` and `InitFlags::FUSE_PASSTHROUGH_V2`, which
+  `add_capabilities()` refuses since fuser does not implement them
 
 ## 0.21.0 - 2026-12-18
 
