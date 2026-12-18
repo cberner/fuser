@@ -47,6 +47,10 @@ bitflags! {
         #[cfg(not(target_os = "macos"))]
         const FUSE_READDIRPLUS_AUTO = 1 << 14;
         /// asynchronous direct I/O submission
+        ///
+        /// `O_DIRECT` I/O submitted through AIO or io_uring no longer waits for the
+        /// filesystem's reply, and one that takes several requests has them sent together
+        /// rather than one after another. Requested by default
         #[cfg(not(target_os = "macos"))]
         const FUSE_ASYNC_DIO = 1 << 15;
         /// use writeback cache for buffered writes
@@ -122,6 +126,9 @@ bitflags! {
         #[cfg(not(target_os = "macos"))]
         const FUSE_HANDLE_KILLPRIV_V2 = 1 << 28;
         /// extended setxattr support
+        ///
+        /// What tells [`Filesystem::setxattr`](crate::Filesystem::setxattr) of `kill_sgid`.
+        /// Requested by default
         #[cfg(not(target_os = "macos"))]
         const FUSE_SETXATTR_EXT = 1 << 29;
         /// extended fuse_init_in request
