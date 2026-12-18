@@ -4753,6 +4753,7 @@ mod tests {
     const OWNER: Owner = Owner {
         uid: 1000,
         gid: 100,
+        supplementary_gid: None,
     };
 
     /// `request` as sent by `OWNER`, whose ids follow the inode in its header

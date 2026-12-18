@@ -136,7 +136,9 @@ bitflags! {
         /// filesystem supports per-inode DAX
         #[cfg(not(target_os = "macos"))]
         const FUSE_HAS_INODE_DAX = 1 << 33;
-        /// create with supplementary group
+        /// the requests that create an inode report the group of the directory they create it
+        /// in, where the caller is a member of it through a supplementary group, as
+        /// [`Owner::supplementary_gid`](crate::Owner::supplementary_gid)
         #[cfg(not(target_os = "macos"))]
         const FUSE_CREATE_SUPP_GROUP = 1 << 34;
         /// kernel supports expire-only invalidation

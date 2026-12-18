@@ -18,6 +18,7 @@ use nix::unistd::Uid;
 use serde::Deserialize;
 #[cfg(feature = "serializable")]
 use serde::Serialize;
+use zerocopy::FromBytes;
 
 use crate::Errno;
 use crate::ll::argument::ArgumentIterator;
@@ -37,6 +38,8 @@ pub(crate) enum RequestError {
     ShortRead(usize, usize),
     /// Insufficient argument data.
     InsufficientData,
+    /// Extensions that do not fill the length the header gives them, each within it.
+    MalformedExtensions,
 }
 
 /// Unique ID for a request from the kernel
@@ -219,6 +222,7 @@ impl fmt::Display for RequestError {
                 write!(f, "Short read of FUSE request ({len} < {total})")
             }
             RequestError::InsufficientData => write!(f, "Insufficient argument data"),
+            RequestError::MalformedExtensions => write!(f, "Malformed request extensions"),
         }
     }
 }
@@ -2279,6 +2283,66 @@ impl fmt::Display for Operation<'_> {
     }
 }
 
+/// The extensions that the kernel appends to a request after its arguments, each starting with
+/// a `fuse_ext_header`. It appends them to requests that create an inode, once a capability
+/// that asks for one has been negotiated. They need not be aligned in the request
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Extensions<'a>(&'a [u8]);
+
+impl<'a> Extensions<'a> {
+    /// The type of the first extension, what follows its header, and the extensions after it
+    fn first(self) -> Option<(u32, &'a [u8], Self)> {
+        let (header, _) = abi::fuse_ext_header::read_from_prefix(self.0).ok()?;
+        let size = header.size as usize;
+        if size < size_of::<abi::fuse_ext_header>() || size > self.0.len() {
+            return None;
+        }
+        // The kernel pads each extension to 8 bytes, as total_extlen counts them in
+        let next = size.next_multiple_of(8).min(self.0.len());
+        let body = &self.0[size_of::<abi::fuse_ext_header>()..size];
+        Some((header.type_, body, Self(&self.0[next..])))
+    }
+
+    /// Whether each extension lies within the space the header gives all of them, and they
+    /// fill it
+    fn well_formed(mut self) -> bool {
+        while !self.0.is_empty() {
+            match self.first() {
+                Some((_, _, rest)) => self = rest,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// The supplementary groups of the caller, if the kernel sent any
+    pub(crate) fn supplementary_groups(mut self) -> impl Iterator<Item = u32> + 'a {
+        let ids = self
+            .find_map(|(type_, body)| (type_ == abi::FUSE_EXT_GROUPS).then_some(body))
+            .and_then(|body| {
+                let (groups, ids) = abi::fuse_supp_groups::read_from_prefix(body).ok()?;
+                ids.get(..(groups.nr_groups as usize).checked_mul(size_of::<u32>())?)
+            })
+            .unwrap_or_default();
+        ids.chunks_exact(size_of::<u32>())
+            .map(|id| u32::from_ne_bytes(id.try_into().unwrap()))
+    }
+}
+
+impl<'a> Iterator for Extensions<'a> {
+    /// The type of an extension, and what follows its header
+    type Item = (u32, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some((type_, body, rest)) = self.first() else {
+            self.0 = &[];
+            return None;
+        };
+        *self = rest;
+        Some((type_, body))
+    }
+}
+
 /// Low-level request of a filesystem operation the kernel driver wants to perform.
 #[derive(Debug)]
 pub(crate) struct AnyRequest<'a> {
@@ -2326,9 +2390,32 @@ impl<'a> AnyRequest<'a> {
         let opcode = fuse_opcode::try_from(self.header.opcode).map_err(
             |e: num_enum::TryFromPrimitiveError<_>| RequestError::UnknownOperation(e.number),
         )?;
+        let (arguments, extensions) = self.split()?;
+        if !extensions.well_formed() {
+            return Err(RequestError::MalformedExtensions);
+        }
         // Parse/check operation arguments
-        op::parse(self.header, &opcode, self.data, self.negotiated)
+        op::parse(self.header, &opcode, arguments, self.negotiated)
             .ok_or(RequestError::InsufficientData)
+    }
+
+    /// The extensions the kernel appended to this request: none, if they are not where the
+    /// header says they are
+    pub(crate) fn extensions(&self) -> Extensions<'a> {
+        self.split()
+            .map_or(Extensions(&[]), |(_, extensions)| extensions)
+    }
+
+    /// The arguments of the operation, and the extensions that follow them
+    fn split(&self) -> Result<(&'a [u8], Extensions<'a>), RequestError> {
+        let length = usize::from(self.header.total_extlen) * 8;
+        let at = self
+            .data
+            .len()
+            .checked_sub(length)
+            .ok_or(RequestError::MalformedExtensions)?;
+        let (arguments, extensions) = self.data.split_at(at);
+        Ok((arguments, Extensions(extensions)))
     }
 
     /// Records the capabilities negotiated during INIT, which some later request
@@ -2710,6 +2797,98 @@ mod tests {
         assert!(req.operation().is_err());
     }
 
+    /// A MKDIR of "d" with mode 0o755 under umask 0o22, followed by `extensions`, whose length
+    /// in units of 8 bytes the header gives as `total_extlen`. Aligned for the header, as the
+    /// session's own buffer is, and with the extensions unaligned, as the name leaves them
+    fn mkdir_with(extensions: &[u8], total_extlen: u16) -> (Vec<u64>, usize) {
+        use zerocopy::IntoBytes;
+
+        let len = size_of::<fuse_in_header>() + 8 + 2 + extensions.len();
+        let mut bytes = Vec::new();
+        bytes.extend((len as u32).to_ne_bytes());
+        bytes.extend((fuse_opcode::FUSE_MKDIR as u32).to_ne_bytes());
+        bytes.extend(2u64.to_ne_bytes()); // unique
+        bytes.extend(1u64.to_ne_bytes()); // nodeid
+        bytes.extend([1000u32, 100, 42].map(u32::to_ne_bytes).concat()); // uid, gid, pid
+        bytes.extend(total_extlen.to_ne_bytes());
+        bytes.extend(0u16.to_ne_bytes());
+        bytes.extend([0o755u32, 0o22].map(u32::to_ne_bytes).concat()); // mode, umask
+        bytes.extend(b"d\0");
+        bytes.extend(extensions);
+        let mut words = vec![0u64; len.div_ceil(8)];
+        words.as_mut_bytes()[..len].copy_from_slice(&bytes);
+        (words, len)
+    }
+
+    /// An extension of `size` bytes and type `type_`, whose header is followed by `body`
+    fn extension(size: u32, type_: u32, body: &[u32]) -> Vec<u8> {
+        let mut bytes = [size, type_].map(u32::to_ne_bytes).concat();
+        bytes.extend(body.iter().flat_map(|word| word.to_ne_bytes()));
+        bytes
+    }
+
+    fn parsed(request: &(Vec<u64>, usize)) -> AnyRequest<'_> {
+        use zerocopy::IntoBytes;
+
+        AnyRequest::try_from(&request.0.as_bytes()[..request.1]).unwrap()
+    }
+
+    /// The extensions are cut from the end of the arguments, so the name ends where it did
+    /// without them, and the group comes through whatever comes before it
+    #[test]
+    fn mkdir_with_supplementary_group() {
+        let mut extensions = extension(8, 40, &[]);
+        extensions.extend(extension(16, abi::FUSE_EXT_GROUPS, &[1, 1234]));
+        let request = mkdir_with(&extensions, 3);
+        let request = parsed(&request);
+        match request.operation().unwrap() {
+            Operation::MkDir(x) => {
+                assert_eq!(x.name(), OsStr::new("d"));
+                assert_eq!((x.mode(), x.umask()), (0o755, 0o22));
+            }
+            _ => panic!("Unexpected request operation"),
+        }
+        let groups: Vec<_> = request.extensions().supplementary_groups().collect();
+        assert_eq!(groups, [1234]);
+
+        let request = mkdir_with(&[], 0);
+        let request = parsed(&request);
+        assert!(matches!(request.operation(), Ok(Operation::MkDir(_))));
+        assert_eq!(request.extensions().supplementary_groups().next(), None);
+    }
+
+    /// Extensions that do not fit, or that leave part of the space for them unaccounted for,
+    /// fail the request rather than leave the arguments misread
+    #[test]
+    fn malformed_extensions_are_rejected() {
+        let group = extension(16, abi::FUSE_EXT_GROUPS, &[1, 1234]);
+        let mut short = extension(4, 40, &[]);
+        short.extend([0; 4]);
+        let malformed = [
+            // Longer than the request
+            (group.clone(), 8),
+            // Longer than the space given to them, or shorter than a header
+            (extension(24, abi::FUSE_EXT_GROUPS, &[1, 1234]), 2),
+            (short, 1),
+            // Space left after them
+            ([group.clone(), vec![0; 8]].concat(), 3),
+        ];
+        for (extensions, total_extlen) in malformed {
+            let request = mkdir_with(&extensions, total_extlen);
+            let request = parsed(&request);
+            assert!(
+                matches!(request.operation(), Err(RequestError::MalformedExtensions)),
+                "{extensions:?}, {total_extlen}"
+            );
+        }
+
+        // More groups than the extension holds is no group rather than a misread one
+        let request = mkdir_with(&extension(16, abi::FUSE_EXT_GROUPS, &[2, 1234]), 2);
+        let request = parsed(&request);
+        assert!(request.operation().is_ok());
+        assert_eq!(request.extensions().supplementary_groups().next(), None);
+    }
+
     #[cfg(all(target_endian = "little", not(target_os = "macos")))]
     const OPEN_KILL_SUIDGID_REQUEST: AlignedData<[u8; 48]> = AlignedData([
         0x30, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, // len, opcode
@@ -2870,6 +3049,7 @@ mod tests {
             uid: 0,
             gid: 0,
             pid: 0,
+            total_extlen: 0,
             padding: 0,
         };
         const { assert!(size_of::<fuse_in_header>() + size_of::<fuse_setattr_in>() == 168) };

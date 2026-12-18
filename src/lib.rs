@@ -175,9 +175,6 @@ const UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty()
     // symlink or mknod request. fuser stops parsing at the name, so the security context is
     // dropped and the filesystem creates unlabeled files while believing it labels them
     .union(InitFlags::FUSE_SECURITY_CTX)
-    // Likewise for the fuse_supp_groups extension. Dropping it leaves the filesystem with the
-    // caller's fsgid in exactly the case the extension exists to correct
-    .union(InitFlags::FUSE_CREATE_SUPP_GROUP)
     // Selecting DAX per inode requires FUSE_ATTR_DAX in the flags field of fuse_attr, which
     // fuser sends as padding. On /dev/fuse it also means passthrough extent maps on a DAX
     // device, which need FUSE_PASSTHROUGH_V2
@@ -206,6 +203,12 @@ pub struct Owner {
     pub uid: u32,
     /// Owning group, before any setgid inheritance the filesystem applies
     pub gid: u32,
+    /// The group of the directory the inode is created in, where the caller is a member of it
+    /// through a supplementary group rather than through `gid`. A filesystem that applies
+    /// setgid inheritance itself, keeping the setgid bit of a new file only for a caller in its
+    /// group, needs this to tell as the kernel would. Only reported once
+    /// `InitFlags::FUSE_CREATE_SUPP_GROUP` has been negotiated, and never for a whiteout
+    pub supplementary_gid: Option<u32>,
 }
 
 /// File types
@@ -1798,6 +1801,86 @@ mod tests {
         // A flag that has no name here may ask for privileges to go as well, so the filesystem
         // is not asked to set the attribute without it
         assert_eq!(dispatch_acl_setxattr(kill_sgid | (1 << 1)), vec![]);
+    }
+
+    /// Records the owner of each inode made with `mkdir()`
+    #[cfg(not(target_os = "macos"))]
+    #[derive(Default)]
+    struct OwnerRecorder(std::sync::Mutex<Vec<Owner>>);
+
+    #[cfg(not(target_os = "macos"))]
+    impl Filesystem for OwnerRecorder {
+        fn mkdir(
+            &self,
+            _: &Request,
+            _: INodeNo,
+            _: &OsStr,
+            _: u32,
+            _: u32,
+            owner: Owner,
+            reply: ReplyEntry,
+        ) {
+            self.0.lock().unwrap().push(owner);
+            reply.error(Errno::EEXIST);
+        }
+    }
+
+    /// Dispatches a MKDIR from uid 1000 and gid 100 with the supplementary group extension
+    /// that FUSE_CREATE_SUPP_GROUP adds, if `group` is one, and returns the owner it reaches
+    /// the filesystem with
+    #[cfg(not(target_os = "macos"))]
+    fn dispatch_mkdir(group: Option<u32>) -> Vec<Owner> {
+        // The header, fuse_mkdir_in and the name "d", then the extension
+        #[repr(C, align(8))]
+        struct Aligned([u8; 66]);
+        let mut request = Aligned([0; 66]);
+        let len: u32 = if group.is_some() { 66 } else { 50 };
+        request.0[0..4].copy_from_slice(&len.to_ne_bytes());
+        let opcode = ll::fuse_abi::fuse_opcode::FUSE_MKDIR as u32;
+        request.0[4..8].copy_from_slice(&opcode.to_ne_bytes());
+        request.0[8..16].copy_from_slice(&2u64.to_ne_bytes()); // unique
+        request.0[16..24].copy_from_slice(&1u64.to_ne_bytes()); // nodeid
+        request.0[24..28].copy_from_slice(&1000u32.to_ne_bytes()); // uid
+        request.0[28..32].copy_from_slice(&100u32.to_ne_bytes()); // gid
+        request.0[40..44].copy_from_slice(&0o755u32.to_ne_bytes()); // mode
+        request.0[48] = b'd';
+        if let Some(group) = group {
+            request.0[36..38].copy_from_slice(&2u16.to_ne_bytes()); // total_extlen
+            let extension = [16, ll::fuse_abi::FUSE_EXT_GROUPS, 1, group];
+            request.0[50..66].copy_from_slice(&extension.map(u32::to_ne_bytes).concat());
+        }
+        let negotiated = InitFlags::FUSE_CREATE_SUPP_GROUP;
+        let fs = dispatch_raw(
+            OwnerRecorder::default(),
+            &request.0[..len as usize],
+            negotiated,
+        );
+        fs.0.into_inner().unwrap()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn supplementary_group_reaches_the_owner() {
+        let owner = |supplementary_gid| Owner {
+            uid: 1000,
+            gid: 100,
+            supplementary_gid,
+        };
+        assert_eq!(dispatch_mkdir(Some(1234)), [owner(Some(1234))]);
+        assert_eq!(dispatch_mkdir(None), [owner(None)]);
+
+        // Asking for the extension is no longer refused, now that it reaches the filesystem
+        let mut config = KernelConfig::new(
+            InitFlags::FUSE_CREATE_SUPP_GROUP,
+            65536,
+            Version(7, 47),
+            true,
+            SessionACL::All,
+        );
+        assert_eq!(
+            config.add_capabilities(InitFlags::FUSE_CREATE_SUPP_GROUP),
+            Ok(())
+        );
     }
 
     #[derive(Default)]

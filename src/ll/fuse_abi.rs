@@ -736,8 +736,30 @@ pub(crate) struct fuse_in_header {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) pid: u32,
-    pub(crate) padding: u32,
+    /// How long the extensions at the end of the request are, in units of 8 bytes. Padding,
+    /// and so 0, before ABI 7.38 and on macOS
+    pub(crate) total_extlen: u16,
+    pub(crate) padding: u16,
 }
+
+/// Starts each extension the kernel appends to a request
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_ext_header {
+    /// Of the whole extension, this header included
+    pub(crate) size: u32,
+    pub(crate) type_: u32,
+}
+
+/// The extension with the caller's supplementary groups, `nr_groups` ids that follow it
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_supp_groups {
+    pub(crate) nr_groups: u32,
+}
+
+/// The `type_` of a [`fuse_supp_groups`] extension
+pub(crate) const FUSE_EXT_GROUPS: u32 = 32;
 
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]

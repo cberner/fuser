@@ -122,6 +122,7 @@ impl State {
             gid: caller.gid,
             // No process to name: the NFS client does not say which one is asking
             pid: 0,
+            total_extlen: 0,
             padding: 0,
         };
         let mut request = Vec::with_capacity(len);
@@ -162,6 +163,7 @@ impl State {
             uid: 0,
             gid: 0,
             pid: 0,
+            total_extlen: 0,
             padding: 0,
         };
         let request = [header.as_bytes(), arg.as_bytes()].concat();
