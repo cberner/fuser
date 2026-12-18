@@ -853,6 +853,7 @@ mod test {
             uid: 0,
             gid: 0,
             pid: 0,
+            total_extlen: 0,
             padding: 0,
         }
     }

@@ -9,6 +9,7 @@ Breaking changes:
   asks the filesystem to clear the sgid bit of the file as it sets its access ACL. The kernel
   sets it once `FUSE_POSIX_ACL` and `FUSE_SETXATTR_EXT` are negotiated, where such a request used
   to be answered `ENOTSUP`
+* `Owner` has a new field, `supplementary_gid`
 
 New features:
 * A single `copy_file_range(2)` can copy 4 GiB or more, on kernels with ABI 7.45 or later. Each
@@ -24,6 +25,10 @@ New features:
 * Add `Notifier::resend()`, which asks the kernel to send again every request that the filesystem
   has not answered, for a filesystem that lost some. It needs a kernel that advertises
   `FUSE_HAS_RESEND`, which `add_capabilities()` no longer refuses
+* fuser reads the extensions the kernel appends to requests from ABI 7.38, and
+  `add_capabilities()` no longer refuses `FUSE_CREATE_SUPP_GROUP`. With it, the requests that
+  create an inode report in `Owner::supplementary_gid` the group of the parent directory, where
+  the caller is a member of it through a supplementary group
 
 ## 0.21.0 - 2026-12-18
 

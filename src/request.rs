@@ -730,6 +730,8 @@ impl<'a> RequestWithSender<'a> {
         Owner {
             uid: self.request.header().uid,
             gid: self.request.header().gid,
+            // The kernel sends just the one, and only to the requests that create an inode
+            supplementary_gid: self.request.extensions().supplementary_groups().next(),
         }
     }
 
@@ -964,6 +966,7 @@ mod test {
             uid,
             gid: uid,
             pid: 0,
+            total_extlen: 0,
             padding: 0,
         }
     }

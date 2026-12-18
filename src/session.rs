@@ -1355,6 +1355,7 @@ mod test {
             Some(crate::Owner {
                 uid: nix::unistd::geteuid().as_raw(),
                 gid: nix::unistd::getegid().as_raw(),
+                supplementary_gid: None,
             }),
             "a request that creates an inode must name the owner it should get"
         );
