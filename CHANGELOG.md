@@ -10,6 +10,8 @@ Breaking changes:
   sets it once `FUSE_POSIX_ACL` and `FUSE_SETXATTR_EXT` are negotiated, where such a request used
   to be answered `ENOTSUP`
 * `Owner` has a new field, `supplementary_gid`
+* `mknod()`, `mkdir()`, `symlink()`, `create()` and `tmpfile()` take a `security_contexts`
+  argument, in `Filesystem` and in `AsyncFilesystem`
 
 New features:
 * A single `copy_file_range(2)` can copy 4 GiB or more, on kernels with ABI 7.45 or later. Each
@@ -29,6 +31,10 @@ New features:
   `add_capabilities()` no longer refuses `FUSE_CREATE_SUPP_GROUP`. With it, the requests that
   create an inode report in `Owner::supplementary_gid` the group of the parent directory, where
   the caller is a member of it through a supplementary group
+* `add_capabilities()` no longer refuses `FUSE_SECURITY_CTX` from kernels with ABI 7.38 or later.
+  With it, the requests that create an inode carry the labels that a security module such as
+  SELinux gives the inode, as `SecurityContext`s for the filesystem to store as extended
+  attributes
 
 ## 0.21.0 - 2026-12-18
 

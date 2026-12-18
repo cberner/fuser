@@ -171,10 +171,6 @@ const UNSUPPORTED_CAPABILITIES: InitFlags = InitFlags::empty()
     // Read from a fuse_init_out field fuser leaves zeroed, which makes the kernel refuse the
     // connection unless that happens to match its DAX alignment. Advertised by virtiofs alone
     .union(InitFlags::FUSE_MAP_ALIGNMENT)
-    // The kernel appends a fuse_secctx_header extension after the name of a create, mkdir,
-    // symlink or mknod request. fuser stops parsing at the name, so the security context is
-    // dropped and the filesystem creates unlabeled files while believing it labels them
-    .union(InitFlags::FUSE_SECURITY_CTX)
     // Selecting DAX per inode requires FUSE_ATTR_DAX in the flags field of fuse_attr, which
     // fuser sends as padding. On /dev/fuse it also means passthrough extent maps on a DAX
     // device, which need FUSE_PASSTHROUGH_V2
@@ -209,6 +205,20 @@ pub struct Owner {
     /// group, needs this to tell as the kernel would. Only reported once
     /// `InitFlags::FUSE_CREATE_SUPP_GROUP` has been negotiated, and never for a whiteout
     pub supplementary_gid: Option<u32>,
+}
+
+/// A security label for a newly created inode, from a Linux Security Module such as SELinux.
+///
+/// The filesystem is to give the inode the extended attribute `name` with this `value` as it
+/// creates it, so that nothing sees the inode unlabelled. The kernel sends one to the requests
+/// that create an inode, other than a whiteout, once `InitFlags::FUSE_SECURITY_CTX` has been
+/// negotiated, and only where a module has a label to give.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SecurityContext<'a> {
+    /// The name of the extended attribute, such as `security.selinux`
+    pub name: &'a OsStr,
+    /// The value of the extended attribute, as the module gave it
+    pub value: &'a [u8],
 }
 
 /// File types
@@ -641,6 +651,14 @@ impl KernelConfig {
         };
         #[cfg(target_os = "macos")]
         let conditional = InitFlags::empty();
+        // Before 7.38 the security context came after the arguments with nothing to say where
+        // it starts, rather than as an extension
+        #[cfg(not(target_os = "macos"))]
+        let conditional = if self.kernel_abi < Version(7, 38) {
+            conditional | InitFlags::FUSE_SECURITY_CTX
+        } else {
+            conditional
+        };
         let refused =
             capabilities_to_add & (!self.capabilities | UNSUPPORTED_CAPABILITIES | conditional);
         if !refused.is_empty() {
@@ -863,6 +881,9 @@ pub trait Filesystem: Send + Sync + 'static {
 
     /// Create file node.
     /// Create a regular file, character device, block device, fifo or socket node.
+    ///
+    /// `security_contexts` are the labels the new inode is to have, as extended attributes;
+    /// see [`SecurityContext`]. The same goes for the other requests that create an inode.
     fn mknod(
         &self,
         _req: &Request,
@@ -872,6 +893,7 @@ pub trait Filesystem: Send + Sync + 'static {
         umask: u32,
         rdev: u32,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         warn!(
@@ -890,6 +912,7 @@ pub trait Filesystem: Send + Sync + 'static {
         mode: u32,
         umask: u32,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         warn!(
@@ -918,6 +941,7 @@ pub trait Filesystem: Send + Sync + 'static {
         link_name: &OsStr,
         target: &Path,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         warn!(
@@ -1291,6 +1315,7 @@ pub trait Filesystem: Send + Sync + 'static {
         flags: i32,
         kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         warn!(
@@ -1525,6 +1550,7 @@ pub trait Filesystem: Send + Sync + 'static {
         flags: i32,
         kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         warn!(
@@ -1803,13 +1829,18 @@ mod tests {
         assert_eq!(dispatch_acl_setxattr(kill_sgid | (1 << 1)), vec![]);
     }
 
-    /// Records the owner of each inode made with `mkdir()`
+    /// What `mkdir()` is given about the inode to make: its owner, and the name and value of
+    /// each of its security labels
+    #[cfg(not(target_os = "macos"))]
+    type Creation = (Owner, Vec<(std::ffi::OsString, Vec<u8>)>);
+
+    /// Records what each `mkdir()` is given about the inode to make
     #[cfg(not(target_os = "macos"))]
     #[derive(Default)]
-    struct OwnerRecorder(std::sync::Mutex<Vec<Owner>>);
+    struct CreationRecorder(std::sync::Mutex<Vec<Creation>>);
 
     #[cfg(not(target_os = "macos"))]
-    impl Filesystem for OwnerRecorder {
+    impl Filesystem for CreationRecorder {
         fn mkdir(
             &self,
             _: &Request,
@@ -1818,56 +1849,60 @@ mod tests {
             _: u32,
             _: u32,
             owner: Owner,
+            security_contexts: &[SecurityContext<'_>],
             reply: ReplyEntry,
         ) {
-            self.0.lock().unwrap().push(owner);
+            let labels = security_contexts
+                .iter()
+                .map(|context| (context.name.to_os_string(), context.value.to_vec()))
+                .collect();
+            self.0.lock().unwrap().push((owner, labels));
             reply.error(Errno::EEXIST);
         }
     }
 
-    /// Dispatches a MKDIR from uid 1000 and gid 100 with the supplementary group extension
-    /// that FUSE_CREATE_SUPP_GROUP adds, if `group` is one, and returns the owner it reaches
-    /// the filesystem with
+    /// Dispatches a MKDIR of "d" from uid 1000 and gid 100, with `extensions` after its
+    /// arguments, and returns what the filesystem is given
     #[cfg(not(target_os = "macos"))]
-    fn dispatch_mkdir(group: Option<u32>) -> Vec<Owner> {
-        // The header, fuse_mkdir_in and the name "d", then the extension
+    fn dispatch_mkdir(extensions: &[u8]) -> Vec<Creation> {
+        // The header, fuse_mkdir_in and the name "d", then the extensions, unaligned
         #[repr(C, align(8))]
-        struct Aligned([u8; 66]);
-        let mut request = Aligned([0; 66]);
-        let len: u32 = if group.is_some() { 66 } else { 50 };
-        request.0[0..4].copy_from_slice(&len.to_ne_bytes());
+        struct Aligned([u8; 256]);
+        let mut request = Aligned([0; 256]);
+        let len = 50 + extensions.len();
+        request.0[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
         let opcode = ll::fuse_abi::fuse_opcode::FUSE_MKDIR as u32;
         request.0[4..8].copy_from_slice(&opcode.to_ne_bytes());
         request.0[8..16].copy_from_slice(&2u64.to_ne_bytes()); // unique
         request.0[16..24].copy_from_slice(&1u64.to_ne_bytes()); // nodeid
         request.0[24..28].copy_from_slice(&1000u32.to_ne_bytes()); // uid
         request.0[28..32].copy_from_slice(&100u32.to_ne_bytes()); // gid
+        let total_extlen = (extensions.len() / 8) as u16;
+        request.0[36..38].copy_from_slice(&total_extlen.to_ne_bytes());
         request.0[40..44].copy_from_slice(&0o755u32.to_ne_bytes()); // mode
         request.0[48] = b'd';
-        if let Some(group) = group {
-            request.0[36..38].copy_from_slice(&2u16.to_ne_bytes()); // total_extlen
-            let extension = [16, ll::fuse_abi::FUSE_EXT_GROUPS, 1, group];
-            request.0[50..66].copy_from_slice(&extension.map(u32::to_ne_bytes).concat());
-        }
-        let negotiated = InitFlags::FUSE_CREATE_SUPP_GROUP;
-        let fs = dispatch_raw(
-            OwnerRecorder::default(),
-            &request.0[..len as usize],
-            negotiated,
-        );
+        request.0[50..len].copy_from_slice(extensions);
+        let negotiated = InitFlags::FUSE_CREATE_SUPP_GROUP | InitFlags::FUSE_SECURITY_CTX;
+        let fs = dispatch_raw(CreationRecorder::default(), &request.0[..len], negotiated);
         fs.0.into_inner().unwrap()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn owner(supplementary_gid: Option<u32>) -> Owner {
+        Owner {
+            uid: 1000,
+            gid: 100,
+            supplementary_gid,
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn supplementary_group_reaches_the_owner() {
-        let owner = |supplementary_gid| Owner {
-            uid: 1000,
-            gid: 100,
-            supplementary_gid,
-        };
-        assert_eq!(dispatch_mkdir(Some(1234)), [owner(Some(1234))]);
-        assert_eq!(dispatch_mkdir(None), [owner(None)]);
+        let group = [16, ll::fuse_abi::FUSE_EXT_GROUPS, 1, 1234];
+        let group = group.map(u32::to_ne_bytes).concat();
+        assert_eq!(dispatch_mkdir(&group), [(owner(Some(1234)), vec![])]);
+        assert_eq!(dispatch_mkdir(&[]), [(owner(None), vec![])]);
 
         // Asking for the extension is no longer refused, now that it reaches the filesystem
         let mut config = KernelConfig::new(
@@ -1881,6 +1916,41 @@ mod tests {
             config.add_capabilities(InitFlags::FUSE_CREATE_SUPP_GROUP),
             Ok(())
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn security_context_reaches_the_filesystem() {
+        // As the kernel lays them out: the header, a fuse_secctx, the name and the value
+        // padded to 8 bytes, and here the supplementary group extension after them
+        let mut extensions = [48, 1, 9, 0].map(u32::to_ne_bytes).concat();
+        extensions.extend(b"security.selinux\0u:r:t:s0\0\0\0\0\0\0\0");
+        let group = [16, ll::fuse_abi::FUSE_EXT_GROUPS, 1, 1234];
+        extensions.extend(group.map(u32::to_ne_bytes).concat());
+        let label = ("security.selinux".into(), b"u:r:t:s0\0".to_vec());
+        assert_eq!(
+            dispatch_mkdir(&extensions),
+            [(owner(Some(1234)), vec![label])]
+        );
+
+        // Where no module has a label to give, the kernel sends a header that counts none
+        let none = [8, 0].map(u32::to_ne_bytes).concat();
+        assert_eq!(dispatch_mkdir(&none), [(owner(None), vec![])]);
+
+        // Before ABI 7.38 the kernel sent the label in a layout that fuser does not read
+        let config = |minor| {
+            let capabilities = InitFlags::FUSE_SECURITY_CTX;
+            KernelConfig::new(
+                capabilities,
+                65536,
+                Version(7, minor),
+                true,
+                SessionACL::All,
+            )
+        };
+        let security = InitFlags::FUSE_SECURITY_CTX;
+        assert_eq!(config(38).add_capabilities(security), Ok(()));
+        assert_eq!(config(37).add_capabilities(security), Err(security));
     }
 
     #[derive(Default)]
@@ -2301,10 +2371,10 @@ mod tests {
         assert_eq!(
             config.add_capabilities(
                 InitFlags::FUSE_POSIX_ACL
-                    | InitFlags::FUSE_SECURITY_CTX
+                    | InitFlags::FUSE_OVER_IO_URING
                     | InitFlags::FUSE_ASYNC_DIO
             ),
-            Err(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_SECURITY_CTX)
+            Err(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_OVER_IO_URING)
         );
         assert_eq!(config.requested, before);
     }

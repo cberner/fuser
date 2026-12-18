@@ -761,6 +761,20 @@ pub(crate) struct fuse_supp_groups {
 /// The `type_` of a [`fuse_supp_groups`] extension
 pub(crate) const FUSE_EXT_GROUPS: u32 = 32;
 
+/// The highest `type_` of an extension that holds security contexts. Its header is the
+/// kernel's `fuse_secctx_header`, which has the number of contexts in place of the type, so
+/// that this many [`fuse_secctx`] follow it
+pub(crate) const FUSE_MAX_NR_SECCTX: u32 = 31;
+
+/// One security context, followed by the NUL-terminated name of the xattr it is for, then by
+/// the `size` bytes of the context itself, and then by padding to a multiple of 8 bytes
+#[repr(C)]
+#[derive(Debug, FromBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_secctx {
+    pub(crate) size: u32,
+    pub(crate) padding: u32,
+}
+
 #[repr(C)]
 #[derive(Debug, IntoBytes, KnownLayout, Immutable, FromBytes)]
 pub(crate) struct fuse_out_header {

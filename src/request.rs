@@ -7,6 +7,8 @@
 
 use std::cell::RefCell;
 use std::convert::TryFrom;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ use crate::Forget;
 use crate::Owner;
 use crate::PollNotifier;
 use crate::Request;
+use crate::SecurityContext;
 use crate::channel::ChannelSender;
 use crate::interrupt;
 use crate::interrupt::Begun;
@@ -296,6 +299,7 @@ impl<'a> RequestWithSender<'a> {
                     x.umask(),
                     x.rdev(),
                     self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -307,6 +311,7 @@ impl<'a> RequestWithSender<'a> {
                     x.mode(),
                     x.umask(),
                     self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -333,6 +338,7 @@ impl<'a> RequestWithSender<'a> {
                     x.link_name().as_ref(),
                     Path::new(x.target()),
                     self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -524,6 +530,7 @@ impl<'a> RequestWithSender<'a> {
                     x.flags(),
                     x.kill_suid_gid(),
                     self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -706,6 +713,7 @@ impl<'a> RequestWithSender<'a> {
                     x.flags(),
                     x.kill_suid_gid(),
                     self.owner(),
+                    &self.security_contexts(),
                     self.reply(),
                 );
             }
@@ -733,6 +741,18 @@ impl<'a> RequestWithSender<'a> {
             // The kernel sends just the one, and only to the requests that create an inode
             supplementary_gid: self.request.extensions().supplementary_groups().next(),
         }
+    }
+
+    /// The labels the kernel sent for the inode this request creates
+    fn security_contexts(&self) -> Vec<SecurityContext<'a>> {
+        self.request
+            .extensions()
+            .security_contexts()
+            .map(|(name, value)| SecurityContext {
+                name: OsStr::from_bytes(name),
+                value,
+            })
+            .collect()
     }
 
     /// The owner for the inode a `RENAME_WHITEOUT` leaves behind, and `None` for any other

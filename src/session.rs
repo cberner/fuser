@@ -1283,6 +1283,7 @@ mod test {
                 _mode: u32,
                 _umask: u32,
                 owner: crate::Owner,
+                _security_contexts: &[crate::SecurityContext<'_>],
                 reply: crate::ReplyEntry,
             ) {
                 *self.mkdir_had_uid.lock() = Some(_req.uid().is_some());
@@ -1649,6 +1650,7 @@ mod test {
                 flags: i32,
                 _kill_suid_gid: bool,
                 _owner: crate::Owner,
+                _security_contexts: &[crate::SecurityContext<'_>],
                 reply: ReplyCreate,
             ) {
                 *self.seen.lock() = Some((mode, flags));

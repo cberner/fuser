@@ -62,6 +62,7 @@ use fuser::ReplyStatfs;
 use fuser::ReplyWrite;
 use fuser::ReplyXattr;
 use fuser::Request;
+use fuser::SecurityContext;
 use fuser::SessionACL;
 use fuser::TimeOrNow;
 use fuser::TimeOrNow::Now;
@@ -2869,6 +2870,7 @@ impl Filesystem for SyncSimpleFS {
         _umask: u32,
         rdev: u32,
         owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         reply_entry(
@@ -2885,6 +2887,7 @@ impl Filesystem for SyncSimpleFS {
         mode: u32,
         _umask: u32,
         owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         reply_entry(reply, self.0.mkdir(&req.into(), parent, name, mode, owner));
@@ -2905,6 +2908,7 @@ impl Filesystem for SyncSimpleFS {
         link_name: &OsStr,
         target: &Path,
         owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         reply_entry(
@@ -3099,6 +3103,7 @@ impl Filesystem for SyncSimpleFS {
         flags: i32,
         _kill_suid_gid: bool,
         owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         reply_created(
@@ -3150,6 +3155,7 @@ impl Filesystem for SyncSimpleFS {
         flags: i32,
         _kill_suid_gid: bool,
         owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         reply_created(
@@ -3232,6 +3238,7 @@ mod async_api {
     use fuser::OpenFlags;
     use fuser::Owner;
     use fuser::RenameFlags;
+    use fuser::SecurityContext;
     use fuser::WriteFlags;
     use fuser::asynchronous::AsyncFilesystem;
     use fuser::asynchronous::AttrResponse;
@@ -3380,6 +3387,7 @@ mod async_api {
             _umask: fuser::Mode,
             rdev: u32,
             owner: Owner,
+            _security_contexts: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let fs = self.0.lock().await;
             fs.mknod(
@@ -3401,6 +3409,7 @@ mod async_api {
             mode: fuser::Mode,
             _umask: fuser::Mode,
             owner: Owner,
+            _security_contexts: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let fs = self.0.lock().await;
             // The kernel names no type for a directory to make, so `Filesystem` gives none
@@ -3415,6 +3424,7 @@ mod async_api {
             link_name: &OsStr,
             target: &Path,
             owner: Owner,
+            _security_contexts: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let fs = self.0.lock().await;
             fs.symlink(&context.into(), parent, link_name, target, owner)
@@ -3431,6 +3441,7 @@ mod async_api {
             flags: OpenFlags,
             _kill_suid_gid: bool,
             owner: Owner,
+            _security_contexts: &[SecurityContext<'_>],
         ) -> Result<(EntryResponse, OpenResponse)> {
             let fs = self.0.lock().await;
             fs.create(
@@ -3453,6 +3464,7 @@ mod async_api {
             flags: OpenFlags,
             _kill_suid_gid: bool,
             owner: Owner,
+            _security_contexts: &[SecurityContext<'_>],
         ) -> Result<(EntryResponse, OpenResponse)> {
             let fs = self.0.lock().await;
             fs.tmpfile(

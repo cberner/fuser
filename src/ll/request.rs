@@ -2303,16 +2303,32 @@ impl<'a> Extensions<'a> {
         Some((header.type_, body, Self(&self.0[next..])))
     }
 
-    /// Whether each extension lies within the space the header gives all of them, and they
-    /// fill it
+    /// Whether each extension lies within the space the header gives all of them, they fill
+    /// it, and each security context lies within its extension
     fn well_formed(mut self) -> bool {
         while !self.0.is_empty() {
             match self.first() {
-                Some((_, _, rest)) => self = rest,
+                Some((type_, body, rest)) => {
+                    if type_ <= abi::FUSE_MAX_NR_SECCTX
+                        && SecurityContexts(body).take(type_ as usize).count() != type_ as usize
+                    {
+                        return false;
+                    }
+                    self = rest;
+                }
                 None => return false,
             }
         }
         true
+    }
+
+    /// The security contexts the new inode is to be labelled with, each the name of an xattr
+    /// and its value
+    pub(crate) fn security_contexts(mut self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        let (count, body) = self
+            .find(|&(type_, _)| type_ <= abi::FUSE_MAX_NR_SECCTX)
+            .unwrap_or_default();
+        SecurityContexts(body).take(count as usize)
     }
 
     /// The supplementary groups of the caller, if the kernel sent any
@@ -2340,6 +2356,27 @@ impl<'a> Iterator for Extensions<'a> {
         };
         *self = rest;
         Some((type_, body))
+    }
+}
+
+/// The `fuse_secctx` records that follow the header of a security context extension, as an
+/// xattr name and value each. The header says how many there are; this reads until one does
+/// not fit
+#[derive(Debug, Clone, Copy)]
+struct SecurityContexts<'a>(&'a [u8]);
+
+impl<'a> Iterator for SecurityContexts<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (context, rest) = abi::fuse_secctx::read_from_prefix(self.0).ok()?;
+        let name_length = rest.iter().position(|&byte| byte == 0)?;
+        let value = rest.get(name_length + 1..)?.get(..context.size as usize)?;
+        // Each record is padded to 8 bytes, from a start that is a multiple of 8 into the
+        // extension
+        let length = size_of::<abi::fuse_secctx>() + name_length + 1 + value.len();
+        self.0 = self.0.get(length.next_multiple_of(8)..).unwrap_or_default();
+        Some((&rest[..name_length], value))
     }
 }
 
@@ -2887,6 +2924,69 @@ mod tests {
         let request = parsed(&request);
         assert!(request.operation().is_ok());
         assert_eq!(request.extensions().supplementary_groups().next(), None);
+    }
+
+    /// A security context extension whose header counts `count` contexts, followed by
+    /// `contexts` as the kernel lays them out: each a `fuse_secctx`, the name and the value
+    fn secctx_extension(count: u32, contexts: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in contexts {
+            body.extend([value.len() as u32, 0].map(u32::to_ne_bytes).concat());
+            body.extend(*name);
+            body.push(0);
+            body.extend(*value);
+            body.resize(body.len().next_multiple_of(8), 0);
+        }
+        [extension(8 + body.len() as u32, count, &[]), body].concat()
+    }
+
+    #[test]
+    fn mkdir_with_security_contexts() {
+        let contexts: [(&[u8], &[u8]); 2] = [
+            (b"security.selinux", b"u:r:t:s0\0"),
+            (b"security.SMACK64", b"label"),
+        ];
+        let mut extensions = secctx_extension(2, &contexts);
+        extensions.extend(extension(16, abi::FUSE_EXT_GROUPS, &[1, 1234]));
+        let request = mkdir_with(&extensions, (extensions.len() / 8) as u16);
+        let request = parsed(&request);
+        assert!(matches!(request.operation(), Ok(Operation::MkDir(_))));
+        let found: Vec<_> = request.extensions().security_contexts().collect();
+        assert_eq!(found, contexts);
+        let groups: Vec<_> = request.extensions().supplementary_groups().collect();
+        assert_eq!(groups, [1234]);
+
+        // The kernel sends a header that counts none where no module has a label to give
+        let request = mkdir_with(&secctx_extension(0, &[]), 1);
+        let request = parsed(&request);
+        assert!(matches!(request.operation(), Ok(Operation::MkDir(_))));
+        assert_eq!(request.extensions().security_contexts().next(), None);
+    }
+
+    /// A security context that does not fit its extension fails the request, rather than let
+    /// the inode be made without its label
+    #[test]
+    fn malformed_security_contexts_are_rejected() {
+        let label: (&[u8], &[u8]) = (b"security.selinux", b"u:r:t:s0\0");
+        let mut value_too_long = secctx_extension(1, &[label]);
+        value_too_long[8..12].copy_from_slice(&64u32.to_ne_bytes());
+        let mut unterminated = extension(24, 1, &[0, 0]);
+        unterminated.extend(b"security");
+        let malformed = [
+            // Fewer than the header counts
+            secctx_extension(2, &[label]),
+            value_too_long,
+            // A name without its NUL
+            unterminated,
+        ];
+        for extensions in malformed {
+            let request = mkdir_with(&extensions, (extensions.len() / 8) as u16);
+            let request = parsed(&request);
+            assert!(
+                matches!(request.operation(), Err(RequestError::MalformedExtensions)),
+                "{extensions:?}"
+            );
+        }
     }
 
     #[cfg(all(target_endian = "little", not(target_os = "macos")))]
