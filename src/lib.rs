@@ -70,6 +70,7 @@ pub use crate::poll_events::PollEvents;
 pub use crate::rename_flags::RenameFlags;
 pub use crate::reply::ReplyAttr;
 pub use crate::reply::ReplyBmap;
+pub use crate::reply::ReplyCopyFileRange;
 pub use crate::reply::ReplyCreate;
 pub use crate::reply::ReplyData;
 pub use crate::reply::ReplyDirectory;
@@ -1462,7 +1463,14 @@ pub trait Filesystem: Send + Sync + 'static {
         reply.error(Errno::ENOSYS);
     }
 
-    /// Copy the specified range from the source inode to the destination inode
+    /// Copy `len` bytes from one open file to another, for `copy_file_range(2)`, so that the
+    /// data does not have to pass through the kernel.
+    ///
+    /// Reply with the number of bytes copied. That may be fewer than `len`, for example when the
+    /// source ends first: the caller then asks again for the rest.
+    ///
+    /// A kernel older than ABI 7.45 can only be told of a copy of less than 4 GiB, so for one of
+    /// those `len` is cut down to that.
     fn copy_file_range(
         &self,
         _req: &Request,
@@ -1474,7 +1482,7 @@ pub trait Filesystem: Send + Sync + 'static {
         offset_out: u64,
         len: u64,
         flags: CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopyFileRange,
     ) {
         warn!(
             "[Not Implemented] copy_file_range(ino_in: {ino_in:#x?}, fh_in: {fh_in}, \

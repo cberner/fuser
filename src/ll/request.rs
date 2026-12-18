@@ -1707,6 +1707,12 @@ mod op {
         pub(crate) fn flags(&self) -> CopyFileRangeFlags {
             CopyFileRangeFlags::from_bits_retain(self.arg.flags)
         }
+        /// Whether this is `FUSE_COPY_FILE_RANGE_64`, whose reply counts the bytes copied in
+        /// 64 bits. The kernel sends it first and falls back to `FUSE_COPY_FILE_RANGE`, whose
+        /// reply counts in 32, once it is answered `ENOSYS`
+        pub(crate) fn is_64_bit(&self) -> bool {
+            self.header.opcode == fuse_opcode::FUSE_COPY_FILE_RANGE_64 as u32
+        }
     }
 
     /// Synchronize the whole filesystem.
@@ -1994,10 +2000,12 @@ mod op {
                 header,
                 arg: data.fetch()?,
             }),
-            fuse_opcode::FUSE_COPY_FILE_RANGE => Operation::CopyFileRange(CopyFileRange {
-                header,
-                arg: data.fetch()?,
-            }),
+            fuse_opcode::FUSE_COPY_FILE_RANGE | fuse_opcode::FUSE_COPY_FILE_RANGE_64 => {
+                Operation::CopyFileRange(CopyFileRange {
+                    header,
+                    arg: data.fetch()?,
+                })
+            }
             fuse_opcode::FUSE_SYNCFS => Operation::SyncFs(SyncFs {
                 header,
                 arg: data.fetch()?,
@@ -2247,7 +2255,8 @@ impl fmt::Display for Operation<'_> {
             ),
             Operation::CopyFileRange(x) => write!(
                 f,
-                "COPY_FILE_RANGE src {:?}, dest {:?}, len {}",
+                "COPY_FILE_RANGE{} src {:?}, dest {:?}, len {}",
+                if x.is_64_bit() { "_64" } else { "" },
                 x.src(),
                 x.dest(),
                 x.len()

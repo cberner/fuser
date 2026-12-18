@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+Breaking changes:
+* `Filesystem::copy_file_range()` takes a `ReplyCopyFileRange` instead of a `ReplyWrite`, and
+  answers with `copied()`, which takes the number of bytes copied as a `u64`
+
 New features:
+* A single `copy_file_range(2)` can copy 4 GiB or more, on kernels with ABI 7.45 or later. Each
+  copy used to be cut to just under 4 GiB
 * Add `Notifier::prune()`, which asks the kernel to drop inodes that nothing uses from its cache,
   so that it forgets them and the filesystem can free what it keeps for them. It needs ABI 7.45,
   which fuser now declares

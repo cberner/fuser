@@ -31,12 +31,21 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::request::RequestError;
 use crate::reply::Reply;
+use crate::reply::ReplyCopyFileRange;
 use crate::reply::ReplyDirectory;
 use crate::reply::ReplyDirectoryPlus;
 use crate::reply::ReplyRaw;
 use crate::reply::ReplySender;
 use crate::session::SessionACL;
 use crate::session::SessionEventLoop;
+
+/// The longest copy that a `FUSE_COPY_FILE_RANGE` request is passed on for. Its reply counts
+/// the bytes copied in 32 bits, and an older kernel may ask for more than that, so a copy is cut
+/// down for no more to be copied than the caller is told of. Newer kernels cut the length to
+/// this themselves: the largest multiple of the page size that the reply can hold
+fn max_32_bit_copy_len() -> u64 {
+    u64::from(u32::MAX) & !(page_size::get() as u64 - 1)
+}
 
 /// Request data structure
 #[derive(Debug)]
@@ -656,6 +665,13 @@ impl<'a> RequestWithSender<'a> {
             }
             ll::Operation::CopyFileRange(x) => {
                 let (i, o) = (x.src()?, x.dest()?);
+                let len = if x.is_64_bit() {
+                    x.len()
+                } else {
+                    x.len().min(max_32_bit_copy_len())
+                };
+                let reply =
+                    ReplyCopyFileRange::new(self.request.unique(), self.sender(), x.is_64_bit());
                 filesystem.copy_file_range(
                     self.request_header(),
                     i.inode,
@@ -664,9 +680,9 @@ impl<'a> RequestWithSender<'a> {
                     o.inode,
                     o.file_handle,
                     o.offset,
-                    x.len(),
+                    len,
                     x.flags(),
-                    self.reply(),
+                    reply,
                 );
             }
             ll::Operation::SyncFs(_x) => {
