@@ -170,6 +170,7 @@ pub(crate) enum fuse_opcode {
     FUSE_SYNCFS = 50,
     FUSE_TMPFILE = 51,
     FUSE_STATX = 52,
+    FUSE_COPY_FILE_RANGE_64 = 53,
 
     #[cfg(target_os = "macos")]
     FUSE_SETVOLNAME = 61,
@@ -861,4 +862,12 @@ pub(crate) struct fuse_copy_file_range_in {
     pub(crate) off_out: i64,
     pub(crate) len: u64,
     pub(crate) flags: u64,
+}
+
+/// The reply to `FUSE_COPY_FILE_RANGE_64`. `FUSE_COPY_FILE_RANGE` is answered with a
+/// `fuse_write_out` instead, whose 32 bits cannot count a copy of 4 GiB
+#[repr(C)]
+#[derive(Debug, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct fuse_copy_file_range_out {
+    pub(crate) bytes_copied: u64,
 }

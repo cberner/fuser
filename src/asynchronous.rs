@@ -107,6 +107,7 @@ use crate::PollNotifier;
 use crate::RenameFlags;
 use crate::ReplyAttr;
 use crate::ReplyBmap;
+use crate::ReplyCopyFileRange;
 use crate::ReplyCreate;
 use crate::ReplyData;
 use crate::ReplyDirectory;
@@ -841,14 +842,6 @@ fn seek_whence(whence: i32) -> Option<Whence> {
 #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
 fn seek_whence(_whence: i32) -> Option<Whence> {
     None
-}
-
-/// The longest copy that one `copy_file_range` request is passed on for. The reply holds the
-/// number of bytes copied in 32 bits, and an older kernel may ask for more than that. Newer
-/// kernels cut the length to this themselves: the largest multiple of the page size that the
-/// reply can hold
-fn max_copy_len() -> u64 {
-    u64::from(u32::MAX) & !(page_size::get() as u64 - 1)
 }
 
 /// Answers a request with the entry that its method found or made
@@ -2072,20 +2065,16 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         offset_out: u64,
         len: u64,
         flags: CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopyFileRange,
     ) {
         let (context, request) = self.interruptible(req);
-        // No more is copied than the reply can report. The caller asks again for the rest
-        let len = len.min(max_copy_len());
         let inner = self.inner.clone();
         self.spawn(async move {
             let copy = inner.copy_file_range(
                 &context, ino_in, fh_in, offset_in, ino_out, fh_out, offset_out, len, flags,
             );
             match request.run(copy).await {
-                // More than `len` is a mistake of the filesystem, which the kernel answers
-                // with `EIO`. It is not to wrap around into a count that looks valid
-                Ok(copied) => reply.written(u32::try_from(copied).unwrap_or(u32::MAX)),
+                Ok(copied) => reply.copied(copied),
                 Err(e) => reply.error(e),
             }
         });
@@ -3272,9 +3261,8 @@ pub trait AsyncFilesystem: Send + Sync + 'static {
     /// that were copied. That may be fewer than `len`, for example when the source ends
     /// first: the caller then asks again for the rest.
     ///
-    /// `len` is never more than about 4 GiB, which is the most that the reply to the kernel
-    /// can report. fuser cuts a longer request down to that, so that no more is copied than
-    /// the caller is told of.
+    /// A kernel older than ABI 7.45 can only be told of a copy of less than 4 GiB, so for one
+    /// of those `len` is cut down to that.
     ///
     /// The default answers `ENOSYS`. The kernel then stops asking, and copies by reading
     /// from one file and writing to the other.
@@ -6790,6 +6778,12 @@ mod tests {
         raw_request(fuse_opcode::FUSE_COPY_FILE_RANGE, ino.0, &copy_in)
     }
 
+    /// The same copy as `copy_request()`, as `FUSE_COPY_FILE_RANGE_64` asks for it
+    fn copy_request_64(ino: INodeNo, offset: u64, len: u64) -> AlignedRequest {
+        let copy_in = [FILE_HANDLE.0, offset, 8, DIR_HANDLE.0, 8192, len, 0];
+        raw_request(fuse_opcode::FUSE_COPY_FILE_RANGE_64, ino.0, &copy_in)
+    }
+
     /// An fallocate, an lseek of each kind and a copy reach their methods with what the
     /// kernel sent, and the kernel is answered with what was found or copied, or why not
     #[test]
@@ -6889,6 +6883,32 @@ mod tests {
 
         dispatch(&se, lseek_request(ino, i64::MAX, libc::SEEK_DATA));
         assert_eq!(reply(&mut kernel), (libc::EOVERFLOW, vec![]));
+    }
+
+    /// `FUSE_COPY_FILE_RANGE_64` is answered with a count in 64 bits, as
+    /// `fuse_copy_file_range_out`, so a copy of 4 GiB or more is asked for as it is
+    #[test]
+    fn a_64_bit_copy_is_not_cut_down() {
+        let (sender, ranged) = mpsc::channel();
+        let (se, mut kernel) = event_loop(Ranger(sender));
+        let ino = INodeNo(6);
+        let mut copied = |offset: u64, len: u64| {
+            dispatch(&se, copy_request_64(ino, offset, len));
+            let asked = match ranged.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Ranged::Copy(_, _, len, _) => len,
+                other => panic!("not a copy: {other:?}"),
+            };
+            let (error, copied) = reply(&mut kernel);
+            (asked, error, u64::from_ne_bytes(copied.try_into().unwrap()))
+        };
+        assert_eq!(copied(0, 1 << 33), (1 << 33, 0, 1 << 33));
+        assert_eq!(copied(0, 4096), (4096, 0, 4096));
+        // The kernel answers a count of more than it asked for with `EIO`
+        assert_eq!(copied(MISCOUNTED, 4096), (4096, 0, (1 << 32) + 1));
+
+        dispatch(&se, copy_request_64(FIXED, 0, 1));
+        ranged.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(reply(&mut kernel), (libc::EPERM, vec![]));
     }
 
     /// A filesystem without the methods does nothing to a range, as a `Filesystem` without

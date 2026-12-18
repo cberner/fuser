@@ -482,6 +482,45 @@ impl ReplyWrite {
 }
 
 ///
+/// Copy file range Reply
+///
+#[derive(Debug)]
+pub struct ReplyCopyFileRange {
+    reply: ReplyRaw,
+    /// Whether the request was `FUSE_COPY_FILE_RANGE_64`, whose reply counts in 64 bits
+    is_64_bit: bool,
+}
+
+impl ReplyCopyFileRange {
+    pub(crate) fn new(unique: ll::RequestId, sender: ReplySender, is_64_bit: bool) -> Self {
+        ReplyCopyFileRange {
+            reply: Reply::new(unique, sender),
+            is_64_bit,
+        }
+    }
+
+    /// Reply to a request with the number of bytes copied, which may be fewer than were asked
+    /// for, but not more
+    pub fn copied(self, bytes: u64) {
+        if self.is_64_bit {
+            let response = ll::ResponseStruct::new_copy_file_range(bytes);
+            self.reply.send_ll(&response);
+        } else {
+            // Such a request asks for less than 4 GiB, so a count that does not fit is more
+            // than was asked for, which the kernel answers with `EIO`. It is not to wrap
+            // around into a count that looks valid
+            let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+            self.reply.send_ll(&ll::ResponseStruct::new_write(bytes));
+        }
+    }
+
+    /// Reply to a request with the given error code
+    pub fn error(self, err: Errno) {
+        self.reply.error(err);
+    }
+}
+
+///
 /// Statfs Reply
 ///
 #[derive(Debug)]
@@ -1239,6 +1278,36 @@ mod test {
         });
         let reply: ReplyWrite = Reply::new(ll::RequestId(0xdeadbeef), sender);
         reply.written(0x1122);
+    }
+
+    /// `FUSE_COPY_FILE_RANGE_64` is answered with a 64 bit count, as `fuse_copy_file_range_out`
+    #[test]
+    fn reply_copy_file_range_64() {
+        let sender = ReplySender::Assert(AssertSender {
+            expected: vec![
+                0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+                0x00, 0x00, 0x22, 0x11, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+            ],
+        });
+        let reply = ReplyCopyFileRange::new(ll::RequestId(0xdeadbeef), sender, true);
+        reply.copied(0x5_0000_1122);
+    }
+
+    /// `FUSE_COPY_FILE_RANGE` is answered with the count in 32 bits, as `fuse_write_out`. A
+    /// count that does not fit is not cut down into one that looks valid
+    #[test]
+    fn reply_copy_file_range_32() {
+        for (copied, expected) in [(0x1122, [0x22, 0x11, 0x00, 0x00]), (1 << 32, [0xff; 4])] {
+            let mut bytes = vec![
+                0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+                0x00, 0x00,
+            ];
+            bytes.extend_from_slice(&expected);
+            bytes.extend_from_slice(&[0x00; 4]);
+            let sender = ReplySender::Assert(AssertSender { expected: bytes });
+            let reply = ReplyCopyFileRange::new(ll::RequestId(0xdeadbeef), sender, false);
+            reply.copied(copied);
+        }
     }
 
     #[test]

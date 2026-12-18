@@ -252,6 +252,12 @@ impl ResponseStruct<abi::fuse_lseek_out> {
     }
 }
 
+impl ResponseStruct<abi::fuse_copy_file_range_out> {
+    pub(crate) fn new_copy_file_range(bytes_copied: u64) -> Self {
+        ResponseStruct(abi::fuse_copy_file_range_out { bytes_copied })
+    }
+}
+
 pub(crate) struct ResponseIoctl<'a> {
     out: abi::fuse_ioctl_out,
     iovs: &'a [IoSlice<'a>],

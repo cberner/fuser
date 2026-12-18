@@ -51,6 +51,7 @@ use fuser::OpenFlags;
 use fuser::Owner;
 use fuser::RenameFlags;
 use fuser::ReplyAttr;
+use fuser::ReplyCopyFileRange;
 use fuser::ReplyCreate;
 use fuser::ReplyData;
 use fuser::ReplyDirectory;
@@ -2666,7 +2667,7 @@ impl SimpleFS {
         dest_fh: FileHandle,
         dest_offset: u64,
         size: u64,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u64, Errno> {
         debug!(
             "copy_file_range() called with src=({src_fh}, {src_inode}, {src_offset}) dest=({dest_fh}, {dest_inode}, {dest_offset}) size={size}"
         );
@@ -2726,7 +2727,7 @@ impl SimpleFS {
                             return Err(error.into());
                         }
 
-                        Ok(data.len() as u32)
+                        Ok(data.len() as u64)
                     }
                     _ => Err(Errno::EBADF),
                 }
@@ -3184,21 +3185,21 @@ impl Filesystem for SyncSimpleFS {
         dest_offset: u64,
         size: u64,
         _flags: fuser::CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopyFileRange,
     ) {
-        reply_written(
-            reply,
-            self.0.copy_file_range(
-                &req.into(),
-                src_inode,
-                src_fh,
-                src_offset,
-                dest_inode,
-                dest_fh,
-                dest_offset,
-                size,
-            ),
-        );
+        match self.0.copy_file_range(
+            &req.into(),
+            src_inode,
+            src_fh,
+            src_offset,
+            dest_inode,
+            dest_fh,
+            dest_offset,
+            size,
+        ) {
+            Ok(copied) => reply.copied(copied),
+            Err(error) => reply.error(error),
+        }
     }
 }
 
@@ -3714,7 +3715,6 @@ mod async_api {
                 offset_out,
                 len,
             )
-            .map(u64::from)
         }
 
         #[cfg(target_os = "linux")]
