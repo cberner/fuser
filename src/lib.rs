@@ -1205,6 +1205,12 @@ pub trait Filesystem: Send + Sync + 'static {
     }
 
     /// Set an extended attribute.
+    ///
+    /// `kill_sgid` asks the filesystem to clear the sgid bit of the file as it sets
+    /// `system.posix_acl_access`, because the caller is neither in the file's group nor has
+    /// `CAP_FSETID`, as `chmod(2)` would. It is only ever set once both
+    /// `InitFlags::FUSE_POSIX_ACL` and `InitFlags::FUSE_SETXATTR_EXT` have been negotiated: a
+    /// filesystem that asks for the former without the latter is never told.
     fn setxattr(
         &self,
         _req: &Request,
@@ -1213,11 +1219,12 @@ pub trait Filesystem: Send + Sync + 'static {
         _value: &[u8],
         flags: i32,
         position: u32,
+        kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
         warn!(
             "[Not Implemented] setxattr(ino: {ino:#x?}, name: {name:?}, \
-            flags: {flags:#x?}, position: {position})"
+            flags: {flags:#x?}, position: {position}, kill_sgid: {kill_sgid})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -1685,10 +1692,6 @@ mod tests {
 
     /// Dispatches a SETLKW for the whole file, as `flock(2)` or a POSIX lock, to `fs`
     fn dispatch_setlk<FS: Filesystem>(fs: FS, flock: bool) -> FS {
-        use std::os::fd::OwnedFd;
-        use std::os::unix::net::UnixStream;
-        use std::sync::Arc;
-
         #[repr(C, align(8))]
         struct Aligned([u8; 88]);
         let mut request = Aligned([0; 88]);
@@ -1703,6 +1706,15 @@ mod tests {
         if flock {
             request.0[80..84].copy_from_slice(&ll::fuse_abi::consts::FUSE_LK_FLOCK.to_ne_bytes());
         }
+        dispatch_raw(fs, &request.0, InitFlags::FUSE_FLOCK_LOCKS)
+    }
+
+    /// Dispatches `request`, aligned as the session's own buffer is, to `fs` on a session that
+    /// negotiated `negotiated`
+    fn dispatch_raw<FS: Filesystem>(fs: FS, request: &[u8], negotiated: InitFlags) -> FS {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
 
         let (_kernel, device) = UnixStream::pair().unwrap();
         let fs = Arc::new(session::FilesystemHolder::new(fs));
@@ -1717,15 +1729,78 @@ mod tests {
             filesystem: fs.clone(),
             allowed: SessionACL::All,
             session_owner: nix::unistd::Uid::from_raw(0),
-            negotiated: InitFlags::FUSE_FLOCK_LOCKS,
-            kernel_capabilities: InitFlags::FUSE_FLOCK_LOCKS,
+            negotiated,
+            kernel_capabilities: negotiated,
             kernel_abi: None,
         };
-        request::RequestWithSender::new(se.ch.sender(), &request.0, se.negotiated)
+        request::RequestWithSender::new(se.ch.sender(), request, se.negotiated)
             .unwrap()
             .dispatch(&se);
         drop(se);
         Arc::try_unwrap(fs).ok().unwrap().fs.take().unwrap()
+    }
+
+    /// What reached `setxattr()`: the name, the value, and whether the sgid bit was to go
+    #[cfg(not(target_os = "macos"))]
+    type XattrCall = (std::ffi::OsString, Vec<u8>, bool);
+
+    #[cfg(not(target_os = "macos"))]
+    #[derive(Default)]
+    struct XattrRecorder(std::sync::Mutex<Vec<XattrCall>>);
+
+    #[cfg(not(target_os = "macos"))]
+    impl Filesystem for XattrRecorder {
+        fn setxattr(
+            &self,
+            _: &Request,
+            _: INodeNo,
+            name: &OsStr,
+            value: &[u8],
+            _: i32,
+            _: u32,
+            kill_sgid: bool,
+            reply: ReplyEmpty,
+        ) {
+            let call = (name.to_os_string(), value.to_vec(), kill_sgid);
+            self.0.lock().unwrap().push(call);
+            reply.ok();
+        }
+    }
+
+    /// Dispatches the setxattr of an access ACL that carries `setxattr_flags`, in the layout
+    /// the kernel uses once FUSE_SETXATTR_EXT is negotiated, and returns what reached the
+    /// filesystem
+    #[cfg(not(target_os = "macos"))]
+    fn dispatch_acl_setxattr(setxattr_flags: u32) -> Vec<XattrCall> {
+        const NAME: &[u8; 24] = b"system.posix_acl_access\0";
+        // The header, fuse_setxattr_in and its extension, then the name and the value
+        #[repr(C, align(8))]
+        struct Aligned([u8; 83]);
+        let mut request = Aligned([0; 83]);
+        request.0[0..4].copy_from_slice(&83u32.to_ne_bytes());
+        let opcode = ll::fuse_abi::fuse_opcode::FUSE_SETXATTR as u32;
+        request.0[4..8].copy_from_slice(&opcode.to_ne_bytes());
+        request.0[8..16].copy_from_slice(&2u64.to_ne_bytes()); // unique
+        request.0[16..24].copy_from_slice(&2u64.to_ne_bytes()); // nodeid
+        request.0[40..44].copy_from_slice(&3u32.to_ne_bytes()); // size
+        request.0[48..52].copy_from_slice(&setxattr_flags.to_ne_bytes());
+        request.0[56..80].copy_from_slice(NAME);
+        request.0[80..83].copy_from_slice(b"ACL");
+        let negotiated = InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_SETXATTR_EXT;
+        let fs = dispatch_raw(XattrRecorder::default(), &request.0, negotiated);
+        fs.0.into_inner().unwrap()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn acl_kill_sgid_reaches_setxattr() {
+        let call = |kill_sgid| vec![("system.posix_acl_access".into(), b"ACL".to_vec(), kill_sgid)];
+        assert_eq!(dispatch_acl_setxattr(0), call(false));
+        let kill_sgid = ll::fuse_abi::FUSE_SETXATTR_ACL_KILL_SGID;
+        assert_eq!(dispatch_acl_setxattr(kill_sgid), call(true));
+        // A flag that has no name here may ask for privileges to go as well, so the filesystem
+        // is not asked to set the attribute without it
+        assert_eq!(dispatch_acl_setxattr(kill_sgid | (1 << 1)), vec![]);
     }
 
     #[derive(Default)]

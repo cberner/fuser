@@ -2695,7 +2695,7 @@ mod tests {
                 assert_eq!(x.name(), OsStr::new("user.a"));
                 assert_eq!(x.value(), b"VAL");
                 assert_eq!(x.flags(), 0x11);
-                assert_eq!(x.setxattr_flags(), 1);
+                assert_eq!(x.setxattr_flags(), abi::FUSE_SETXATTR_ACL_KILL_SGID);
             }
             _ => panic!("Unexpected request operation"),
         }

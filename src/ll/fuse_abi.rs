@@ -531,6 +531,10 @@ pub(crate) struct fuse_setxattr_in {
     pub(crate) padding: u32,
 }
 
+/// The one `setxattr_flags` bit: the sgid bit is to be cleared as `system.posix_acl_access` is
+/// set
+pub(crate) const FUSE_SETXATTR_ACL_KILL_SGID: u32 = 1 << 0;
+
 /// Tail of the extended `fuse_setxattr_in`, which the kernel appends to the layout above
 /// once `FUSE_SETXATTR_EXT` has been negotiated. Never sent on macOS, where bit 29 means
 /// `FUSE_CASE_INSENSITIVE` instead

@@ -5,6 +5,10 @@
 Breaking changes:
 * `Filesystem::copy_file_range()` takes a `ReplyCopyFileRange` instead of a `ReplyWrite`, and
   answers with `copied()`, which takes the number of bytes copied as a `u64`
+* `Filesystem::setxattr()` and `AsyncFilesystem::setxattr()` take a `kill_sgid` argument, which
+  asks the filesystem to clear the sgid bit of the file as it sets its access ACL. The kernel
+  sets it once `FUSE_POSIX_ACL` and `FUSE_SETXATTR_EXT` are negotiated, where such a request used
+  to be answered `ENOTSUP`
 
 New features:
 * A single `copy_file_range(2)` can copy 4 GiB or more, on kernels with ABI 7.45 or later. Each

@@ -3058,6 +3058,7 @@ impl Filesystem for SyncSimpleFS {
         value: &[u8],
         _flags: i32,
         _position: u32,
+        _kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
         reply_empty(reply, self.0.setxattr(&req.into(), ino, name, value));
@@ -3644,6 +3645,7 @@ mod async_api {
             name: &OsStr,
             value: &[u8],
             _flags: fuser::XattrFlags,
+            _kill_sgid: bool,
         ) -> Result<()> {
             let fs = self.0.lock().await;
             fs.setxattr(&context.into(), ino, name, value)
