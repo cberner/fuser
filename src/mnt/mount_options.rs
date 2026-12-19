@@ -23,7 +23,6 @@ pub struct Config {
 
 /// Mount options accepted by the FUSE filesystem type
 /// See 'man mount.fuse' for details
-// TODO: add all options that 'man mount.fuse' documents and libfuse supports
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
 pub enum MountOption {
     /// Set the name of the source in mtab
@@ -127,7 +126,7 @@ impl MountOption {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[derive(PartialEq)]
 pub(crate) enum MountOptionGroup {
     KernelOption,
@@ -217,7 +216,7 @@ fn conflicts_with(option: &MountOption) -> Vec<MountOption> {
 }
 
 // Format option to be passed to the kernel
-#[allow(dead_code)]
+#[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit", test))]
 pub(crate) fn option_to_string(option: &MountOption) -> String {
     match option {
         MountOption::FSName(name) => format!("fsname={name}"),
@@ -244,7 +243,7 @@ pub(crate) fn option_to_string(option: &MountOption) -> String {
 // Format option to be passed to a fusermount helper or MFMount(), which split the option
 // list on commas and decode backslash escapes, unlike the kernel, which takes option
 // values verbatim
-#[allow(dead_code)]
+#[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit", test))]
 pub(crate) fn option_to_escaped_string(option: &MountOption) -> String {
     match option {
         // fsname is the only value allowed to contain characters that need escaping,
@@ -254,6 +253,7 @@ pub(crate) fn option_to_escaped_string(option: &MountOption) -> String {
     }
 }
 
+#[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit", test))]
 fn escape_option_value(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for c in value.chars() {
@@ -265,7 +265,7 @@ fn escape_option_value(value: &str) -> String {
     escaped
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn option_group(option: &MountOption) -> MountOptionGroup {
     match option {
         MountOption::FSName(_) => MountOptionGroup::Fusermount,
@@ -290,7 +290,6 @@ pub(crate) fn option_group(option: &MountOption) -> MountOptionGroup {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[allow(dead_code)]
 pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MsFlags> {
     match option {
         MountOption::Dev => Ok(nix::mount::MsFlags::empty()), // There is no option for dev. It's the absence of NoDev
@@ -306,50 +305,6 @@ pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MsF
         MountOption::Async => Ok(nix::mount::MsFlags::empty()),
         MountOption::Sync => Ok(nix::mount::MsFlags::MS_SYNCHRONOUS),
         MountOption::DirSync => Ok(nix::mount::MsFlags::MS_DIRSYNC),
-        option => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid mount option for flag conversion: {option:?}"),
-        )),
-    }
-}
-
-#[cfg_attr(
-    any(
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ),
-    allow(dead_code)
-)]
-#[cfg(any(
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::MntFlags> {
-    match option {
-        MountOption::Dev => Ok(nix::mount::MntFlags::empty()),
-        #[cfg(target_os = "freebsd")]
-        MountOption::NoDev => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NoDev option is not supported on FreeBSD",
-        )),
-        // nix only defines MNT_NODEV for Apple targets
-        #[cfg(not(target_os = "freebsd"))]
-        MountOption::NoDev => Ok(nix::mount::MntFlags::from_bits_retain(libc::MNT_NODEV)),
-        MountOption::Suid => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoSuid => Ok(nix::mount::MntFlags::MNT_NOSUID),
-        MountOption::RW => Ok(nix::mount::MntFlags::empty()),
-        MountOption::RO => Ok(nix::mount::MntFlags::MNT_RDONLY),
-        MountOption::Exec => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoExec => Ok(nix::mount::MntFlags::MNT_NOEXEC),
-        MountOption::Atime => Ok(nix::mount::MntFlags::empty()),
-        MountOption::NoAtime => Ok(nix::mount::MntFlags::MNT_NOATIME),
-        MountOption::Async => Ok(nix::mount::MntFlags::MNT_ASYNC),
-        MountOption::Sync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
-        MountOption::DirSync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
         option => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Invalid mount option for flag conversion: {option:?}"),

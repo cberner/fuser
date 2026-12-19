@@ -1700,7 +1700,6 @@ impl SimpleFS {
         entries.insert(name.as_bytes().to_vec(), (inode.0, attrs.kind));
         self.write_directory_content(parent, &entries);
 
-        // TODO: implement flags
         Ok(self.file_attr(attrs))
     }
 
@@ -2659,7 +2658,6 @@ impl SimpleFS {
         entries.insert(name.as_bytes().to_vec(), (inode.0, attrs.kind));
         self.write_directory_content(parent, &entries);
 
-        // TODO: implement flags
         Ok((
             self.file_attr(attrs),
             Opened {
@@ -4030,7 +4028,6 @@ pub fn check_access(
     // root is allowed to read & write anything
     if uid == 0 {
         // root only allowed to exec if one of the X bits is set
-        // TODO: this code is no-op: `X_OK` is zero.
         access_mask &= AccessFlags::X_OK;
         access_mask &= !AccessFlags::from_bits_retain(access_mask.bits() & (file_mode >> 6));
         access_mask &= !AccessFlags::from_bits_retain(access_mask.bits() & (file_mode >> 3));

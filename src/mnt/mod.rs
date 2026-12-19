@@ -27,7 +27,6 @@ use crate::dev_fuse::DevFuse;
 /// Name what could not be reached, so that a bare "No such file or directory" does not
 /// leave the caller guessing between the mountpoint, the FUSE device and the mount
 /// helper (issue #250).
-#[allow(dead_code)] // Not used with every feature.
 pub(crate) fn context(what: impl std::fmt::Display, err: io::Error) -> io::Error {
     let message = format!("{what}: {err}");
     with_message(err, message)
@@ -36,7 +35,6 @@ pub(crate) fn context(what: impl std::fmt::Display, err: io::Error) -> io::Error
 /// Attach `message` to `err`. An `io::Error` cannot carry both an OS error number and a
 /// message of its own, and callers match on the number, so an OS error is returned as it
 /// came and the message goes to the log instead.
-#[allow(dead_code)] // Not used with every feature.
 pub(crate) fn with_message(err: io::Error, message: String) -> io::Error {
     if err.raw_os_error().is_some() {
         error!("{message}");
@@ -177,17 +175,8 @@ impl MountImpl {
 pub(crate) struct Mount {
     mount_impl: Option<MountImpl>,
     mount_point: PathBuf,
-    /// The FUSE device fd of this mount's kernel connection.
-    #[cfg_attr(
-        any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ),
-        allow(dead_code)
-    )]
+    /// The FUSE device fd of this mount's kernel connection, polled for its end
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fuse_device: Arc<DevFuse>,
 }
 
@@ -223,6 +212,7 @@ impl Mount {
             Mount {
                 mount_impl: Some(mount_impl),
                 mount_point: mountpoint.to_path_buf(),
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 fuse_device: dev_fuse,
             },
         ))

@@ -3,7 +3,6 @@
 //! A request represents information about a filesystem operation the kernel driver wants us to
 //! perform.
 
-use std::convert::TryFrom;
 use std::error;
 use std::fmt;
 use std::fmt::Display;
@@ -150,7 +149,8 @@ impl Display for FileHandle {
 
 /// A newtype for lock owners
 ///
-/// TODO: Document lock lifecycle and how and when to implement file locking.
+/// For POSIX locks it stands for the file table of the process, which its threads share,
+/// and for `flock(2)` locks for the open file description.
 ///
 /// See `Read`, `Write`, `Release`, `Flush`, `GetLk`, `SetLk`, `SetLkW`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -168,7 +168,6 @@ pub(crate) struct Lock {
     // Unfortunately this can't be a std::ops::Range because Range is not Copy:
     // https://github.com/rust-lang/rfcs/issues/2848
     pub(crate) range: (u64, u64),
-    // TODO: Make typ an enum
     pub(crate) typ: i32,
     pub(crate) pid: u32,
 }
@@ -241,11 +240,9 @@ fn validate_off_t(name: &'static str, value: u64) -> Result<(), Errno> {
 
 mod op {
     use std::cmp;
-    use std::convert::TryInto;
     use std::ffi::OsStr;
     use std::fmt::Display;
     use std::mem::offset_of;
-    use std::num::NonZeroU32;
     use std::path::Path;
     use std::time::SystemTime;
 
@@ -526,8 +523,6 @@ mod op {
         pub(crate) fn kill_suid_gid(&self) -> bool {
             self.valid().contains(FattrFlags::FATTR_KILL_SUIDGID)
         }
-
-        // TODO: Why does *set*attr want to have an attr response?
     }
     impl Display for SetAttr<'_> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -911,7 +906,7 @@ mod op {
         pub(crate) fn value(&self) -> &'a [u8] {
             self.value
         }
-        // TODO: Document what are valid flags
+        /// `XATTR_CREATE` and `XATTR_REPLACE`, as setxattr(2) takes them
         pub(crate) fn flags(&self) -> i32 {
             self.arg.flags
         }
@@ -937,42 +932,13 @@ mod op {
         name: &'a OsStr,
     }
 
-    /// Type for [`GetXAttrSizeEnum::GetSize`].
-    ///
-    /// Represents a request from the user to get the size of the data stored in the `XAttr`.
-    #[derive(Debug)]
-    pub(crate) struct GetXAttrSize();
-
-    #[derive(Debug)]
-    /// Return type for [`GetXAttr::size`].
-    pub(crate) enum GetXAttrSizeEnum {
-        /// User is requesting the size of the data stored in the `XAttr`
-        GetSize(GetXAttrSize),
-        /// User is requesting the data stored in the `XAttr`.  If the data will fit
-        /// in this number of bytes it should be returned, otherwise return [`Err(Errno::ERANGE)`].
-        #[allow(dead_code)]
-        Size(NonZeroU32),
-    }
     impl<'a> GetXAttr<'a> {
         /// Name of the `XAttr`
         pub(crate) fn name(&self) -> &'a OsStr {
             self.name
         }
-        /// See [`GetXAttrSizeEnum`].
-        ///
-        /// You only need to check this value as an optimisation where there's a
-        /// cost difference between checking the size of the data stored in an `XAttr`
-        /// and actually providing the data.  Otherwise just call [`reply()`] with the
-        /// data and it will do the right thing.
-        pub(crate) fn size(&self) -> GetXAttrSizeEnum {
-            let s: Result<NonZeroU32, _> = self.arg.size.try_into();
-            match s {
-                Ok(s) => GetXAttrSizeEnum::Size(s),
-                Err(_) => GetXAttrSizeEnum::GetSize(GetXAttrSize()),
-            }
-        }
-        /// The size of the buffer the user has allocated to store the `XAttr` value.
-        pub(crate) fn size_u32(&self) -> u32 {
+        /// The size of the buffer for the value, or 0 to ask for the size of the value
+        pub(crate) fn size(&self) -> u32 {
             self.arg.size
         }
     }
@@ -1154,8 +1120,6 @@ mod op {
     /// anything in `fh`, though that makes it impossible to implement standard conforming
     /// directory stream operations in case the contents of the directory can change
     /// between [`OpenDir`] and [`ReleaseDir`].
-    ///
-    /// TODO: Document how to implement "standard conforming directory stream operations"
     #[derive(Debug)]
     pub(crate) struct OpenDir<'a> {
         #[expect(dead_code)]
@@ -1501,7 +1465,7 @@ mod op {
         pub(crate) fn flags(&self) -> IoctlFlags {
             IoctlFlags::from_bits_retain(self.arg.flags)
         }
-        /// TODO: What does this mean?
+        /// The request number, as the caller passed it to ioctl(2)
         pub(crate) fn command(&self) -> u32 {
             self.arg.cmd
         }
@@ -1539,7 +1503,7 @@ mod op {
         }
     }
 
-    /// `NotifyReply`.  TODO: currently unsupported by fuser
+    /// `NotifyReply`: the answer to a `FUSE_NOTIFY_RETRIEVE`, which fuser never sends
     #[derive(Debug)]
     pub(crate) struct NotifyReply<'a> {
         #[expect(dead_code)]
@@ -1548,7 +1512,7 @@ mod op {
         arg: &'a [u8],
     }
 
-    /// `BatchForget`: TODO: merge with Forget
+    /// `BatchForget`
     #[derive(Debug)]
     pub(crate) struct BatchForget<'a> {
         #[expect(dead_code)]
@@ -1591,9 +1555,9 @@ mod op {
         }
     }
 
-    /// Read directory.
-    ///
-    /// TODO: Document when this is called rather than `ReadDir`
+    /// Read directory entries with their attributes. Sent in place of [`ReadDir`] once
+    /// `FUSE_DO_READDIRPLUS` has been negotiated, or, with `FUSE_READDIRPLUS_AUTO`, when the
+    /// kernel expects the attributes to be wanted
     #[derive(Debug)]
     pub(crate) struct ReadDirPlus<'a> {
         #[expect(dead_code)]
@@ -1613,9 +1577,7 @@ mod op {
         }
     }
 
-    /// Rename a file.
-    ///
-    /// TODO: Document the differences to [`Rename`]
+    /// Rename a file, with the flags of renameat2(2)
     #[derive(Debug)]
     pub(crate) struct Rename2<'a> {
         #[expect(dead_code)]
@@ -1647,9 +1609,8 @@ mod op {
         }
     }
 
-    /// Reposition read/write file offset
-    ///
-    /// TODO: Document when you need to implement this.  Read and Write provide the offset anyway.
+    /// Reposition read/write file offset. Sent only for `SEEK_DATA` and `SEEK_HOLE`: the
+    /// kernel handles the other `whence` values itself
     #[derive(Debug)]
     pub(crate) struct Lseek<'a> {
         #[expect(dead_code)]
@@ -1664,7 +1625,6 @@ mod op {
         pub(crate) fn offset(&self) -> i64 {
             self.arg.offset
         }
-        /// TODO: Make this return an enum
         pub(crate) fn whence(&self) -> i32 {
             self.arg.whence
         }
@@ -1748,15 +1708,6 @@ mod op {
         pub(crate) fn name(&self) -> &'a OsStr {
             self.name
         }
-    }
-
-    /// TODO: Document
-    #[derive(Debug)]
-    pub(crate) struct CuseInit<'a> {
-        #[expect(dead_code)]
-        header: &'a fuse_in_header,
-        #[expect(dead_code)]
-        arg: &'a fuse_init_in,
     }
 
     pub(crate) fn parse<'a>(
@@ -2030,11 +1981,6 @@ mod op {
                 header,
                 name: data.fetch_str()?,
             }),
-
-            fuse_opcode::CUSE_INIT => Operation::CuseInit(CuseInit {
-                header,
-                arg: data.fetch()?,
-            }),
         })
     }
 }
@@ -2095,9 +2041,6 @@ pub(crate) enum Operation<'a> {
 
     #[cfg(target_os = "macos")]
     SetVolName(SetVolName<'a>),
-
-    #[allow(dead_code)]
-    CuseInit(CuseInit<'a>),
 }
 
 impl fmt::Display for Operation<'_> {
@@ -2168,7 +2111,7 @@ impl fmt::Display for Operation<'_> {
                 x.flags()
             ),
             Operation::GetXAttr(x) => {
-                write!(f, "GETXATTR name {:?}, size {:?}", x.name(), x.size())
+                write!(f, "GETXATTR name {:?}, size {}", x.name(), x.size())
             }
             Operation::ListXAttr(x) => write!(f, "LISTXATTR size {}", x.size()),
             Operation::RemoveXAttr(x) => write!(f, "REMOVEXATTR name {:?}", x.name()),
@@ -2277,8 +2220,6 @@ impl fmt::Display for Operation<'_> {
 
             #[cfg(target_os = "macos")]
             Operation::SetVolName(x) => write!(f, "SETVOLNAME name {:?}", x.name()),
-
-            Operation::CuseInit(_) => write!(f, "CUSE_INIT"),
         }
     }
 }
@@ -2529,7 +2470,7 @@ mod tests {
         0xc0, 0xde, 0xba, 0x5e, 0x00, 0x00, 0x00, 0x00, // pid, padding
         0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x08, // major, minor
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // max_readahead, flags
-        0x00, 0x00, 0x00, 0x00, // flags2 //TODO: nonzero data
+        0x00, 0x00, 0x00, 0x00, // flags2
         0x00, 0x00, 0x00, 0x00, // eleven unused fields
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2546,7 +2487,7 @@ mod tests {
         0x5e, 0xba, 0xde, 0xc0, 0x00, 0x00, 0x00, 0x00, // pid, padding
         0x07, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // major, minor
         0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // max_readahead, flags
-        0x00, 0x00, 0x00, 0x00, // flags2 //TODO: nonzero data
+        0x00, 0x00, 0x00, 0x00, // flags2
         0x00, 0x00, 0x00, 0x00, // eleven unused fields
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,

@@ -136,7 +136,6 @@ const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ
 ///
 /// `FUSE_RENAME_SWAP`/`FUSE_RENAME_EXCL` are requested so that `renamex_np(2)` flags reach
 /// `rename()`.
-/// TODO: we should eventually let the filesystem implementation decide which flags to set
 #[cfg(target_os = "macos")]
 const INIT_FLAGS: InitFlags = InitFlags::FUSE_ASYNC_READ
     .union(InitFlags::FUSE_VOL_RENAME)

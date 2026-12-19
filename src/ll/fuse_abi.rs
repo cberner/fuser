@@ -176,8 +176,6 @@ pub(crate) enum fuse_opcode {
 
     #[cfg(target_os = "macos")]
     FUSE_SETVOLNAME = 61,
-
-    CUSE_INIT = 4096,
 }
 
 #[repr(u32)]
@@ -621,29 +619,6 @@ pub(crate) struct fuse_init_out {
     /// Seconds, read by the kernel only with `FUSE_REQUEST_TIMEOUT` (ABI 7.43)
     pub(crate) request_timeout: u16,
     pub(crate) unused: [u16; 11],
-}
-
-#[repr(C)]
-#[derive(Debug, FromBytes, KnownLayout, Immutable)]
-pub(crate) struct cuse_init_in {
-    pub(crate) major: u32,
-    pub(crate) minor: u32,
-    pub(crate) unused: u32,
-    pub(crate) flags: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, KnownLayout, Immutable)]
-pub(crate) struct cuse_init_out {
-    pub(crate) major: u32,
-    pub(crate) minor: u32,
-    pub(crate) unused: u32,
-    pub(crate) flags: u32,
-    pub(crate) max_read: u32,
-    pub(crate) max_write: u32,
-    pub(crate) dev_major: u32, // chardev major
-    pub(crate) dev_minor: u32, // chardev minor
-    pub(crate) spare: [u32; 10],
 }
 
 #[repr(C)]

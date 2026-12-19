@@ -8,7 +8,6 @@
 
 mod common;
 
-use std::convert::TryInto;
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -154,7 +153,6 @@ impl Filesystem for ClockFS {
             eprintln!("Got open for nonexistent inode {ino}");
             reply.error(Errno::ENOENT);
         } else {
-            // TODO: we are supposed to pass file handle here, not ino.
             reply.opened(FileHandle(ino.0), FopenFlags::FOPEN_KEEP_CACHE);
         }
     }
