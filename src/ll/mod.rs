@@ -261,16 +261,58 @@ impl Errno {
         self.0.get()
     }
 }
+/// The error's OS error number, or else the one its kind stands for
 impl From<std::io::Error> for Errno {
     fn from(err: std::io::Error) -> Self {
-        let errno = err.raw_os_error().unwrap_or(0);
-        Errno::from_i32(errno)
+        match err.raw_os_error() {
+            Some(errno) => Errno::from_i32(errno),
+            None => err.kind().into(),
+        }
     }
 }
+/// The error number that std reads as this kind, or `EIO` for a kind that none stands for.
+/// `Unsupported` is `ENOTSUP` rather than `ENOSYS`, which the kernel takes to mean that the
+/// filesystem implements no such operation at all, and stops sending it
 impl From<std::io::ErrorKind> for Errno {
-    fn from(x: std::io::ErrorKind) -> Self {
-        let err: std::io::Error = x.into();
-        err.into()
+    fn from(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::NotFound => Errno::ENOENT,
+            ErrorKind::PermissionDenied => Errno::EACCES,
+            ErrorKind::ConnectionRefused => Errno::ECONNREFUSED,
+            ErrorKind::ConnectionReset => Errno::ECONNRESET,
+            ErrorKind::HostUnreachable => Errno::EHOSTUNREACH,
+            ErrorKind::NetworkUnreachable => Errno::ENETUNREACH,
+            ErrorKind::ConnectionAborted => Errno::ECONNABORTED,
+            ErrorKind::NotConnected => Errno::ENOTCONN,
+            ErrorKind::AddrInUse => Errno::EADDRINUSE,
+            ErrorKind::AddrNotAvailable => Errno::EADDRNOTAVAIL,
+            ErrorKind::NetworkDown => Errno::ENETDOWN,
+            ErrorKind::BrokenPipe => Errno::EPIPE,
+            ErrorKind::AlreadyExists => Errno::EEXIST,
+            ErrorKind::WouldBlock => Errno::EAGAIN,
+            ErrorKind::NotADirectory => Errno::ENOTDIR,
+            ErrorKind::IsADirectory => Errno::EISDIR,
+            ErrorKind::DirectoryNotEmpty => Errno::ENOTEMPTY,
+            ErrorKind::ReadOnlyFilesystem => Errno::EROFS,
+            ErrorKind::StaleNetworkFileHandle => Errno::ESTALE,
+            ErrorKind::InvalidInput => Errno::EINVAL,
+            ErrorKind::TimedOut => Errno::ETIMEDOUT,
+            ErrorKind::StorageFull => Errno::ENOSPC,
+            ErrorKind::NotSeekable => Errno::ESPIPE,
+            ErrorKind::QuotaExceeded => Errno::EDQUOT,
+            ErrorKind::FileTooLarge => Errno::EFBIG,
+            ErrorKind::ResourceBusy => Errno::EBUSY,
+            ErrorKind::ExecutableFileBusy => Errno::ETXTBSY,
+            ErrorKind::Deadlock => Errno::EDEADLK,
+            ErrorKind::CrossesDevices => Errno::EXDEV,
+            ErrorKind::TooManyLinks => Errno::EMLINK,
+            ErrorKind::ArgumentListTooLong => Errno::E2BIG,
+            ErrorKind::Interrupted => Errno::EINTR,
+            ErrorKind::Unsupported => Errno::ENOTSUP,
+            ErrorKind::OutOfMemory => Errno::ENOMEM,
+            _ => Errno::EIO,
+        }
     }
 }
 impl From<Errno> for i32 {
@@ -323,5 +365,47 @@ mod test {
             v.extend_from_slice(x);
         }
         v
+    }
+
+    /// An error made from a kind, as libraries do, says what went wrong as well as one with
+    /// an OS error number does. Each kind became EIO
+    #[test]
+    fn errno_from_error_kind() {
+        use std::io::Error;
+        use std::io::ErrorKind;
+
+        use super::Errno;
+
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::AlreadyExists,
+            ErrorKind::WouldBlock,
+            ErrorKind::NotADirectory,
+            ErrorKind::IsADirectory,
+            ErrorKind::DirectoryNotEmpty,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::InvalidInput,
+            ErrorKind::TimedOut,
+            ErrorKind::StorageFull,
+            ErrorKind::CrossesDevices,
+            ErrorKind::Interrupted,
+            ErrorKind::OutOfMemory,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::NotConnected,
+        ] {
+            let errno = Errno::from(kind);
+            assert_eq!(Error::from_raw_os_error(errno.code()).kind(), kind);
+            assert_eq!(Errno::from(Error::new(kind, "message")), errno, "{kind:?}");
+        }
+        assert_eq!(Errno::from(ErrorKind::Unsupported), Errno::ENOTSUP);
+        assert_eq!(Errno::from(ErrorKind::Other), Errno::EIO);
+        assert_eq!(Errno::from(ErrorKind::UnexpectedEof), Errno::EIO);
+        assert_eq!(Errno::from(Error::other("message")), Errno::EIO);
+        // An OS error keeps its number, though EPERM's kind is EACCES's too
+        assert_eq!(
+            Errno::from(Error::from_raw_os_error(libc::EPERM)),
+            Errno::EPERM
+        );
     }
 }
