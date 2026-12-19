@@ -18,6 +18,8 @@ use serde::Deserialize;
 #[cfg(feature = "serializable")]
 use serde::Serialize;
 use zerocopy::FromBytes;
+use zerocopy::IntoBytes;
+use zerocopy::TryFromBytes;
 
 use crate::Errno;
 use crate::ll::argument::ArgumentIterator;
@@ -2359,9 +2361,8 @@ impl<'a> AnyRequest<'a> {
 
     pub(crate) fn operation(&self) -> Result<Operation<'a>, RequestError> {
         // Parse/check opcode
-        let opcode = fuse_opcode::try_from(self.header.opcode).map_err(
-            |e: num_enum::TryFromPrimitiveError<_>| RequestError::UnknownOperation(e.number),
-        )?;
+        let opcode = fuse_opcode::try_read_from_bytes(self.header.opcode.as_bytes())
+            .map_err(|_| RequestError::UnknownOperation(self.header.opcode))?;
         let (arguments, extensions) = self.split()?;
         if !extensions.well_formed() {
             return Err(RequestError::MalformedExtensions);
@@ -2627,6 +2628,20 @@ mod tests {
         match req.operation().unwrap() {
             Operation::Interrupt(x) => assert_eq!(x.unique(), RequestId(0x1122_3344_5566_7788)),
             _ => panic!("Unexpected request operation"),
+        }
+    }
+
+    #[test]
+    fn unknown_opcode() {
+        // 7 falls in a gap between opcodes, and 0 and 9999 outside them
+        for opcode in [0u32, 7, 9999] {
+            let mut data = INTERRUPT_REQUEST;
+            data[4..8].copy_from_slice(&opcode.to_ne_bytes());
+            let req = AnyRequest::try_from(&data[..]).unwrap();
+            match req.operation() {
+                Err(RequestError::UnknownOperation(x)) => assert_eq!(x, opcode),
+                _ => panic!("Unexpected request parsing result"),
+            }
         }
     }
 

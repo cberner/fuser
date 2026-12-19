@@ -18,6 +18,9 @@ Breaking changes:
 * Requests with an unknown lock type, file type or `lseek()` whence fail with `EINVAL` without
   reaching the filesystem
 
+Minor changes:
+* Remove the `num_enum`, `ref-cast`, `memchr` and `page_size` dependencies
+
 ## 0.22.0 - 2026-12-19
 
 ## ABI features

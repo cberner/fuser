@@ -3,6 +3,7 @@
 //! Helper to decompose a slice of binary data (incoming FUSE request) into multiple data
 //! structures (request arguments).
 
+use std::ffi::CStr;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
@@ -78,9 +79,8 @@ impl<'a> ArgumentIterator<'a> {
     /// Fetch a (zero-terminated) string (can be non-utf8). Returns `None` if there's not enough
     /// data left or no zero-termination could be found.
     pub(crate) fn fetch_str(&mut self) -> Option<&'a OsStr> {
-        let len = memchr::memchr(0, self.data)?;
-        let (out, rest) = self.data.split_at(len);
-        self.data = &rest[1..];
+        let out = CStr::from_bytes_until_nul(self.data).ok()?.to_bytes();
+        self.data = &self.data[out.len() + 1..];
         Some(OsStr::from_bytes(out))
     }
 }

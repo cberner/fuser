@@ -22,11 +22,11 @@
 #![warn(missing_debug_implementations)]
 #![allow(missing_docs)]
 
-use num_enum::TryFromPrimitive;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
+use zerocopy::TryFromBytes;
 
 use crate::ll::flags::fattr_flags::FattrFlags;
 use crate::ll::request::Version;
@@ -120,9 +120,10 @@ pub mod consts {
     pub const FUSE_MIN_READ_BUFFER: usize = 8192;
 }
 
+/// Made from the opcode the kernel sends, by `TryFromBytes`, which the dead code lint cannot see
 #[repr(u32)]
-#[derive(Debug, TryFromPrimitive)]
-#[allow(non_camel_case_types)]
+#[derive(Debug, TryFromBytes)]
+#[allow(non_camel_case_types, dead_code)]
 pub(crate) enum fuse_opcode {
     FUSE_LOOKUP = 1,
     FUSE_FORGET = 2, // no reply
@@ -179,13 +180,15 @@ pub(crate) enum fuse_opcode {
 }
 
 #[repr(u32)]
-#[derive(Debug, TryFromPrimitive)]
+#[derive(Debug)]
 #[allow(non_camel_case_types)]
 pub(crate) enum fuse_notify_code {
     FUSE_POLL = 1,
     FUSE_NOTIFY_INVAL_INODE = 2,
     FUSE_NOTIFY_INVAL_ENTRY = 3,
     FUSE_NOTIFY_STORE = 4,
+    // fuser never sends it
+    #[expect(dead_code)]
     FUSE_NOTIFY_RETRIEVE = 5,
     FUSE_NOTIFY_DELETE = 6,
     FUSE_NOTIFY_RESEND = 7,

@@ -161,6 +161,14 @@ fn default_init_flags(capabilities: InitFlags) -> InitFlags {
 /// What the kernel puts in a request header in place of ids it is not sending.
 pub(crate) const FUSE_INVALID_UIDGID: u32 = u32::MAX;
 
+/// The size of a page of memory, in bytes
+pub(crate) fn page_size() -> usize {
+    match nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE) {
+        Ok(Some(size)) if size > 0 => size as usize,
+        other => panic!("sysconf(PAGE_SIZE) failed: {other:?}"),
+    }
+}
+
 /// Capabilities fuser has no implementation behind, whatever the kernel advertises.
 ///
 /// Negotiating one of these makes the kernel change the protocol in a way fuser gets wrong, or
@@ -740,7 +748,7 @@ impl KernelConfig {
     }
 
     fn max_pages(&self) -> u16 {
-        ((max(self.max_write, self.max_readahead) - 1) / page_size::get() as u32) as u16 + 1
+        ((max(self.max_write, self.max_readahead) - 1) / page_size() as u32) as u16 + 1
     }
 }
 

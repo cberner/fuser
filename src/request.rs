@@ -54,7 +54,7 @@ use crate::session::SessionEventLoop;
 /// down for no more to be copied than the caller is told of. Newer kernels cut the length to
 /// this themselves: the largest multiple of the page size that the reply can hold
 fn max_32_bit_copy_len() -> u64 {
-    u64::from(u32::MAX) & !(page_size::get() as u64 - 1)
+    u64::from(u32::MAX) & !(crate::page_size() as u64 - 1)
 }
 
 /// Request data structure

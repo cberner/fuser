@@ -6893,8 +6893,8 @@ mod tests {
             (asked, error, written)
         };
         // The most that a reply can hold, in whole pages
-        let most = u32::MAX - (page_size::get() as u32 - 1);
-        assert_eq!(most as usize % page_size::get(), 0);
+        let most = u32::MAX - (crate::page_size() as u32 - 1);
+        assert_eq!(most as usize % crate::page_size(), 0);
 
         // As a kernel that does not cut the length itself may ask
         assert_eq!(copied(0, 1 << 33), (u64::from(most), 0, most));
