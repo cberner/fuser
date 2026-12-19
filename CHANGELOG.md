@@ -58,6 +58,8 @@ Bug fixes:
   which was `fuse` instead of `fuse.<subtype>`, as it is for mounts made through fusermount
 * Fix every mount with `MountOption::AutoUnmount` leaving a zombie `fusermount` process behind
   once unmounted, until the process exited
+* Fix `SessionUnmounter::unmount()` doing nothing when the `SessionUnmounter` was taken before
+  `Session::spawn()`: it unmounts the spawned session, which then ends
 
 ## 0.21.0 - 2026-12-18
 

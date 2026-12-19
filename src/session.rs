@@ -363,13 +363,15 @@ impl<FS: Filesystem> Session<FS> {
     /// the filesystem is unmounted and the session is waited for, so that
     /// `Filesystem::destroy` has run when drop returns - except in the cases documented
     /// on [`BackgroundSession`], where the session thread is detached instead.
-    pub fn spawn(self) -> io::Result<BackgroundSession> {
+    pub fn spawn(mut self) -> io::Result<BackgroundSession> {
         let sender = self.ch.sender();
         let fuse_device = self.ch.device();
         let kernel_capabilities = self.kernel_capabilities;
         let kernel_abi = self.proto_version;
-        // Take the fuse_session, so that we can unmount it
-        let mount = std::mem::take(&mut *self.mount.mount.lock());
+        // The mount goes with the handle, still shared with the session's unmounters. The
+        // session thread keeps none, so that it does not unmount when the session ends
+        let mount = std::mem::replace(&mut self.mount.mount, Arc::new(Mutex::new(None)));
+        let mounted = mount.lock().is_some();
         let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let guard = thread::Builder::new()
             .name("fuser-bg".to_string())
@@ -383,12 +385,13 @@ impl<FS: Filesystem> Session<FS> {
             sender,
             fuse_device,
             mount,
+            mounted,
             kernel_capabilities,
             kernel_abi,
         };
         // A mount that completes in the background must be done before the caller uses it.
         // If it fails, dropping the session unmounts what there is and waits for it to end
-        if let Some(mount) = &session.mount {
+        if let Some(mount) = &*session.mount.lock() {
             mount.wait_mounted()?;
         }
         Ok(session)
@@ -669,7 +672,8 @@ impl<FS: Filesystem> Session<FS> {
         self.mount.umount()
     }
 
-    /// Returns a thread-safe object that can be used to unmount the Filesystem
+    /// Returns a thread-safe object that can be used to unmount the Filesystem, here or once
+    /// spawned: unmounting ends the session
     pub fn unmount_callable(&mut self) -> SessionUnmounter {
         SessionUnmounter {
             mount: self.mount.mount.clone(),
@@ -800,8 +804,12 @@ pub struct BackgroundSession {
     sender: ChannelSender,
     /// The FUSE device fd of the session's kernel connection
     fuse_device: Arc<DevFuse>,
-    /// Ensures the filesystem is unmounted when the session ends
-    mount: Option<Mount>,
+    /// Ensures the filesystem is unmounted when the session ends. Shared with the session's
+    /// `SessionUnmounter`s, which may unmount it first
+    mount: Arc<Mutex<Option<Mount>>>,
+    /// Whether the session was mounted when it was spawned, rather than created with
+    /// `Session::from_fd`: then unmounting ends it, whoever unmounts
+    mounted: bool,
     /// Everything the kernel advertised during init, for notifications whose support
     /// depends on it
     kernel_capabilities: InitFlags,
@@ -828,8 +836,10 @@ impl BackgroundSession {
     /// no longer in use. On macOS a filesystem in use is unmounted by force instead,
     /// as when the session is dropped.
     pub fn umount_and_join(mut self) -> io::Result<()> {
-        if let Some(mount) = self.mount.take() {
-            if let Err(err) = mount.umount(self.last_unmount()) {
+        if self.mounted {
+            // Unless a SessionUnmounter got there first
+            let mount = self.mount.lock().take();
+            if let Some(Err(err)) = mount.map(|mount| mount.umount(self.last_unmount())) {
                 // The filesystem is still mounted and the session still running,
                 // so joining would block indefinitely; leave the thread detached,
                 // as before
@@ -921,15 +931,21 @@ impl Drop for BackgroundSession {
         // has run by the time drop returns (issues #239 and #411). Without the
         // join, the process could exit before the detached session thread got
         // around to calling destroy
-        let Some(mount) = self.mount.take() else {
+        if !self.mounted {
             // No mount to remove (Session::from_fd): nothing here can end the
             // session, so joining could block forever; leave the thread detached
             return;
-        };
-        if let Err(err) = mount.umount(self.last_unmount()) {
+        }
+        // Unless a SessionUnmounter got there first
+        let mount = self.mount.lock().take();
+        if let Some(Err(err)) = mount.map(|mount| mount.umount(self.last_unmount())) {
             // Still mounted, so the session is still running and joining would
             // block indefinitely
             warn!("Failed to unmount filesystem during drop: {err}");
+            return;
+        }
+        if self.guard.is_none() {
+            // Joined already, or left detached by umount_and_join or join
             return;
         }
         if self.on_session_thread() {
@@ -2121,6 +2137,39 @@ mod test {
             destroyed.load(std::sync::atomic::Ordering::SeqCst),
             "destroy() must have been called by the time drop returns"
         );
+        ManuallyDrop::into_inner(tmp);
+    }
+
+    /// A SessionUnmounter taken before `spawn()` unmounts the spawned session, which then
+    /// ends. It used to do nothing, the mount having gone to the BackgroundSession
+    #[test]
+    fn unmounter_taken_before_spawn_ends_the_session() {
+        struct DestroyFs {
+            destroyed: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Filesystem for DestroyFs {
+            fn destroy(&self) {
+                self.destroyed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let destroyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fs = DestroyFs {
+            destroyed: destroyed.clone(),
+        };
+        let mut session = Session::new(fs, tmp.path(), &Config::default()).unwrap();
+        let mut unmounter = session.unmount_callable();
+        let bg = session.spawn().unwrap();
+        unmounter.unmount().unwrap();
+
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ended.send(bg.join()));
+        end.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the session must end once it is unmounted")
+            .unwrap();
+        assert!(destroyed.load(std::sync::atomic::Ordering::SeqCst));
         ManuallyDrop::into_inner(tmp);
     }
 
