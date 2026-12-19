@@ -8,7 +8,7 @@ on:
 
 jobs:
   compile:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
       RUSTFLAGS: --deny warnings
@@ -53,7 +53,7 @@ jobs:
           make test_passthrough
 
   ci:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
       RUSTFLAGS: --deny warnings
@@ -215,7 +215,7 @@ jobs:
           log show --last 30m --info --style compact --predicate 'process CONTAINS[c] "macfuse" OR process CONTAINS[c] "fskit" OR subsystem CONTAINS[c] "macfuse" OR subsystem CONTAINS[c] "fskit"' | tail -n 400
 
   freebsd-ci:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Long enough to download every package from a slow mirror when none is cached, which can
     # take 25 minutes, so that the run finishes and caches them
     timeout-minutes: 60
@@ -294,7 +294,7 @@ jobs:
           key: ${{ steps.pkg-key.outputs.key }}
 
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     strategy:
       matrix:
@@ -315,6 +315,12 @@ jobs:
           # verbose: 'true'
 
       - uses: actions/checkout@v4
+
+      # Ubuntu attaches this profile by path, so it also confines the fusermount3 of the test
+      # containers, which Docker leaves unconfined. It denies the check of the mount table that
+      # auto_unmount makes before it unmounts, so the mount of a killed filesystem stays
+      - name: Unload the AppArmor profile of fusermount3
+        run: sudo apparmor_parser -R /etc/apparmor.d/fusermount3
 
       - name: Run tests
         run: INTERACTIVE="" make ${{ matrix.test_group }}
