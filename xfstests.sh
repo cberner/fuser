@@ -22,20 +22,11 @@ DIR=/var/tmp/fuse-xfstests/check-fuser
 mkdir -p $DIR
 cd /code/fuse-xfstests
 
-# requires OFD & POSIX locks. OFD locks are not supported by fuse
-echo "generic/478" >> xfs_excludes.txt
-
-# TODO: requires supporting orphaned files, that have an open file handle, but no links
-echo "generic/484" >> xfs_excludes.txt
-
 # Writes directly to scratch block dev
 echo "generic/062" >> xfs_excludes.txt
 
 # TODO: takes > 10min
 echo "generic/069" >> xfs_excludes.txt
-
-# TODO: needs fallocate which is missing from Linux FUSE driver (https://github.com/libfuse/libfuse/issues/395)
-echo "generic/263" >> xfs_excludes.txt
 
 # TODO: Passes, but takes ~30min
 echo "generic/127" >> xfs_excludes.txt
@@ -43,10 +34,14 @@ echo "generic/127" >> xfs_excludes.txt
 # TODO: requires more complete falloc support. Also fills up the entire hard disk...
 echo "generic/103" >> xfs_excludes.txt
 
-# TODO: requires ulimit support for limiting file size
+# Raising the file size limit is not allowed inside Docker, which drops CAP_SYS_RESOURCE. The
+# test lowers the limit and its cleanup sets it back to unlimited, and the shell's refusal
+# lands in the output. The filesystem's part, a truncate past the limit failing, passes
 echo "generic/394" >> xfs_excludes.txt
 
-# requires BSD lock support, and checks /proc/locks. fuse locks don't seem to show up in /proc/locks
+# Looks for the flock it took in /proc/locks, which inside a PID namespace lists only the
+# locks whose owner is still alive there. The owner is the flock(1) that took the lock and
+# has exited, so inside Docker the lock is never listed, on any filesystem. Passes outside
 echo "generic/504" >> xfs_excludes.txt
 
 # TODO: requires support for system.posix_acl_access xattr sync'ing to file permissions
@@ -79,10 +74,6 @@ echo "generic/003" >> xfs_excludes.txt
 # TODO: Passes, but takes ~10min and writes > 20GB. Needs support for writing files with large holes,
 # for this test to be fast
 echo "generic/130" >> xfs_excludes.txt
-
-# TODO: uses namespaces and inodes don't seem to get mapped properly
-# this test ends up trying to chmod "/" (the root inode)
-echo "generic/317" >> xfs_excludes.txt
 
 # TODO: requires more complete ACL support
 echo "generic/319" >> xfs_excludes.txt
@@ -142,10 +133,10 @@ echo "generic/598" >> xfs_excludes.txt
 # and the OOM killer takes it
 echo "generic/551" >> xfs_excludes.txt
 
-# TODO: requires reporting inode flags through statx, which FUSE_GETATTR has no field for.
-# The kernel fills stx_attributes from its own inode flags, and it never learns about ours,
-# so every flag the test sets reads back as unset. FUSE_STATX (ABI 7.38) carries
-# stx_attributes and would let this run, but fuser does not implement that opcode yet
+# Requires reporting inode flags through statx, which the kernel does not pass on. The example
+# answers FUSE_STATX with stx_attributes set, but the kernel takes only the basic attributes
+# and the birth time from that reply, and fills stx_attributes from its own inode flags, which
+# never learn about ours. So every flag the test sets reads back as unset
 echo "generic/424" >> xfs_excludes.txt
 
 # fsx against hugepage-backed buffers, which cannot be set up here: MADV_COLLAPSE is refused
@@ -165,17 +156,8 @@ echo "generic/631" >> xfs_excludes.txt
 # with its own state, so a file created through one mount is not visible through the other
 echo "generic/732" >> xfs_excludes.txt
 
-# TODO: requires support for shutting the filesystem down
-echo "generic/766" >> xfs_excludes.txt
-
-# Requires atomic writes, which xfs_io in this image cannot request (pwrite -A)
-echo "generic/775" >> xfs_excludes.txt
-echo "generic/778" >> xfs_excludes.txt
-
-# Requires fio, which is not installed in the test image
-echo "generic/774" >> xfs_excludes.txt
-
-# TODO: permission failure invoking FIBMAP
+# FIBMAP is not allowed inside Docker, which drops CAP_SYS_RAWIO. With it the test passes, but
+# to no purpose: the kernel answers FIBMAP itself for a FUSE mount with no block device
 echo "generic/519" >> xfs_excludes.txt
 
 # TODO: Tries to create 50k+ files, which OOMs
@@ -207,6 +189,24 @@ FUSER_EXTRA_MOUNT_OPTIONS="--auto-unmount --dev $FUSER_API_OPTIONS" TEST_DEV="$T
 | tee /code/logs/xfstests.log
 
 export XFSTESTS_EXIT_STATUS=${PIPESTATUS[0]}
+
+# The idmapped mount tests skip themselves on a filesystem that does not allow idmapped mounts,
+# which the example does only with --idmap. That also turns on default_permissions, so they get
+# a run of their own rather than changing who checks access in every other test. generic/645
+# builds a tree of nested user namespaces, and did not finish in 19 minutes. Skipped when
+# the caller named the tests to run
+if [ $# -eq 0 ]
+then
+  FUSER_EXTRA_MOUNT_OPTIONS="--auto-unmount --dev --idmap $FUSER_API_OPTIONS" TEST_DEV="$TEST_DATA_DIR" TEST_DIR="$TEST_DIR" SCRATCH_DEV="$SCRATCH_DATA_DIR" SCRATCH_MNT="$SCRATCH_DIR" \
+  ./check-fuser -g idmapped -e generic/645 \
+  | tee /code/logs/xfstests_idmap.log
+
+  IDMAP_EXIT_STATUS=${PIPESTATUS[0]}
+  if [ "$XFSTESTS_EXIT_STATUS" -eq 0 ]
+  then
+    export XFSTESTS_EXIT_STATUS=$IDMAP_EXIT_STATUS
+  fi
+fi
 
 if [ $XFSTESTS_EXIT_STATUS ]
 then
