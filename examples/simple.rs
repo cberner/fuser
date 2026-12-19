@@ -24,6 +24,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -113,6 +114,11 @@ struct Args {
     /// this filesystem otherwise makes: an idmapped mount has no caller for it to check
     #[clap(long)]
     idmap: bool,
+
+    /// Support POSIX ACLs. The kernel then makes the access checks this filesystem otherwise
+    /// makes, as only it knows what the ACLs allow
+    #[clap(long)]
+    posix_acl: bool,
 
     #[clap(long, default_value_t = 1)]
     n_threads: usize,
@@ -308,12 +314,16 @@ fn parse_xattr_namespace(key: &[u8]) -> Result<XattrNamespace, Errno> {
     return Err(Errno::ENOTSUP);
 }
 
+/// Set once the kernel makes the access checks, with POSIX ACLs. The caller is then treated as
+/// on an idmapped mount, as one this filesystem has nothing to check against
+static KERNEL_CHECKS_ACCESS: AtomicBool = AtomicBool::new(false);
+
 /// Who makes a request, which is who this filesystem makes its checks against. Each of fuser's
 /// two APIs says so with a type of its own, and this holds what both of them say
 #[derive(Clone, Copy)]
 struct Caller {
-    /// The user id of the caller. `None` on an idmapped mount, where the kernel names no caller
-    /// and makes the access checks itself
+    /// The user id of the caller. `None` where the kernel makes the access checks itself: on an
+    /// idmapped mount, which names no caller, and with POSIX ACLs
     uid: Option<u32>,
     /// The group id of the caller, which is `None` whenever `uid` is
     gid: Option<u32>,
@@ -323,10 +333,149 @@ struct Caller {
 
 impl From<&Request> for Caller {
     fn from(request: &Request) -> Self {
-        Caller {
-            uid: request.uid(),
-            gid: request.gid(),
-            pid: request.pid(),
+        Caller::new(request.uid(), request.gid(), request.pid())
+    }
+}
+
+impl Caller {
+    fn new(uid: Option<u32>, gid: Option<u32>, pid: u32) -> Self {
+        if KERNEL_CHECKS_ACCESS.load(Ordering::Relaxed) {
+            return Caller {
+                uid: None,
+                gid: None,
+                pid,
+            };
+        }
+        Caller { uid, gid, pid }
+    }
+}
+
+/// POSIX ACLs, in the form the kernel passes them in once `FUSE_POSIX_ACL` is negotiated. The
+/// kernel enforces them, but leaves this filesystem to keep the permission bits and the access ACL
+/// in step, and to give a new inode what its directory's default ACL calls for
+mod posix_acl {
+    pub(crate) const ACCESS: &[u8] = b"system.posix_acl_access";
+    pub(crate) const DEFAULT: &[u8] = b"system.posix_acl_default";
+
+    const VERSION: u32 = 2;
+    const USER_OBJ: u16 = 0x01;
+    const GROUP_OBJ: u16 = 0x04;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+
+    #[derive(Clone, Copy)]
+    struct Entry {
+        tag: u16,
+        perm: u16,
+        id: u32,
+    }
+
+    /// The entries of an ACL, which the kernel has checked and sorted by tag
+    #[derive(Clone)]
+    pub(crate) struct Acl(Vec<Entry>);
+
+    impl Acl {
+        /// `None` if `value` is not an ACL
+        pub(crate) fn parse(value: &[u8]) -> Option<Acl> {
+            let (version, entries) = value.split_at_checked(4)?;
+            if u32::from_le_bytes(version.try_into().ok()?) != VERSION || entries.len() % 8 != 0 {
+                return None;
+            }
+            let entries = entries
+                .chunks_exact(8)
+                .map(|entry| Entry {
+                    tag: u16::from_le_bytes([entry[0], entry[1]]),
+                    perm: u16::from_le_bytes([entry[2], entry[3]]),
+                    id: u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]),
+                })
+                .collect();
+            Some(Acl(entries))
+        }
+
+        pub(crate) fn to_bytes(&self) -> Vec<u8> {
+            let mut value = VERSION.to_le_bytes().to_vec();
+            for entry in &self.0 {
+                value.extend(entry.tag.to_le_bytes());
+                value.extend(entry.perm.to_le_bytes());
+                value.extend(entry.id.to_le_bytes());
+            }
+            value
+        }
+
+        /// The permission bits that the ACL stands for, and whether they say all that it does,
+        /// which they do unless it names a user or a group. The group bits are the mask's, where
+        /// there is one
+        pub(crate) fn mode(&self) -> (u16, bool) {
+            let mut mode = 0;
+            let mut equivalent = true;
+            for entry in &self.0 {
+                let perm = entry.perm & 0o7;
+                match entry.tag {
+                    USER_OBJ => mode |= perm << 6,
+                    GROUP_OBJ => mode |= perm << 3,
+                    OTHER => mode |= perm,
+                    MASK => {
+                        mode = (mode & !0o070) | (perm << 3);
+                        equivalent = false;
+                    }
+                    _ => equivalent = false,
+                }
+            }
+            (mode, equivalent)
+        }
+
+        /// Gives the entries that the permission bits stand for the bits of `mode`, as chmod
+        /// does
+        pub(crate) fn chmod(&mut self, mode: u16) {
+            let group_class = if self.0.iter().any(|entry| entry.tag == MASK) {
+                MASK
+            } else {
+                GROUP_OBJ
+            };
+            for entry in &mut self.0 {
+                match entry.tag {
+                    USER_OBJ => entry.perm = (mode >> 6) & 0o7,
+                    OTHER => entry.perm = mode & 0o7,
+                    tag if tag == group_class => entry.perm = (mode >> 3) & 0o7,
+                    _ => {}
+                }
+            }
+        }
+
+        /// What a new inode gets from its directory's default ACL, this one, when created with
+        /// the permission bits `mode`: the bits it is given, which are those both allow, and
+        /// its access ACL, unless those bits say all of it
+        pub(crate) fn inherit(&self, mode: u16) -> (u16, Option<Acl>) {
+            let mut acl = self.clone();
+            let mut bits = mode & 0o777;
+            let mut equivalent = true;
+            let mut group_class = None;
+            for (index, entry) in acl.0.iter_mut().enumerate() {
+                match entry.tag {
+                    USER_OBJ => {
+                        entry.perm &= bits >> 6;
+                        bits &= (entry.perm << 6) | 0o077;
+                    }
+                    OTHER => {
+                        entry.perm &= bits & 0o7;
+                        bits &= entry.perm | 0o770;
+                    }
+                    GROUP_OBJ => {
+                        group_class.get_or_insert(index);
+                    }
+                    MASK => {
+                        group_class = Some(index);
+                        equivalent = false;
+                    }
+                    _ => equivalent = false,
+                }
+            }
+            if let Some(index) = group_class {
+                let entry = &mut acl.0[index];
+                entry.perm &= (bits >> 3) & 0o7;
+                bits &= (entry.perm << 3) | 0o707;
+            }
+            ((mode & !0o777) | bits, (!equivalent).then_some(acl))
         }
     }
 }
@@ -698,10 +847,18 @@ struct SimpleFS {
     killpriv_negotiated: bool,
     /// Whether the mount may be idmapped, and so whether it has a caller to check at all
     idmapped: bool,
+    /// Whether POSIX ACLs are supported
+    posix_acl: bool,
 }
 
 impl SimpleFS {
-    fn new(data_dir: String, direct_io: bool, suid_support: bool, idmap: bool) -> SimpleFS {
+    fn new(
+        data_dir: String,
+        direct_io: bool,
+        suid_support: bool,
+        idmap: bool,
+        posix_acl: bool,
+    ) -> SimpleFS {
         SimpleFS {
             data_dir,
             next_file_handle: AtomicU64::new(1),
@@ -710,7 +867,40 @@ impl SimpleFS {
             killpriv_negotiated: false,
             // Not settled until init(), where the kernel says whether it offers the capability
             idmapped: idmap,
+            posix_acl,
         }
+    }
+
+    /// The extended attributes that a new inode gets from its directory, and the permission
+    /// bits it is created with. With POSIX ACLs the kernel leaves the umask to the filesystem,
+    /// which applies the directory's default ACL in its place where it has one. A directory
+    /// inherits the default ACL itself as well
+    fn inherit_acls(
+        &self,
+        parent: &InodeAttributes,
+        kind: FileKind,
+        mode: &mut u32,
+        umask: u32,
+    ) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut xattrs = BTreeMap::new();
+        if !self.posix_acl || kind == FileKind::Symlink {
+            return xattrs;
+        }
+        let default = parent.xattrs.get(posix_acl::DEFAULT);
+        match default.and_then(|value| posix_acl::Acl::parse(value)) {
+            Some(acl) => {
+                let (bits, access) = acl.inherit(*mode as u16);
+                *mode = (*mode & !0o777) | u32::from(bits & 0o777);
+                if let Some(access) = access {
+                    xattrs.insert(posix_acl::ACCESS.to_vec(), access.to_bytes());
+                }
+                if kind == FileKind::Directory {
+                    xattrs.insert(posix_acl::DEFAULT.to_vec(), acl.to_bytes());
+                }
+            }
+            None => *mode &= !umask,
+        }
+        xattrs
     }
 
     fn creation_mode(&self, mode: u32) -> u16 {
@@ -1073,6 +1263,28 @@ impl SimpleFS {
                 "idmapped mounts need Linux",
             ));
         }
+        // macFUSE has no FUSE_POSIX_ACL
+        #[cfg(target_os = "macos")]
+        if self.posix_acl {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "POSIX ACLs need Linux",
+            ));
+        }
+        // Asked for before idmapping, which takes it in place of default_permissions. The
+        // umask is left to this filesystem, which applies a default ACL in its place
+        #[cfg(not(target_os = "macos"))]
+        if self.posix_acl {
+            let capabilities = InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK;
+            if config.add_capabilities(capabilities).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the kernel does not offer FUSE_POSIX_ACL and FUSE_DONT_MASK",
+                ));
+            }
+            info!("POSIX ACLs enabled; the kernel makes the access checks");
+            KERNEL_CHECKS_ACCESS.store(true, Ordering::Relaxed);
+        }
         #[cfg(not(target_os = "macos"))]
         if self.idmapped {
             self.idmapped = config.add_capabilities(InitFlags::FUSE_ALLOW_IDMAP).is_ok();
@@ -1102,7 +1314,7 @@ impl SimpleFS {
             self.suid_support = false;
         }
         #[cfg(not(target_os = "macos"))]
-        if self.idmapped {
+        if self.idmapped || self.posix_acl {
             info!("privilege stripping left to the kernel, there being no caller to judge");
             self.suid_support = false;
         } else if config
@@ -1252,6 +1464,15 @@ impl SimpleFS {
             } else {
                 attrs.mode = mode as u16;
             }
+            if self.posix_acl {
+                let access = attrs.xattrs.get(posix_acl::ACCESS);
+                if let Some(mut acl) = access.and_then(|value| posix_acl::Acl::parse(value)) {
+                    acl.chmod(attrs.mode);
+                    attrs
+                        .xattrs
+                        .insert(posix_acl::ACCESS.to_vec(), acl.to_bytes());
+                }
+            }
             attrs.last_metadata_changed = time_now();
             self.write_inode(&attrs);
             return Ok(self.file_attr(attrs));
@@ -1382,12 +1603,14 @@ impl SimpleFS {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mknod(
         &self,
         caller: &Caller,
         parent: INodeNo,
         name: &OsStr,
         mut mode: u32,
+        umask: u32,
         rdev: u32,
         owner: Owner,
     ) -> Result<FileAttr, Errno> {
@@ -1437,6 +1660,7 @@ impl SimpleFS {
             }
         }
 
+        let acls = self.inherit_acls(&parent_attrs, as_file_kind(mode), &mut mode, umask);
         let inode = self.allocate_next_inode();
         let attrs = InodeAttributes {
             inode: inode.0,
@@ -1457,7 +1681,7 @@ impl SimpleFS {
                 _ => 0,
             },
             flags: 0,
-            xattrs: BTreeMap::default(),
+            xattrs: acls,
         };
         self.write_inode(&attrs);
         // A fifo, socket or device node holds no data of its own - the kernel services reads
@@ -1486,6 +1710,7 @@ impl SimpleFS {
         parent: INodeNo,
         name: &OsStr,
         mut mode: u32,
+        umask: u32,
         owner: Owner,
     ) -> Result<FileAttr, Errno> {
         debug!("mkdir() called with {parent:?} {name:?} {mode:o}");
@@ -1519,6 +1744,7 @@ impl SimpleFS {
             0
         };
 
+        let acls = self.inherit_acls(&parent_attrs, FileKind::Directory, &mut mode, umask);
         let inode = self.allocate_next_inode();
         let attrs = InodeAttributes {
             inode: inode.0,
@@ -1535,7 +1761,7 @@ impl SimpleFS {
             gid: creation_gid(&parent_attrs, owner.gid),
             rdev: 0,
             flags: 0,
-            xattrs: BTreeMap::default(),
+            xattrs: acls,
         };
         self.write_inode(&attrs);
 
@@ -2255,15 +2481,33 @@ impl SimpleFS {
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
+        kill_sgid: bool,
     ) -> Result<(), Errno> {
         let Ok(mut attrs) = self.get_inode(ino) else {
             return Err(Errno::EBADF);
         };
         xattr_access_check(name.as_bytes(), libc::W_OK, &attrs, caller)?;
 
-        attrs
-            .xattrs
-            .insert(name.as_bytes().to_vec(), value.to_vec());
+        if self.posix_acl && name.as_bytes() == posix_acl::ACCESS {
+            // The permission bits follow the ACL, which is kept only if it says more than they do
+            let acl = posix_acl::Acl::parse(value).ok_or(Errno::EINVAL)?;
+            let (mode, equivalent) = acl.mode();
+            attrs.mode = (attrs.mode & !0o777) | mode;
+            if kill_sgid {
+                attrs.mode &= !libc::S_ISGID as u16;
+            }
+            if equivalent {
+                attrs.xattrs.remove(posix_acl::ACCESS);
+            } else {
+                attrs
+                    .xattrs
+                    .insert(posix_acl::ACCESS.to_vec(), value.to_vec());
+            }
+        } else {
+            attrs
+                .xattrs
+                .insert(name.as_bytes().to_vec(), value.to_vec());
+        }
         attrs.last_metadata_changed = time_now();
         self.write_inode(&attrs);
         Ok(())
@@ -2328,12 +2572,14 @@ impl SimpleFS {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create(
         &self,
         caller: &Caller,
         parent: INodeNo,
         name: &OsStr,
         mut mode: u32,
+        umask: u32,
         flags: i32,
         owner: Owner,
     ) -> Result<(FileAttr, Opened), Errno> {
@@ -2380,6 +2626,7 @@ impl SimpleFS {
             }
         }
 
+        let acls = self.inherit_acls(&parent_attrs, as_file_kind(mode), &mut mode, umask);
         let inode = self.allocate_next_inode();
         let attrs = InodeAttributes {
             inode: inode.0,
@@ -2396,7 +2643,7 @@ impl SimpleFS {
             gid: creation_gid(&parent_attrs, owner.gid),
             rdev: 0,
             flags: 0,
-            xattrs: BTreeMap::default(),
+            xattrs: acls,
         };
         self.write_inode(&attrs);
         File::create(self.content_path(inode)).unwrap();
@@ -2516,6 +2763,7 @@ impl SimpleFS {
         caller: &Caller,
         parent: INodeNo,
         mut mode: u32,
+        umask: u32,
         flags: i32,
         owner: Owner,
     ) -> Result<(FileAttr, Opened), Errno> {
@@ -2554,6 +2802,7 @@ impl SimpleFS {
         }
 
         let now = time_now();
+        let acls = self.inherit_acls(&parent_attrs, FileKind::File, &mut mode, umask);
         let inode = self.allocate_next_inode();
         let attrs = InodeAttributes {
             inode: inode.0,
@@ -2573,7 +2822,7 @@ impl SimpleFS {
             gid: creation_gid(&parent_attrs, owner.gid),
             rdev: 0,
             flags: 0,
-            xattrs: BTreeMap::default(),
+            xattrs: acls,
         };
         self.write_inode(&attrs);
         File::create(self.content_path(inode)).unwrap();
@@ -2867,7 +3116,7 @@ impl Filesystem for SyncSimpleFS {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         rdev: u32,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
@@ -2875,7 +3124,8 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_entry(
             reply,
-            self.0.mknod(&req.into(), parent, name, mode, rdev, owner),
+            self.0
+                .mknod(&req.into(), parent, name, mode, umask, rdev, owner),
         );
     }
 
@@ -2885,12 +3135,15 @@ impl Filesystem for SyncSimpleFS {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        reply_entry(reply, self.0.mkdir(&req.into(), parent, name, mode, owner));
+        reply_entry(
+            reply,
+            self.0.mkdir(&req.into(), parent, name, mode, umask, owner),
+        );
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -3062,10 +3315,13 @@ impl Filesystem for SyncSimpleFS {
         value: &[u8],
         _flags: i32,
         _position: u32,
-        _kill_sgid: bool,
+        kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
-        reply_empty(reply, self.0.setxattr(&req.into(), ino, name, value));
+        reply_empty(
+            reply,
+            self.0.setxattr(&req.into(), ino, name, value, kill_sgid),
+        );
     }
 
     fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
@@ -3099,7 +3355,7 @@ impl Filesystem for SyncSimpleFS {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         flags: i32,
         _kill_suid_gid: bool,
         owner: Owner,
@@ -3108,7 +3364,8 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_created(
             reply,
-            self.0.create(&req.into(), parent, name, mode, flags, owner),
+            self.0
+                .create(&req.into(), parent, name, mode, umask, flags, owner),
         );
     }
 
@@ -3151,7 +3408,7 @@ impl Filesystem for SyncSimpleFS {
         req: &Request,
         parent: INodeNo,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         flags: i32,
         _kill_suid_gid: bool,
         owner: Owner,
@@ -3160,7 +3417,8 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_created(
             reply,
-            self.0.tmpfile(&req.into(), parent, mode, flags, owner),
+            self.0
+                .tmpfile(&req.into(), parent, mode, umask, flags, owner),
         );
     }
 
@@ -3272,11 +3530,7 @@ mod async_api {
 
     impl From<&RequestContext> for Caller {
         fn from(context: &RequestContext) -> Self {
-            Caller {
-                uid: context.uid(),
-                gid: context.gid(),
-                pid: context.pid(),
-            }
+            Caller::new(context.uid(), context.gid(), context.pid())
         }
     }
 
@@ -3384,7 +3638,7 @@ mod async_api {
             name: &OsStr,
             kind: FileType,
             mode: fuser::Mode,
-            _umask: fuser::Mode,
+            umask: fuser::Mode,
             rdev: u32,
             owner: Owner,
             _security_contexts: &[SecurityContext<'_>],
@@ -3395,6 +3649,7 @@ mod async_api {
                 parent,
                 name,
                 mode_of(kind, mode),
+                umask.bits().into(),
                 rdev,
                 owner,
             )
@@ -3407,14 +3662,21 @@ mod async_api {
             parent: INodeNo,
             name: &OsStr,
             mode: fuser::Mode,
-            _umask: fuser::Mode,
+            umask: fuser::Mode,
             owner: Owner,
             _security_contexts: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let fs = self.0.lock().await;
             // The kernel names no type for a directory to make, so `Filesystem` gives none
-            fs.mkdir(&context.into(), parent, name, mode.bits().into(), owner)
-                .map(entry_response)
+            fs.mkdir(
+                &context.into(),
+                parent,
+                name,
+                mode.bits().into(),
+                umask.bits().into(),
+                owner,
+            )
+            .map(entry_response)
         }
 
         async fn symlink(
@@ -3437,7 +3699,7 @@ mod async_api {
             parent: INodeNo,
             name: &OsStr,
             mode: fuser::Mode,
-            _umask: fuser::Mode,
+            umask: fuser::Mode,
             flags: OpenFlags,
             _kill_suid_gid: bool,
             owner: Owner,
@@ -3449,6 +3711,7 @@ mod async_api {
                 parent,
                 name,
                 mode_of(FileType::RegularFile, mode),
+                umask.bits().into(),
                 flags.0,
                 owner,
             )
@@ -3460,7 +3723,7 @@ mod async_api {
             context: &RequestContext,
             parent: INodeNo,
             mode: fuser::Mode,
-            _umask: fuser::Mode,
+            umask: fuser::Mode,
             flags: OpenFlags,
             _kill_suid_gid: bool,
             owner: Owner,
@@ -3471,6 +3734,7 @@ mod async_api {
                 &context.into(),
                 parent,
                 mode_of(FileType::RegularFile, mode),
+                umask.bits().into(),
                 flags.0,
                 owner,
             )
@@ -3657,10 +3921,10 @@ mod async_api {
             name: &OsStr,
             value: &[u8],
             _flags: fuser::XattrFlags,
-            _kill_sgid: bool,
+            kill_sgid: bool,
         ) -> Result<()> {
             let fs = self.0.lock().await;
-            fs.setxattr(&context.into(), ino, name, value)
+            fs.setxattr(&context.into(), ino, name, value, kill_sgid)
         }
 
         async fn getxattr(
@@ -4023,7 +4287,13 @@ fn main() {
     }
 
     cfg.n_threads = Some(args.n_threads);
-    let fs = SimpleFS::new(args.data_dir, args.direct_io, args.suid, args.idmap);
+    let fs = SimpleFS::new(
+        args.data_dir,
+        args.direct_io,
+        args.suid,
+        args.idmap,
+        args.posix_acl,
+    );
     let result = if args.async_api {
         info!("serving through the async API");
         let fs = async_api::AsyncSimpleFS::new(fs);

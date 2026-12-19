@@ -44,18 +44,13 @@ echo "generic/394" >> xfs_excludes.txt
 # has exited, so inside Docker the lock is never listed, on any filesystem. Passes outside
 echo "generic/504" >> xfs_excludes.txt
 
-# TODO: requires support for system.posix_acl_access xattr sync'ing to file permissions
-# Some information about it linked from here: https://stackoverflow.com/questions/29569408/documentation-of-posix-acl-access-and-friends
+# Need POSIX ACLs, which the example supports only with --posix-acl. They run with it below
 echo "generic/099" >> xfs_excludes.txt
 echo "generic/105" >> xfs_excludes.txt
+echo "generic/319" >> xfs_excludes.txt
 echo "generic/375" >> xfs_excludes.txt
-
-# TODO: requires inheriting a directory's default ACL at creation. The xattr itself round-trips,
-# but nothing consults it when a file is created, so the umask applies where the default ACL
-# should have: the test asks for mode 0666 under a 0775 default ACL and wants 0664, not 0644.
-# Nothing to do with the O_TMPFILE this test creates the file with - an ordinary create() in the
-# same directory gets the mode wrong the same way
 echo "generic/389" >> xfs_excludes.txt
+echo "generic/444" >> xfs_excludes.txt
 
 # TODO: requires support for remounting read-only. 306 and 452 additionally need a change in
 # fuse-xfstests, whose _scratch_remount answers "fuse.fuser does not support any options"
@@ -74,10 +69,6 @@ echo "generic/003" >> xfs_excludes.txt
 # TODO: Passes, but takes ~10min and writes > 20GB. Needs support for writing files with large holes,
 # for this test to be fast
 echo "generic/130" >> xfs_excludes.txt
-
-# TODO: requires more complete ACL support
-echo "generic/319" >> xfs_excludes.txt
-echo "generic/444" >> xfs_excludes.txt
 
 # TODO: Seems to cause a host OOM (even from inside Docker), when run with 84, 87, 88, 100, and 109
 echo "generic/089" >> xfs_excludes.txt
@@ -205,6 +196,18 @@ then
   if [ "$XFSTESTS_EXIT_STATUS" -eq 0 ]
   then
     export XFSTESTS_EXIT_STATUS=$IDMAP_EXIT_STATUS
+  fi
+
+  # The ACL tests, with the POSIX ACLs that --posix-acl supports. As with --idmap, the kernel
+  # then makes the access checks, so they get a run of their own
+  FUSER_EXTRA_MOUNT_OPTIONS="--auto-unmount --dev --posix-acl $FUSER_API_OPTIONS" TEST_DEV="$TEST_DATA_DIR" TEST_DIR="$TEST_DIR" SCRATCH_DEV="$SCRATCH_DATA_DIR" SCRATCH_MNT="$SCRATCH_DIR" \
+  ./check-fuser -g acl \
+  | tee /code/logs/xfstests_acl.log
+
+  ACL_EXIT_STATUS=${PIPESTATUS[0]}
+  if [ "$XFSTESTS_EXIT_STATUS" -eq 0 ]
+  then
+    export XFSTESTS_EXIT_STATUS=$ACL_EXIT_STATUS
   fi
 fi
 
