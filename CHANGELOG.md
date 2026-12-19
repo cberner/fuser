@@ -14,6 +14,13 @@ Breaking changes:
   argument, in `Filesystem` and in `AsyncFilesystem`
 * `ReplyDirectoryPlus::add()` and `add_with_ttls()` no longer take an `ino` argument, which was
   ignored: the entry leads to `attr.ino`
+* On Linux fuser asks for `FUSE_ASYNC_DIO` by default. `O_DIRECT` I/O submitted through AIO or
+  io_uring no longer waits for the reply, and the requests of one large direct read or write are
+  sent together, so that a session with several threads can get them at once and out of order.
+  A direct write that the filesystem answers with fewer bytes than it was given fails with
+  `EIO`, where the kernel sent the rest or returned the bytes written.
+  `KernelConfig::remove_capabilities(InitFlags::FUSE_ASYNC_DIO)` in `init()` brings back the
+  earlier behavior
 * Remove the libfuse mount backends, and with them the `libfuse`, `libfuse2` and `libfuse3`
   features. fuser always mounts by itself, as it did without the `libfuse` feature, and building
   it no longer needs libfuse or `pkg-config`
@@ -44,10 +51,10 @@ New features:
   which add an entry to a readdirplus reply without the attributes of its inode, as readdir would.
   The kernel lists it without looking it up, so it does not count as a lookup, and it keeps its
   inode number, which programs such as Go's `os.ReadDir` need to be other than 0
-* On Linux fuser asks for `FUSE_ASYNC_DIO` and `FUSE_SETXATTR_EXT` by default. With the first,
-  `O_DIRECT` I/O submitted through AIO or io_uring no longer waits for the reply, and the requests
-  of one large direct read or write are sent together. With the second, a filesystem that
-  negotiates `FUSE_POSIX_ACL` is told of `kill_sgid` without asking for anything more
+* On Linux fuser asks for `FUSE_SETXATTR_EXT` by default. With it, a filesystem that negotiates
+  `FUSE_POSIX_ACL` is told of `kill_sgid` without asking for anything more
+* Add `KernelConfig::remove_capabilities()`, which takes back capabilities that fuser asks for by
+  default, or that were added earlier
 
 Bug fixes:
 * Fix `close()` failing with `EACCES`, and `flush()` not being called, when a process of another
