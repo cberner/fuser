@@ -199,20 +199,32 @@ impl<'a> RequestWithSender<'a> {
         {
             {
                 match op {
-                    // Only allow operations that the kernel may issue without a uid set
+                    // What the kernel sends with no caller ids, or with those of whoever
+                    // else has the mount, as with sync(2)
                     ll::Operation::Init(_)
                     | ll::Operation::Destroy(_)
                     | ll::Operation::Interrupt(_)
-                    | ll::Operation::Read(_)
-                    | ll::Operation::ReadDir(_)
                     | ll::Operation::BatchForget(_)
                     | ll::Operation::Forget(_)
+                    | ll::Operation::SyncFs(_) => {}
+                    // Requests on a handle that is already open, sent for whichever process
+                    // has it, as one that inherited it: the open was checked
+                    ll::Operation::Read(_)
+                    | ll::Operation::ReadDir(_)
+                    | ll::Operation::ReadDirPlus(_)
                     | ll::Operation::Write(_)
+                    | ll::Operation::Flush(_)
                     | ll::Operation::FSync(_)
                     | ll::Operation::FSyncDir(_)
                     | ll::Operation::Release(_)
-                    | ll::Operation::ReleaseDir(_) => {}
-                    ll::Operation::ReadDirPlus(_) => {}
+                    | ll::Operation::ReleaseDir(_)
+                    | ll::Operation::Lseek(_)
+                    | ll::Operation::GetLk(_)
+                    | ll::Operation::SetLk(_)
+                    | ll::Operation::FAllocate(_)
+                    | ll::Operation::CopyFileRange(_)
+                    | ll::Operation::IoCtl(_)
+                    | ll::Operation::Poll(_) => {}
                     _ => {
                         debug!(
                             "{} refused: uid {} is not allowed by SessionACL::{:?}",
@@ -829,6 +841,7 @@ mod test {
     use crate::dev_fuse::DevFuse;
     use crate::interrupt::AGAIN_FIRST;
     use crate::interrupt::InFlight;
+    use crate::ll::fuse_abi::fuse_flush_in;
     use crate::ll::fuse_abi::fuse_getattr_in;
     use crate::ll::fuse_abi::fuse_in_header;
     use crate::ll::fuse_abi::fuse_interrupt_in;
@@ -1030,6 +1043,45 @@ mod test {
             i32::from_ne_bytes(reply[4..8].try_into().unwrap()),
             u64::from_ne_bytes(reply[8..16].try_into().unwrap()),
         ))
+    }
+
+    /// The kernel sends the flush of a handle for whichever process closes it, which may have
+    /// inherited it from the owner, and the syncfs of sync(2) for whoever calls it. Refusing
+    /// them failed close(2) with EACCES, and kept the filesystem from flushing
+    #[test]
+    fn requests_on_open_handles_from_other_users_pass_the_acl() {
+        let filesystem = Arc::new(FilesystemHolder::new(HoldingFs::new(Answer::Enosys)));
+        let (se, kernel) = event_loop(&filesystem);
+        let other = OWNER + 1;
+
+        let flush = fuse_flush_in {
+            fh: 1,
+            unused: 0,
+            padding: 0,
+            lock_owner: 0,
+        };
+        dispatch(
+            &se,
+            header(fuse_opcode::FUSE_FLUSH, 2, other),
+            flush.as_bytes(),
+        );
+        // HoldingFs does not implement flush()
+        assert_eq!(answer(&kernel), Some((-libc::ENOSYS, 2)));
+
+        dispatch(&se, header(fuse_opcode::FUSE_SYNCFS, 4, other), &[0; 8]);
+        assert_eq!(answer(&kernel), Some((-libc::ENOSYS, 4)));
+
+        let getattr = fuse_getattr_in {
+            getattr_flags: 0,
+            dummy: 0,
+            fh: 0,
+        };
+        dispatch(
+            &se,
+            header(fuse_opcode::FUSE_GETATTR, 6, other),
+            getattr.as_bytes(),
+        );
+        assert_eq!(answer(&kernel), Some((-libc::EACCES, 6)));
     }
 
     /// The kernel sends FUSE_INTERRUPT with no caller ids, so the session ACL must let it
