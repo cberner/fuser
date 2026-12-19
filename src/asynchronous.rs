@@ -7493,37 +7493,37 @@ mod tests {
     /// thread, it then interrupts the thread's wait for the reply to a request
     #[cfg(target_os = "linux")]
     fn handle_sigusr1() {
+        use nix::sys::signal::SaFlags;
+        use nix::sys::signal::SigAction;
+        use nix::sys::signal::SigHandler;
+        use nix::sys::signal::SigSet;
+        use nix::sys::signal::Signal;
+
         extern "C" fn on_signal(_: libc::c_int) {}
 
+        let handler = SigHandler::Handler(on_signal);
+        let action = SigAction::new(handler, SaFlags::empty(), SigSet::empty());
         // SAFETY: the handler does nothing, so it is async-signal-safe
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-            libc::sigemptyset(&mut action.sa_mask);
-            assert_eq!(
-                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
-                0
-            );
-        }
+        unsafe { nix::sys::signal::sigaction(Signal::SIGUSR1, &action) }.unwrap();
     }
 
     /// Lets `SIGUSR1` reach this thread: the test runner may have inherited it blocked
     #[cfg(target_os = "linux")]
     fn unblock_sigusr1() {
-        // SAFETY: only changes this thread's signal mask
-        unsafe {
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, libc::SIGUSR1);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-        }
+        use nix::sys::signal::SigSet;
+        use nix::sys::signal::Signal;
+
+        SigSet::from(Signal::SIGUSR1).thread_unblock().unwrap();
     }
 
-    /// Sends `SIGUSR1` to the thread `tid` of this process, and returns what `tgkill(2)` did
+    /// Sends `SIGUSR1` to `thread`, which has not been joined, so that its id is still its own
     #[cfg(target_os = "linux")]
-    fn signal_thread(tid: u32) -> libc::c_long {
-        // SAFETY: plain syscall, signalling a thread of this process
-        unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1) }
+    fn signal_thread<T>(thread: &thread::JoinHandle<T>) -> nix::Result<()> {
+        use std::os::unix::thread::JoinHandleExt;
+
+        // std gives the pthread_t as an integer, which it is not on musl
+        let thread = thread.as_pthread_t() as _;
+        nix::sys::pthread::pthread_kill(thread, nix::sys::signal::Signal::SIGUSR1)
     }
 
     /// A thread that waits for a request of a mounted filesystem is signalled: the kernel
@@ -7561,7 +7561,7 @@ mod tests {
             }
         });
         let started = events.recv_timeout(Duration::from_secs(10));
-        let signalled = signal_thread(caller_tid.load(Ordering::SeqCst));
+        let signalled = signal_thread(&caller);
         let dropped = events.recv_timeout(Duration::from_secs(10));
         // Should the request not have been interrupted, so that the test fails rather than hangs
         let_go.notify_one();
@@ -7570,7 +7570,7 @@ mod tests {
         ManuallyDrop::into_inner(tmp);
 
         assert_eq!(started, Ok(Event::Started));
-        assert_eq!(signalled, 0);
+        assert_eq!(signalled, Ok(()));
         assert_eq!(dropped, Ok(Event::Dropped));
         assert_eq!(
             result
@@ -7587,7 +7587,6 @@ mod tests {
     #[test]
     fn a_signal_does_not_interrupt_a_flush_of_a_mounted_filesystem() {
         use std::mem::ManuallyDrop;
-        use std::os::fd::IntoRawFd;
 
         let (fs, events) = Waiter::new();
         let let_go = fs.let_go.clone();
@@ -7605,23 +7604,21 @@ mod tests {
             .unwrap();
         handle_sigusr1();
 
-        let (opened, closer_tid) = mpsc::channel();
+        let (opened, is_open) = mpsc::channel();
         let closer = std::thread::spawn(move || {
             unblock_sigusr1();
             let file = File::open(mountpoint.join("file")).unwrap();
-            opened.send(nix::unistd::gettid().as_raw() as u32).unwrap();
-            // SAFETY: the descriptor is the file's own, which gives it up
-            let closed = unsafe { libc::close(file.into_raw_fd()) };
-            (closed, std::io::Error::last_os_error())
+            opened.send(()).unwrap();
+            nix::unistd::close(file)
         });
-        let closer_tid = closer_tid.recv_timeout(Duration::from_secs(10)).unwrap();
+        is_open.recv_timeout(Duration::from_secs(10)).unwrap();
         let flushing = events.recv_timeout(Duration::from_secs(10));
-        let signalled = signal_thread(closer_tid);
+        let signalled = signal_thread(&closer);
         // Long enough for the interrupt to reach the filesystem. The flush goes on waiting,
         // and nothing else is asked for: the file is released only once it is closed
         let meanwhile = events.recv_timeout(Duration::from_millis(200));
         let_go.notify_one();
-        let (closed, error) = closer.join().unwrap();
+        let closed = closer.join().unwrap();
         // The release waits to be let go as well
         let releasing = events.recv_timeout(Duration::from_secs(10));
         let_go.notify_one();
@@ -7629,9 +7626,9 @@ mod tests {
         ManuallyDrop::into_inner(tmp);
 
         assert_eq!(flushing, Ok(Event::Started));
-        assert_eq!(signalled, 0);
+        assert_eq!(signalled, Ok(()));
         assert_eq!(meanwhile, Err(mpsc::RecvTimeoutError::Timeout));
-        assert_eq!(closed, 0, "close(2) failed: {error}");
+        assert_eq!(closed, Ok(()));
         assert_eq!(releasing, Ok(Event::Started));
     }
 }
