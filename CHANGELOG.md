@@ -60,6 +60,9 @@ Bug fixes:
   once unmounted, until the process exited
 * Fix `SessionUnmounter::unmount()` doing nothing when the `SessionUnmounter` was taken before
   `Session::spawn()`: it unmounts the spawned session, which then ends
+* `Errno::from()` an `io::ErrorKind`, or an `io::Error` with no OS error number, such as one that
+  a library made from a kind, gives the error number that the kind stands for, such as `ENOENT`
+  for `NotFound`. Both were always `EIO`
 
 ## 0.21.0 - 2026-12-18
 
