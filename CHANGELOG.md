@@ -54,6 +54,8 @@ Bug fixes:
   user closes a file that it inherited from the session's owner. Under `SessionACL::Owner` and
   `RootAndOwner`, every request on an open handle now reaches the filesystem whoever sends it, as
   does the `syncfs()` of `sync(2)`
+* Linux: fix `MountOption::Subtype` being left out of the filesystem type of a mount made by root,
+  which was `fuse` instead of `fuse.<subtype>`, as it is for mounts made through fusermount
 
 ## 0.21.0 - 2026-12-18
 
