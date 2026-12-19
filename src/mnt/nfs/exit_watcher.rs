@@ -34,7 +34,9 @@ use std::ffi::CStr;
 #[cfg(fuser_mount_impl = "nfs")]
 use std::ffi::CString;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
@@ -45,6 +47,18 @@ use nix::errno::Errno;
 use nix::fcntl::FcntlArg;
 use nix::fcntl::FdFlag;
 use nix::fcntl::fcntl;
+use nix::sys::resource::Resource;
+use nix::sys::resource::getrlimit;
+use nix::sys::signal::SigSet;
+use nix::sys::signal::SigmaskHow;
+use nix::sys::signal::Signal;
+use nix::sys::signal::kill;
+use nix::sys::wait::WaitPidFlag;
+use nix::sys::wait::WaitStatus;
+use nix::sys::wait::waitpid;
+use nix::unistd::Pid;
+use nix::unistd::SysconfVar;
+use nix::unistd::sysconf;
 
 /// How long the watcher waits before it reads the mount table again
 #[cfg(fuser_mount_impl = "nfs")]
@@ -139,8 +153,8 @@ impl Table for KernelTable {
     }
 
     fn unmount(&mut self) {
-        // SAFETY: a NUL-terminated path
-        unsafe { libc::unmount(self.mountpoint.as_ptr(), libc::MNT_FORCE) };
+        let force = nix::mount::MntFlags::MNT_FORCE;
+        let _ = nix::mount::unmount(self.mountpoint.as_c_str(), force);
     }
 }
 
@@ -230,12 +244,15 @@ impl ExitWatcher {
         for end in [&output, &input] {
             fcntl(end, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         }
-        // SAFETY: no pointers
-        let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         // Past every descriptor that may be open: none is at or above the process's limit on
         // them but where it was lowered since they were opened, which macOS lists, and the pipe
         // is below `DESCRIPTORS`, which is closed up to where that is unknown
-        let descriptors = RawFd::try_from(limit).map_or(RawFd::MAX, |limit| limit.max(DESCRIPTORS));
+        let descriptors = match sysconf(SysconfVar::OPEN_MAX) {
+            Ok(Some(limit)) => {
+                RawFd::try_from(limit).map_or(RawFd::MAX, |limit| limit.max(DESCRIPTORS))
+            }
+            _ => DESCRIPTORS,
+        };
         let interval = libc::timespec {
             tv_sec: interval.as_secs().try_into().unwrap_or(i32::MAX.into()),
             // Under a billion, which a c_long holds wherever it is 32 bits
@@ -243,20 +260,14 @@ impl ExitWatcher {
         };
         // Blocked over the fork, so that the watcher handles none before it has set the handlers
         // that it keeps
-        // SAFETY: masks of signals, which sigfillset and pthread_sigmask write in full
-        let masks: [libc::sigset_t; 2] = unsafe {
-            let mut masks: [libc::sigset_t; 2] = std::mem::zeroed();
-            libc::sigfillset(&mut masks[0]);
-            libc::pthread_sigmask(libc::SIG_SETMASK, &masks[0], &mut masks[1]);
-            masks
-        };
+        let previous = SigSet::all().thread_swap_mask(SigmaskHow::SIG_SETMASK)?;
         // SAFETY: the child makes system calls alone, into memory allocated before or mapped since
         let pid = unsafe { libc::fork() };
         if pid == 0 {
-            watch(output.as_raw_fd(), descriptors, &mut table, &interval);
+            watch(output.as_fd(), descriptors, &mut table, &interval);
         }
-        // SAFETY: the mask that this thread had
-        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &masks[1], std::ptr::null_mut()) };
+        // The mask that this thread had, which fails only on a bad argument
+        let _ = previous.thread_set_mask();
         if pid == -1 {
             return Err(io::Error::last_os_error());
         }
@@ -268,16 +279,18 @@ impl ExitWatcher {
 
     /// Whether the watcher runs still. One that has ended is reaped
     fn is_running(&self) -> bool {
-        let mut status = 0;
-        // SAFETY: waits for nothing, and writes no more than the status it is given
-        unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) == 0 }
+        let pid = Pid::from_raw(self.pid);
+        matches!(
+            waitpid(pid, Some(WaitPidFlag::WNOHANG)),
+            Ok(WaitStatus::StillAlive)
+        )
     }
 }
 
 /// What the forked process does: waits for this process to let go of its end of the pipe, then
 /// unmounts the filesystem, as `table` lists it. Never returns, so that nothing is dropped
 fn watch(
-    output: RawFd,
+    output: BorrowedFd<'_>,
     descriptors: RawFd,
     table: &mut impl Table,
     interval: &libc::timespec,
@@ -296,20 +309,17 @@ fn watch(
             };
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
-        let mut none: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut none);
-        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
-        libc::setsid();
-        // Holding no directory busy, as one on a volume to be ejected
-        libc::chdir(c"/".as_ptr());
-        close_all_but(output, descriptors);
     }
-    let mut byte = 0_u8;
+    let _ = SigSet::empty().thread_set_mask();
+    let _ = nix::unistd::setsid();
+    // Holding no directory busy, as one on a volume to be ejected
+    let _ = nix::unistd::chdir(c"/");
+    close_all_but(output.as_raw_fd(), descriptors);
+    let mut byte = [0_u8];
     loop {
-        // SAFETY: reads one byte into `byte`
-        match unsafe { libc::read(output, (&raw mut byte).cast(), 1) } {
-            0 => break,
-            -1 if Errno::last() == Errno::EINTR => {}
+        match nix::unistd::read(output, &mut byte) {
+            Ok(0) => break,
+            Err(Errno::EINTR) => {}
             // Never written to: this process kills the watcher to dismiss it
             // SAFETY: ends this process alone
             _ => unsafe { libc::_exit(0) },
@@ -361,8 +371,7 @@ fn close_all_but(kept: RawFd, descriptors: RawFd) {
 /// on them, where it was lowered since the descriptor was opened
 #[cfg(target_os = "macos")]
 fn close_listed_but(kept: RawFd) {
-    // SAFETY: no pointers
-    let me = unsafe { libc::getpid() };
+    let me = nix::unistd::getpid().as_raw();
     let list = |buffer: *mut libc::c_void, size: libc::c_int| {
         // SAFETY: writes no more than the size it is given, and with no buffer, nothing
         unsafe { libc::proc_pidinfo(me, libc::PROC_PIDLISTFDS, 0, buffer, size) }
@@ -401,15 +410,10 @@ fn close_listed_but(kept: RawFd) {
 /// that the kernel closes it before the files the process opens. Several, as of several mounts,
 /// take those below each other. Left where it is where none above it is free
 fn raised(fd: OwnedFd) -> OwnedFd {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit writes no more than the limits it is given
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+    let Ok((limit, _)) = getrlimit(Resource::RLIMIT_NOFILE) else {
         return fd;
-    }
-    let top = RawFd::try_from(limit.rlim_cur).map_or(DESCRIPTORS, |top| top.min(DESCRIPTORS));
+    };
+    let top = RawFd::try_from(limit).map_or(DESCRIPTORS, |top| top.min(DESCRIPTORS));
     for lowest in (fd.as_raw_fd() + 1..top).rev() {
         // The lowest free descriptor at or above `lowest`
         match fcntl(&fd, FcntlArg::F_DUPFD_CLOEXEC(lowest)) {
@@ -439,8 +443,8 @@ impl Drop for ExitWatcher {
         // Its input is kept open until it has ended, so that it never sees that end. Where it
         // cannot be killed, its input is closed instead, and it ends by itself once it finds
         // the filesystem gone
-        // SAFETY: a signal, to a child of this process's that has not been reaped
-        if unsafe { libc::kill(self.pid, libc::SIGKILL) } != 0 {
+        // A child of this process's that has not been reaped, whose pid is still its own
+        if kill(Pid::from_raw(self.pid), Signal::SIGKILL).is_err() {
             self.input = None;
         }
         // Polled rather than waited for: where this process ignores SIGCHLD, the kernel reaps

@@ -36,7 +36,7 @@ serde = { version = "1.0.229", features = ["std", "derive"], optional = true }
 smallvec = "1.16.6"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "sync"], optional = true }
 zerocopy = { version = "0.8.64", features = ["derive"] }
-nix = { version = "0.32.0", features = ["feature", "fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
+nix = { version = "0.32.0", features = ["feature", "fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl", "resource", "signal"] }
 
 [dev-dependencies]
 env_logger = "0.11.12"
@@ -44,7 +44,8 @@ clap = { version = "4.6.9", features = ["cargo", "derive"] }
 rmp-serde = "1.3.1"
 serde = { version = "1.0.229", features = ["std", "derive"] }
 tempfile = "3.27.0"
-nix = { version = "0.32.0", features = ["poll", "fs", "ioctl"] }
+# The signals that the tests send to interrupt a request
+nix = { version = "0.32.0", features = ["pthread", "signal"] }
 # The locks of the examples and of the tests of the async API, which need no runtime
 tokio = { version = "1.54.1", features = ["sync"] }
 
