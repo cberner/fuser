@@ -14,6 +14,9 @@ Breaking changes:
   argument, in `Filesystem` and in `AsyncFilesystem`
 * `ReplyDirectoryPlus::add()` and `add_with_ttls()` no longer take an `ino` argument, which was
   ignored: the entry leads to `attr.ino`
+* Remove the libfuse mount backends, and with them the `libfuse`, `libfuse2` and `libfuse3`
+  features. fuser always mounts by itself, as it did without the `libfuse` feature, and building
+  it no longer needs libfuse or `pkg-config`
 
 New features:
 * A single `copy_file_range(2)` can copy 4 GiB or more, on kernels with ABI 7.45 or later. Each

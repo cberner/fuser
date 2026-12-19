@@ -37,46 +37,34 @@ A working FUSE filesystem consists of three parts:
 
 The kernel driver is provided by the FUSE project, the userspace implementation needs to be provided by the developer. FUSE-Rust provides a replacement for the libfuse userspace library between these two. This way, a developer can fully take advantage of the Rust type interface and runtime features when building a FUSE filesystem in Rust.
 
-Except for a single setup (mount) function call and a final teardown (umount) function call to libfuse, everything runs in Rust, and on Linux these calls to libfuse are optional. They can be removed by building without the "libfuse" feature flag. On macOS, libfuse is not used.
+Everything runs in Rust, mounting and unmounting included: FUSE-Rust does not link libfuse, on any platform.
 
 ## Dependencies
 
-FUSE must be installed to run programs that use FUSE-Rust, and except on macOS, to build them (i.e. kernel driver and libraries. Some platforms may also require userland utils like `fusermount`). A default installation of FUSE is usually sufficient.
-
-To build FUSE-Rust or any program that depends on it, `pkg-config` needs to be installed as well, except on macOS.
+FUSE must be installed to run programs that use FUSE-Rust: the kernel driver and, on Linux, the `fusermount3` mount helper. Nothing but Rust is needed to build them.
 
 ### Linux
 
-[FUSE for Linux] is available in most Linux distributions and usually called `fuse` or `fuse3` (this crate is compatible with both). To install on a Debian based system:
+[FUSE for Linux] is available in most Linux distributions and usually called `fuse3`. FUSE-Rust mounts with `mount(2)` where the process is allowed to, as root is, and otherwise through `fusermount3`, or the `fusermount` of the older `fuse` package. `MountOption::AutoUnmount` always needs the helper. To install on a Debian based system:
 
 ```sh
-sudo apt-get install fuse3 libfuse3-dev
+sudo apt-get install fuse3
 ```
 
 Install on CentOS:
 
 ```sh
-sudo yum install fuse
-```
-
-To build, FUSE libraries and headers are required. The package is usually called `libfuse-dev` or `fuse-devel`. Also `pkg-config` is required for locating libraries and headers.
-
-```sh
-sudo apt-get install libfuse-dev pkg-config
-```
-
-```sh
-sudo yum install fuse-devel pkgconfig
+sudo yum install fuse3
 ```
 
 ### macOS
 
 Install [FUSE for macOS], which can be obtained from their website or installed using Homebrew.
-Building does not need it, nor `pkg-config`: fuser loads macFUSE's MFMount framework when it
-mounts. Only the latest macFUSE release is supported, on the latest macOS release: macFUSE
-5.5.0 or later, on macOS 27 or later. fuser mounts with macFUSE's FSKit backend, which needs no
-kernel extension. macFUSE's file system extensions must be enabled in System Settings > General >
-Login Items & Extensions > File System Extensions. fuser's macOS CI tests this backend.
+Building does not need it: fuser loads macFUSE's MFMount framework when it mounts. Only the latest
+macFUSE release is supported, on the latest macOS release: macFUSE 5.5.0 or later, on macOS 27 or
+later. fuser mounts with macFUSE's FSKit backend, which needs no kernel extension. macFUSE's file
+system extensions must be enabled in System Settings > General > Login Items & Extensions > File
+System Extensions. fuser's macOS CI tests this backend.
 
 What differs from Linux:
 
@@ -135,10 +123,10 @@ brew install --cask macfuse
 
 ### FreeBSD
 
-Install packages `fusefs-libs` and `pkgconf`.
+Nothing needs to be installed: the `fusefs` kernel module and `mount_fusefs` are part of the base system. Load the module before mounting:
 
 ```sh
-pkg install fusefs-libs pkgconf
+kldload fusefs
 ```
 
 ## Usage

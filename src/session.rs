@@ -134,7 +134,7 @@ pub enum SessionACL {
 }
 
 impl SessionACL {
-    /// Returns the mount option string for kernel/fusermount/libfuse paths.
+    /// Returns the mount option string for the kernel, fusermount and MFMount().
     /// Both `All` and `RootAndOwner` map to `allow_other` - the kernel only
     /// understands `allow_other`, and fuser enforces the root-only restriction internally.
     #[allow(dead_code)]
@@ -288,7 +288,7 @@ impl<FS: Filesystem> Session<FS> {
         let (file, mount) = Mount::new(mountpoint, &options.mount_options, options.acl)?;
         #[allow(unused_mut)]
         let mut allowed = options.acl;
-        #[cfg(fuser_macfuse_fskit)]
+        #[cfg(fuser_mount_impl = "fskit")]
         if file.mf_channel.is_some() {
             allowed = crate::mnt::mfmount::filtered_acl(allowed);
         }

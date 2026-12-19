@@ -10,7 +10,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # profile blocks io_uring outright - and turning that off also unblocks swapon, which is
 # global rather than per-container. Without liburing those tests skip, which is what we want:
 # with it and seccomp left on, _require_io_uring reads the EPERM as an error and fails
-RUN apt update && apt install -y git build-essential autoconf curl cmake libfuse-dev pkg-config fuse bc libtool \
+RUN apt update && apt install -y git build-essential autoconf curl cmake pkg-config fuse bc libtool \
   uuid-dev xfslibs-dev libattr1-dev libacl1-dev libaio-dev attr acl quota bsdmainutils dbench psmisc \
   libcap2-bin fio acct libgdbm-dev libgdbm-compat-dev
 

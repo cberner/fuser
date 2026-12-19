@@ -14,7 +14,6 @@ use crate::features::Feature;
 use crate::fuse_conf::fuse_conf_remove_user_allow_other;
 use crate::fuse_conf::fuse_conf_write_user_allow_other;
 use crate::fusermount::Fusermount;
-use crate::libfuse::Libfuse;
 use crate::mount_util::wait_for_fuse_mount;
 use crate::unmount::Unmount;
 use crate::unmount::kill_and_unmount;
@@ -22,24 +21,19 @@ use crate::users::assert_can_read_as_user;
 use crate::users::assert_cannot_read_as_user;
 use crate::users::run_as_user_status;
 
-pub(crate) async fn run_async_tests(libfuse: Libfuse) -> anyhow::Result<()> {
+pub(crate) async fn run_async_tests(fusermount: Fusermount) -> anyhow::Result<()> {
     fuse_conf_write_user_allow_other().await?;
 
     // Without the tokio feature the methods of the filesystem run on the session's thread,
     // and with it as tasks of a tokio runtime
     for executor in [&[][..], &[Feature::Tokio]] {
-        // Tests without libfuse feature (pure Rust implementation)
+        // Mounted by root with mount(2), which must not need the helper
         run_test(executor, Unmount::Manual, Fusermount::False).await?;
-        run_test(executor, Unmount::Auto, libfuse.fusermount()).await?;
-        test_no_user_allow_other(executor, &libfuse).await?;
-
-        // Tests with libfuse
-        let with_libfuse = [executor, &[libfuse.feature()]].concat();
-        run_test(&with_libfuse, Unmount::Manual, Fusermount::False).await?;
-        run_test(&with_libfuse, Unmount::Auto, libfuse.fusermount()).await?;
+        run_test(executor, Unmount::Auto, fusermount).await?;
+        test_no_user_allow_other(executor, fusermount).await?;
     }
 
-    if let Libfuse::Libfuse3 = libfuse {
+    if fusermount == Fusermount::Fusermount3 {
         run_allow_root_test().await?;
     }
 
@@ -121,12 +115,14 @@ async fn run_test_inner(
     Ok(())
 }
 
-async fn test_no_user_allow_other(features: &[Feature], libfuse: &Libfuse) -> anyhow::Result<()> {
+async fn test_no_user_allow_other(
+    features: &[Feature],
+    fusermount: Fusermount,
+) -> anyhow::Result<()> {
     let features_used = crate::features::features_to_flags(features);
     let description = format!(
-        "{}, without libfuse, with {}",
+        "{}, with {fusermount}",
         features_used.as_deref().unwrap_or("default features"),
-        libfuse.fusermount()
     );
     eprintln!(
         "\n=== Running test_no_user_allow_other: {} ===",
@@ -180,7 +176,7 @@ async fn run_allow_root_test() -> anyhow::Result<()> {
     let mount_dir = CanonicalTempDir::for_user("fusertest1").await?;
     eprintln!("Mount dir: {}", mount_dir.path().display());
 
-    let async_hello_exe = cargo_build_example("async_hello", &[Feature::Libfuse3]).await?;
+    let async_hello_exe = cargo_build_example("async_hello", &[]).await?;
 
     // Run the async_hello example as fusertest1 with --allow-root
     let run_command = format!(

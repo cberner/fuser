@@ -1,7 +1,5 @@
-//! Native FFI bindings to libfuse.
-//!
-//! This is a small set of bindings that are required to mount/unmount FUSE filesystems and
-//! open/close a fd to the FUSE kernel driver.
+//! Mounts and unmounts FUSE filesystems, and opens the fd to the FUSE kernel driver, without
+//! libfuse: with mount(2) where the caller may, and otherwise through the fusermount helper.
 
 use std::env;
 use std::ffi::CStr;

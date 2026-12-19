@@ -1,9 +1,11 @@
 use std::fmt;
 
 /// Override path to `fusermount` for running tests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fusermount {
+    /// The helper of libfuse 2.
     Fusermount,
+    /// The helper of libfuse 3.
     Fusermount3,
     /// `/bin/false`.
     False,
