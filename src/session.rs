@@ -1814,9 +1814,18 @@ mod test {
     #[test]
     fn interrupt_reaches_the_filesystem() {
         use std::collections::HashMap;
+        use std::os::unix::thread::JoinHandleExt;
         use std::sync::atomic::AtomicU32;
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
+
+        use nix::sys::pthread::pthread_kill;
+        use nix::sys::signal::SaFlags;
+        use nix::sys::signal::SigAction;
+        use nix::sys::signal::SigHandler;
+        use nix::sys::signal::SigSet;
+        use nix::sys::signal::Signal;
+        use nix::sys::signal::sigaction;
 
         use crate::ReplyAttr;
         use crate::RequestId;
@@ -1877,28 +1886,16 @@ mod test {
         .unwrap();
 
         // A handled signal without SA_RESTART interrupts the wait for the reply
+        let handler = SigHandler::Handler(on_signal);
+        let action = SigAction::new(handler, SaFlags::empty(), SigSet::empty());
         // SAFETY: the handler does nothing, so it is async-signal-safe
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-            libc::sigemptyset(&mut action.sa_mask);
-            assert_eq!(
-                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
-                0
-            );
-        }
+        unsafe { sigaction(Signal::SIGUSR1, &action) }.unwrap();
 
         let path = mountpoint.clone();
         let tid_slot = caller_tid.clone();
         let caller = std::thread::spawn(move || {
             // The test runner may have inherited the signal blocked
-            // SAFETY: only changes this thread's signal mask
-            unsafe {
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGUSR1);
-                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            }
+            SigSet::from(Signal::SIGUSR1).thread_unblock().unwrap();
             tid_slot.store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
             std::fs::metadata(&path)
         });
@@ -1910,16 +1907,9 @@ mod test {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // SAFETY: plain syscall, signalling a thread of this process
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_tgkill,
-                libc::getpid(),
-                caller_tid.load(Ordering::SeqCst),
-                libc::SIGUSR1,
-            )
-        };
-        assert_eq!(rc, 0);
+        // Not joined yet, so the id is still the caller's. std gives the pthread_t as an
+        // integer, which it is not on musl
+        pthread_kill(caller.as_pthread_t() as _, Signal::SIGUSR1).unwrap();
 
         while !caller.is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1949,12 +1939,21 @@ mod test {
     /// thread goes on serving other requests, and the filesystem is not asked over and over
     #[test]
     fn an_interrupt_answered_eagain_holds_up_no_other_request() {
+        use std::os::unix::thread::JoinHandleExt;
         use std::sync::atomic::AtomicBool;
         use std::sync::atomic::AtomicU32;
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
         use std::time::Duration;
         use std::time::Instant;
+
+        use nix::sys::pthread::pthread_kill;
+        use nix::sys::signal::SaFlags;
+        use nix::sys::signal::SigAction;
+        use nix::sys::signal::SigHandler;
+        use nix::sys::signal::SigSet;
+        use nix::sys::signal::Signal;
+        use nix::sys::signal::sigaction;
 
         use crate::RequestId;
 
@@ -2030,36 +2029,21 @@ mod test {
             .unwrap();
 
         // A handled signal without SA_RESTART interrupts the wait for the reply
+        let handler = SigHandler::Handler(on_signal);
+        let action = SigAction::new(handler, SaFlags::empty(), SigSet::empty());
         // SAFETY: the handler does nothing, so it is async-signal-safe
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-            libc::sigemptyset(&mut action.sa_mask);
-            assert_eq!(
-                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
-                0
-            );
-        }
-        let (tid_sender, tid) = std::sync::mpsc::channel();
+        unsafe { sigaction(Signal::SIGUSR2, &action) }.unwrap();
         let caller = std::thread::spawn({
             let path = mountpoint.clone();
             let fs = fs.clone();
             move || {
-                // SAFETY: only changes this thread's signal mask
-                unsafe {
-                    let mut set: libc::sigset_t = std::mem::zeroed();
-                    libc::sigemptyset(&mut set);
-                    libc::sigaddset(&mut set, libc::SIGUSR2);
-                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                }
+                SigSet::from(Signal::SIGUSR2).thread_unblock().unwrap();
                 // Known before it asks, so that its request is the one held
-                let tid = nix::unistd::gettid().as_raw() as u32;
-                fs.caller.store(tid, Ordering::SeqCst);
-                tid_sender.send(tid).unwrap();
+                fs.caller
+                    .store(nix::unistd::gettid().as_raw() as u32, Ordering::SeqCst);
                 std::fs::metadata(&path)
             }
         });
-        let caller_tid = tid.recv().unwrap();
         while !fs.holding.load(Ordering::SeqCst) && !caller.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -2067,10 +2051,9 @@ mod test {
             fs.holding.load(Ordering::SeqCst),
             "the caller's getattr is held"
         );
-        // SAFETY: plain syscall, signalling a thread of this process
-        let rc =
-            unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), caller_tid, libc::SIGUSR2) };
-        assert_eq!(rc, 0);
+        // Not joined yet, so the id is still the caller's. std gives the pthread_t as an
+        // integer, which it is not on musl
+        pthread_kill(caller.as_pthread_t() as _, Signal::SIGUSR2).unwrap();
         // Its getattr gives up after a while
         while fs.calls.load(Ordering::SeqCst) == 0 && !caller.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
