@@ -12,12 +12,20 @@ use std::sync::Arc;
 use log::debug;
 use log::error;
 
+use crate::FallocateFlags;
 use crate::Filesystem;
 use crate::Forget;
+use crate::LockType;
+use crate::Mode;
+use crate::OpenFlags;
 use crate::Owner;
+use crate::PollFlags;
 use crate::PollNotifier;
 use crate::Request;
 use crate::SecurityContext;
+use crate::SetAttr;
+use crate::Whence;
+use crate::XattrFlags;
 use crate::channel::ChannelSender;
 use crate::interrupt;
 use crate::interrupt::Begun;
@@ -31,6 +39,7 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi::FUSE_SETXATTR_ACL_KILL_SGID;
 use crate::ll::fuse_abi::fuse_in_header;
 use crate::ll::request::RequestError;
+use crate::mode::file_type_of;
 use crate::reply::Reply;
 use crate::reply::ReplyCopyFileRange;
 use crate::reply::ReplyDirectory;
@@ -277,21 +286,24 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::SetAttr(x) => {
+                let changes = SetAttr {
+                    mode: x.mode().map(Mode::permissions_of),
+                    uid: x.uid(),
+                    gid: x.gid(),
+                    size: x.size(),
+                    atime: x.atime(),
+                    mtime: x.mtime(),
+                    ctime: x.ctime(),
+                    crtime: x.crtime(),
+                    chgtime: x.chgtime(),
+                    bkuptime: x.bkuptime(),
+                    flags: x.flags(),
+                };
                 filesystem.setattr(
                     self.request_header(),
                     self.request.nodeid(),
-                    x.mode(),
-                    x.uid(),
-                    x.gid(),
-                    x.size(),
-                    x.atime(),
-                    x.mtime(),
-                    x.ctime(),
+                    changes,
                     x.file_handle(),
-                    x.crtime(),
-                    x.chgtime(),
-                    x.bkuptime(),
-                    x.flags(),
                     x.kill_suid_gid(),
                     self.reply(),
                 );
@@ -300,12 +312,14 @@ impl<'a> RequestWithSender<'a> {
                 filesystem.readlink(self.request_header(), self.request.nodeid(), self.reply());
             }
             ll::Operation::MkNod(x) => {
+                let kind = file_type_of(x.mode()).ok_or(Errno::EINVAL)?;
                 filesystem.mknod(
                     self.request_header(),
                     self.request.nodeid(),
                     x.name().as_ref(),
-                    x.mode(),
-                    x.umask(),
+                    kind,
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
                     x.rdev(),
                     self.owner(),
                     &self.security_contexts(),
@@ -317,8 +331,8 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.name().as_ref(),
-                    x.mode(),
-                    x.umask(),
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
                     self.owner(),
                     &self.security_contexts(),
                     self.reply(),
@@ -490,7 +504,7 @@ impl<'a> RequestWithSender<'a> {
                     self.request.nodeid(),
                     x.name(),
                     x.value(),
-                    x.flags(),
+                    XattrFlags::from_bits_retain(x.flags()),
                     x.position(),
                     x.setxattr_flags() & FUSE_SETXATTR_ACL_KILL_SGID != 0,
                     self.reply(),
@@ -534,9 +548,9 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.name().as_ref(),
-                    x.mode(),
-                    x.umask(),
-                    x.flags(),
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
+                    OpenFlags(x.flags()),
                     x.kill_suid_gid(),
                     self.owner(),
                     &self.security_contexts(),
@@ -544,6 +558,9 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::GetLk(x) => {
+                // The pid of the request is always 0: it is not made on behalf of a process
+                // that holds a lock
+                let lock_type = LockType::from_raw(x.lock().typ).ok_or(Errno::EINVAL)?;
                 filesystem.getlk(
                     self.request_header(),
                     self.request.nodeid(),
@@ -551,24 +568,25 @@ impl<'a> RequestWithSender<'a> {
                     x.lock_owner(),
                     x.lock().range.0,
                     x.lock().range.1,
-                    x.lock().typ,
-                    x.lock().pid,
+                    lock_type,
                     self.reply(),
                 );
             }
             ll::Operation::SetLk(x) if x.flock() => {
+                let lock_type = LockType::from_raw(x.lock().typ).ok_or(Errno::EINVAL)?;
                 filesystem.flock(
                     self.request_header(),
                     self.request.nodeid(),
                     x.file_handle(),
                     x.lock_owner(),
-                    x.lock().typ,
+                    lock_type,
                     x.lock().pid,
                     x.sleep(),
                     self.reply(),
                 );
             }
             ll::Operation::SetLk(x) => {
+                let lock_type = LockType::from_raw(x.lock().typ).ok_or(Errno::EINVAL)?;
                 filesystem.setlk(
                     self.request_header(),
                     self.request.nodeid(),
@@ -576,7 +594,7 @@ impl<'a> RequestWithSender<'a> {
                     x.lock_owner(),
                     x.lock().range.0,
                     x.lock().range.1,
-                    x.lock().typ,
+                    lock_type,
                     x.lock().pid,
                     x.sleep(),
                     self.reply(),
@@ -608,20 +626,22 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::Poll(x) => {
-                let ph = PollNotifier::new(
-                    se.ch.sender(),
-                    x.kernel_handle(),
-                    se.kernel_capabilities,
-                    se.kernel_abi,
-                );
-
+                // The kernel wants to be notified only if something waits for the file
+                let waited_for = x.flags().contains(PollFlags::FUSE_POLL_SCHEDULE_NOTIFY);
+                let notifier = waited_for.then(|| {
+                    PollNotifier::new(
+                        se.ch.sender(),
+                        x.kernel_handle(),
+                        se.kernel_capabilities,
+                        se.kernel_abi,
+                    )
+                });
                 filesystem.poll(
                     self.request_header(),
                     self.request.nodeid(),
                     x.file_handle(),
-                    ph,
                     x.events(),
-                    x.flags(),
+                    notifier,
                     self.reply(),
                 );
             }
@@ -639,7 +659,7 @@ impl<'a> RequestWithSender<'a> {
                     x.file_handle(),
                     x.offset()?,
                     x.len()?,
-                    x.mode(),
+                    FallocateFlags::from_bits_retain(x.mode()),
                     self.reply(),
                 );
             }
@@ -669,12 +689,16 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::Lseek(x) => {
+                // As the kernel answers a whence that it does not know
+                let whence = Whence::from_raw(x.whence()).ok_or(Errno::EINVAL)?;
+                // There is neither data nor a hole before the start of a file
+                let offset = u64::try_from(x.offset()).map_err(|_| Errno::ENXIO)?;
                 filesystem.lseek(
                     self.request_header(),
                     self.request.nodeid(),
                     x.file_handle(),
-                    x.offset(),
-                    x.whence(),
+                    offset,
+                    whence,
                     self.reply(),
                 );
             }
@@ -708,7 +732,6 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.file_handle(),
-                    x.flags(),
                     x.mask(),
                     self.reply(),
                 );
@@ -717,9 +740,9 @@ impl<'a> RequestWithSender<'a> {
                 filesystem.tmpfile(
                     self.request_header(),
                     self.request.nodeid(),
-                    x.mode(),
-                    x.umask(),
-                    x.flags(),
+                    Mode::permissions_of(x.mode()),
+                    Mode::permissions_of(x.umask()),
+                    OpenFlags(x.flags()),
                     x.kill_suid_gid(),
                     self.owner(),
                     &self.security_contexts(),

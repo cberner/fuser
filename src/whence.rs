@@ -26,3 +26,23 @@ pub enum Whence {
     /// offset is at or past the end of the file, the answer is the error `ENXIO`.
     Hole,
 }
+
+impl Whence {
+    /// The `whence` of an lseek request, unless it is of neither kind that a filesystem is
+    /// asked about
+    #[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
+    pub(crate) fn from_raw(whence: i32) -> Option<Self> {
+        match whence {
+            libc::SEEK_DATA => Some(Whence::Data),
+            libc::SEEK_HOLE => Some(Whence::Hole),
+            _ => None,
+        }
+    }
+
+    /// NetBSD and OpenBSD have no `SEEK_DATA` and no `SEEK_HOLE`, so there a filesystem is
+    /// asked about no lseek
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    pub(crate) fn from_raw(_whence: i32) -> Option<Self> {
+        None
+    }
+}

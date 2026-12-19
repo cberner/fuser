@@ -52,6 +52,8 @@ use crate::INodeNo;
 use crate::InitFlags;
 use crate::KernelConfig;
 use crate::LockOwner;
+use crate::LockType;
+use crate::Mode;
 use crate::OpenFlags;
 use crate::Owner;
 use crate::RenameFlags;
@@ -69,6 +71,7 @@ use crate::RequestId;
 use crate::SecurityContext;
 use crate::Session;
 use crate::SessionACL;
+use crate::SetAttr;
 use crate::TimeOrNow;
 use crate::WriteFlags;
 use crate::channel::Channel;
@@ -680,21 +683,20 @@ impl Filesystem for MemFs {
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: SetAttr,
         fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<crate::BsdFileFlags>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let SetAttr {
+            mode,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+            ..
+        } = changes;
         self.counters.setattrs.fetch_add(1, Ordering::SeqCst);
         if self.counters.gate_setattr.swap(false, Ordering::SeqCst) {
             self.wait_for_gate();
@@ -727,7 +729,7 @@ impl Filesystem for MemFs {
             TimeOrNow::Now => SystemTime::now(),
         };
         if let Some(mode) = mode {
-            node.attr.perm = (mode & 0o7777) as u16;
+            node.attr.perm = mode.bits();
         }
         if let Some(uid) = uid {
             node.attr.uid = uid;
@@ -760,13 +762,13 @@ impl Filesystem for MemFs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
+        mode: Mode,
+        _umask: Mode,
         _owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        match self.add(parent.0, name, FileType::Directory, (mode & 0o7777) as u16) {
+        match self.add(parent.0, name, FileType::Directory, mode.bits()) {
             Ok(attr) => {
                 let attr = self.entry_attr(attr);
                 let answer = move |reply: ReplyEntry| reply.entry(&TTL, &attr, Generation(0));
@@ -981,7 +983,7 @@ impl Filesystem for MemFs {
         lock_owner_id: LockOwner,
         _start: u64,
         _end: u64,
-        typ: i32,
+        lock_type: LockType,
         _pid: u32,
         _sleep: bool,
         reply: ReplyEmpty,
@@ -990,6 +992,7 @@ impl Filesystem for MemFs {
             reply.error(Errno::ENOSYS);
             return;
         }
+        let typ = lock_type.to_raw();
         self.counters.setlks.lock().push((fh.0, typ));
         let error = self.counters.setlk_error.load(Ordering::SeqCst);
         if error != 0 {
@@ -1106,9 +1109,9 @@ impl Filesystem for MemFs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        _flags: i32,
+        mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
         _kill_suid_gid: bool,
         _owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
@@ -1118,8 +1121,7 @@ impl Filesystem for MemFs {
         if self.counters.no_create.load(Ordering::SeqCst) {
             return reply.error(Errno::ENOSYS);
         }
-        let perm = (mode & 0o7777) as u16;
-        match self.add(parent.0, name, FileType::RegularFile, perm) {
+        match self.add(parent.0, name, FileType::RegularFile, mode.bits()) {
             Ok(attr) => {
                 self.counters.open.fetch_add(1, Ordering::SeqCst);
                 reply.created(
@@ -1170,21 +1172,15 @@ impl Filesystem for MemFs {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        _umask: u32,
+        kind: FileType,
+        mode: Mode,
+        _umask: Mode,
         rdev: u32,
         _owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        // S_IFMT, S_IFIFO, S_IFCHR and S_IFREG, whose type differs between platforms
-        let kind = match mode & 0o170000 {
-            0o010000 => FileType::NamedPipe,
-            0o020000 => FileType::CharDevice,
-            0o100000 => FileType::RegularFile,
-            _ => return reply.error(Errno::EINVAL),
-        };
-        match self.add(parent.0, name, kind, (mode & 0o7777) as u16) {
+        match self.add(parent.0, name, kind, mode.bits()) {
             Ok(mut attr) => {
                 attr.rdev = rdev;
                 self.nodes.lock().get_mut(&attr.ino.0).unwrap().attr.rdev = rdev;

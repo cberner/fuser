@@ -39,7 +39,6 @@ use fuser::MountOption;
 use fuser::OpenAccMode;
 use fuser::OpenFlags;
 use fuser::PollEvents;
-use fuser::PollFlags;
 use fuser::PollHandle;
 use fuser::PollNotifier;
 use fuser::ReplyAttr;
@@ -291,9 +290,8 @@ impl fuser::Filesystem for FSelFS {
         _req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
-        ph: PollNotifier,
         _events: PollEvents,
-        flags: PollFlags,
+        notifier: Option<PollNotifier>,
         reply: fuser::ReplyPoll,
     ) {
         static POLLED_ZERO: AtomicU64 = AtomicU64::new(0);
@@ -310,8 +308,8 @@ impl fuser::Filesystem for FSelFS {
         let revents = {
             let mut d = self.get_data();
 
-            if flags.contains(PollFlags::FUSE_POLL_SCHEDULE_NOTIFY) {
-                d.poll_handles[idx as usize] = Some(ph.handle());
+            if let Some(notifier) = notifier {
+                d.poll_handles[idx as usize] = Some(notifier.handle());
             }
 
             let nbytes = d.bytecnt[idx as usize];

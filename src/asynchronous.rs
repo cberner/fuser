@@ -72,7 +72,6 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
-use std::time::SystemTime;
 
 use log::error;
 use log::warn;
@@ -82,7 +81,6 @@ use tokio::runtime::Handle;
 
 use crate::AccessFlags;
 use crate::BackingId;
-use crate::BsdFileFlags;
 use crate::CopyFileRangeFlags;
 use crate::Errno;
 use crate::FallocateFlags;
@@ -102,7 +100,6 @@ use crate::Mode;
 use crate::OpenFlags;
 use crate::Owner;
 use crate::PollEvents;
-use crate::PollFlags;
 use crate::PollNotifier;
 use crate::RenameFlags;
 use crate::ReplyAttr;
@@ -126,16 +123,15 @@ use crate::ReplyXattr;
 use crate::Request;
 use crate::RequestId;
 use crate::SecurityContext;
+pub use crate::SetAttr;
 use crate::StatxAttr;
 use crate::StatxMask;
-use crate::TimeOrNow;
 use crate::Whence;
 use crate::WriteFlags;
 use crate::XattrFlags;
 use crate::channel::ChannelSender;
 use crate::ll::ResponseData;
 use crate::ll::reply;
-use crate::ll::reply::mode_from_kind_and_perm;
 
 /// What a method of [`AsyncFilesystem`] returns: its answer, or the error that the request is
 /// answered with
@@ -533,40 +529,6 @@ impl StatxResponse {
     }
 }
 
-/// What a [`setattr`](AsyncFilesystem::setattr) is to change of a file's attributes: each
-/// one that is set here, and no other.
-///
-/// It is `#[non_exhaustive]`, so that the attributes of later kernels can be added: create
-/// one with `SetAttr::default()`, as for a test, and set its fields.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct SetAttr {
-    /// The permissions, as `chmod(2)` changes them
-    pub mode: Option<Mode>,
-    /// The owning user, as `chown(2)` changes it
-    pub uid: Option<u32>,
-    /// The owning group, as `chown(2)` changes it
-    pub gid: Option<u32>,
-    /// The size, as `truncate(2)` changes it: what the file holds beyond it is cut off, and
-    /// what it gains reads as zeros
-    pub size: Option<u64>,
-    /// The time of the last access, as `utimensat(2)` changes it
-    pub atime: Option<TimeOrNow>,
-    /// The time of the last modification, as `utimensat(2)` changes it
-    pub mtime: Option<TimeOrNow>,
-    /// The time of the last change of the inode. The kernel sets it only where it keeps the
-    /// times of a file itself, as with the `FUSE_WRITEBACK_CACHE` capability of Linux
-    pub ctime: Option<SystemTime>,
-    /// The time of creation (macOS only)
-    pub crtime: Option<SystemTime>,
-    /// The time of the last change of the attributes (macOS only)
-    pub chgtime: Option<SystemTime>,
-    /// The time of the last backup (macOS only)
-    pub bkuptime: Option<SystemTime>,
-    /// The flags of `chflags(2)` (macOS only)
-    pub flags: Option<BsdFileFlags>,
-}
-
 /// Response from [`AsyncFilesystem::open`] and [`AsyncFilesystem::opendir`]
 #[derive(Debug)]
 pub struct OpenResponse {
@@ -803,31 +765,6 @@ impl Drop for InterruptibleRequest {
     }
 }
 
-/// The type of lock that a request names with a constant of `fcntl(2)`, or `None` if it
-/// names none
-fn parse_lock_type(raw: i32) -> Option<LockType> {
-    // The constants are of another type on macOS and FreeBSD
-    #[allow(clippy::unnecessary_cast)]
-    const TYPES: [(i32, LockType); 3] = [
-        (libc::F_RDLCK as i32, LockType::Read),
-        (libc::F_WRLCK as i32, LockType::Write),
-        (libc::F_UNLCK as i32, LockType::Unlock),
-    ];
-    let named = TYPES.iter().find(|(constant, _)| *constant == raw);
-    named.map(|(_, lock_type)| *lock_type)
-}
-
-/// The constant of `fcntl(2)` that a reply names a type of lock with
-#[allow(clippy::unnecessary_cast)]
-fn raw_lock_type(lock_type: LockType) -> i32 {
-    match lock_type {
-        LockType::Read => libc::F_RDLCK as i32,
-        LockType::Write => libc::F_WRLCK as i32,
-        LockType::Unlock => libc::F_UNLCK as i32,
-    }
-}
-
-/// The permission bits of `mode`, without the type of file that a mode holds too
 /// The security contexts of a request that creates an inode, copied out of the request for
 /// the filesystem method that runs after its buffer is reused
 struct Labels(Vec<(OsString, Vec<u8>)>);
@@ -848,49 +785,6 @@ impl Labels {
             .map(|(name, value)| SecurityContext { name, value })
             .collect()
     }
-}
-
-fn permissions(mode: u32) -> Mode {
-    Mode::from_bits_truncate(mode as u16)
-}
-
-/// The type of file that `mode` is of, or `None` if it is of no type there is. A mode of no
-/// type at all is a regular file's, as it is for `mknod(2)`
-fn file_type(mode: u32) -> Option<FileType> {
-    // What is left of a mode without its permissions is its type
-    let kind = mode & !u32::from(Mode::all().bits());
-    if kind == 0 {
-        return Some(FileType::RegularFile);
-    }
-    let kinds = [
-        FileType::NamedPipe,
-        FileType::CharDevice,
-        FileType::BlockDevice,
-        FileType::Directory,
-        FileType::RegularFile,
-        FileType::Symlink,
-        FileType::Socket,
-    ];
-    let is_kind = |of: &FileType| mode_from_kind_and_perm(*of, 0) == kind;
-    kinds.into_iter().find(is_kind)
-}
-
-/// The `whence` of an lseek request, unless it is of neither kind that a filesystem is asked
-/// about
-#[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
-fn seek_whence(whence: i32) -> Option<Whence> {
-    match whence {
-        libc::SEEK_DATA => Some(Whence::Data),
-        libc::SEEK_HOLE => Some(Whence::Hole),
-        _ => None,
-    }
-}
-
-/// NetBSD and OpenBSD have no `SEEK_DATA` and no `SEEK_HOLE`, so there a filesystem is asked
-/// about no lseek
-#[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-fn seek_whence(_whence: i32) -> Option<Whence> {
-    None
 }
 
 /// Answers a request with the entry that its method found or made
@@ -1358,8 +1252,6 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         req: &Request,
         ino: INodeNo,
         fh: Option<FileHandle>,
-        // The kernel has no sync hints to pass on, and sends none
-        _flags: u32,
         mask: StatxMask,
         reply: ReplyStatx,
     ) {
@@ -1377,35 +1269,12 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         &self,
         req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        ctime: Option<SystemTime>,
+        changes: SetAttr,
         fh: Option<FileHandle>,
-        crtime: Option<SystemTime>,
-        chgtime: Option<SystemTime>,
-        bkuptime: Option<SystemTime>,
-        flags: Option<BsdFileFlags>,
         kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let (context, request) = self.interruptible(req);
-        let changes = SetAttr {
-            mode: mode.map(permissions),
-            uid,
-            gid,
-            size,
-            atime,
-            mtime,
-            ctime,
-            crtime,
-            chgtime,
-            bkuptime,
-            flags,
-        };
         let inner = self.inner.clone();
         self.spawn(async move {
             let setattr = inner.setattr(&context, ino, changes, fh, kill_suid_gid);
@@ -1432,19 +1301,16 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        kind: FileType,
+        mode: Mode,
+        umask: Mode,
         rdev: u32,
         owner: Owner,
         security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let Some(kind) = file_type(mode) else {
-            return reply.error(Errno::EINVAL);
-        };
         let (context, request) = self.interruptible(req);
         let name = name.to_os_string();
-        let (mode, umask) = (permissions(mode), permissions(umask));
         let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
@@ -1461,15 +1327,14 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        mode: Mode,
+        umask: Mode,
         owner: Owner,
         security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let (context, request) = self.interruptible(req);
         let name = name.to_os_string();
-        let (mode, umask) = (permissions(mode), permissions(umask));
         let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
@@ -1506,9 +1371,9 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
-        flags: i32,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
         kill_suid_gid: bool,
         owner: Owner,
         security_contexts: &[SecurityContext<'_>],
@@ -1517,8 +1382,6 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         let (mut context, request) = self.interruptible(req);
         context.channel = Some(reply.channel().clone());
         let name = name.to_os_string();
-        let (mode, umask) = (permissions(mode), permissions(umask));
-        let flags = OpenFlags(flags);
         let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
@@ -1542,9 +1405,9 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         &self,
         req: &Request,
         parent: INodeNo,
-        mode: u32,
-        umask: u32,
-        flags: i32,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
         kill_suid_gid: bool,
         owner: Owner,
         security_contexts: &[SecurityContext<'_>],
@@ -1552,8 +1415,6 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
     ) {
         let (mut context, request) = self.interruptible(req);
         context.channel = Some(reply.channel().clone());
-        let (mode, umask) = (permissions(mode), permissions(umask));
-        let flags = OpenFlags(flags);
         let labels = Labels::of(security_contexts);
         let inner = self.inner.clone();
         self.spawn(async move {
@@ -1783,30 +1644,18 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         lock_owner: LockOwner,
         start: u64,
         end: u64,
-        typ: i32,
-        // Always 0: the request is not made on behalf of a process that holds a lock
-        _pid: u32,
+        lock_type: LockType,
         reply: ReplyLock,
     ) {
-        let Some(lock_type) = parse_lock_type(typ) else {
-            return reply.error(Errno::EINVAL);
-        };
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.spawn(async move {
             let getlk = inner.getlk(&context, ino, fh, lock_owner, start, end, lock_type);
             match request.run(getlk).await {
-                Ok(Some(held)) => {
-                    reply.locked(
-                        held.start,
-                        held.end,
-                        raw_lock_type(held.lock_type),
-                        held.pid,
-                    );
-                }
+                Ok(Some(held)) => reply.locked(held.start, held.end, held.lock_type, held.pid),
                 // As `fcntl(2)` answers: only the type is changed, to say that nothing
                 // conflicts
-                Ok(None) => reply.locked(start, end, raw_lock_type(LockType::Unlock), 0),
+                Ok(None) => reply.locked(start, end, LockType::Unlock, 0),
                 Err(e) => reply.error(e),
             }
         });
@@ -1820,14 +1669,11 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         lock_owner: LockOwner,
         start: u64,
         end: u64,
-        typ: i32,
+        lock_type: LockType,
         pid: u32,
         sleep: bool,
         reply: ReplyEmpty,
     ) {
-        let Some(lock_type) = parse_lock_type(typ) else {
-            return reply.error(Errno::EINVAL);
-        };
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         // The kernel says whether the caller waits for the lock, and the filesystem is told
@@ -1858,14 +1704,11 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         ino: INodeNo,
         fh: FileHandle,
         lock_owner: LockOwner,
-        typ: i32,
+        lock_type: LockType,
         pid: u32,
         sleep: bool,
         reply: ReplyEmpty,
     ) {
-        let Some(lock_type) = parse_lock_type(typ) else {
-            return reply.error(Errno::EINVAL);
-        };
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         let non_blocking = !sleep;
@@ -2013,7 +1856,7 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
-        flags: i32,
+        flags: XattrFlags,
         position: u32,
         kill_sgid: bool,
         reply: ReplyEmpty,
@@ -2026,7 +1869,6 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         let (context, request) = self.interruptible(req);
         let name = name.to_os_string();
         let value = value.to_vec();
-        let flags = XattrFlags::from_bits_retain(flags);
         let inner = self.inner.clone();
         self.spawn(async move {
             let setxattr = inner.setxattr(&context, ino, &name, &value, flags, kill_sgid);
@@ -2087,11 +1929,10 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         fh: FileHandle,
         offset: u64,
         length: u64,
-        mode: i32,
+        mode: FallocateFlags,
         reply: ReplyEmpty,
     ) {
         let (context, request) = self.interruptible(req);
-        let mode = FallocateFlags::from_bits_retain(mode);
         let inner = self.inner.clone();
         self.spawn(async move {
             let fallocate = inner.fallocate(&context, ino, fh, offset, length, mode);
@@ -2107,25 +1948,16 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         req: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        offset: i64,
-        whence: i32,
+        offset: u64,
+        whence: Whence,
         reply: ReplyLseek,
     ) {
-        // As the kernel answers a whence that it does not know
-        let Some(whence) = seek_whence(whence) else {
-            return reply.error(Errno::EINVAL);
-        };
-        // There is neither data nor a hole before the start of a file
-        let Ok(offset) = u64::try_from(offset) else {
-            return reply.error(Errno::ENXIO);
-        };
         let (context, request) = self.interruptible(req);
         let inner = self.inner.clone();
         self.spawn(async move {
             let lseek = inner.lseek(&context, ino, fh, offset, whence);
-            match request.run(lseek).await.map(i64::try_from) {
-                Ok(Ok(offset)) => reply.offset(offset),
-                Ok(Err(_)) => reply.error(Errno::EOVERFLOW),
+            match request.run(lseek).await {
+                Ok(offset) => reply.offset(offset),
                 Err(e) => reply.error(e),
             }
         });
@@ -2162,15 +1994,11 @@ impl<T: AsyncFilesystem + Send + Sync + 'static> Filesystem for AsyncAdapter<T> 
         req: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        ph: PollNotifier,
         events: PollEvents,
-        flags: PollFlags,
+        notifier: Option<PollNotifier>,
         reply: ReplyPoll,
     ) {
         let (context, request) = self.interruptible(req);
-        // The kernel wants to be notified only if something waits for the file
-        let waited_for = flags.contains(PollFlags::FUSE_POLL_SCHEDULE_NOTIFY);
-        let notifier = waited_for.then_some(ph);
         let inner = self.inner.clone();
         self.spawn(async move {
             let poll = inner.poll(&context, ino, fh, events, notifier);
@@ -3524,8 +3352,10 @@ mod tests {
     use super::*;
     use crate::Config;
     use crate::InitFlags;
+    use crate::PollFlags;
     use crate::Session;
     use crate::SessionACL;
+    use crate::TimeOrNow;
     use crate::channel::Channel;
     use crate::dev_fuse::DevFuse;
     use crate::interrupt::InFlight;
@@ -6441,7 +6271,8 @@ mod tests {
         let reply = ReplyEmpty::new(RequestId(0), ReplySender::Capture(sent.clone()));
         let (request, name) = (Request::ref_cast(&header), OsStr::new("user.kv"));
 
-        adapter.setxattr(request, INodeNo(2), name, b"a part", 0, 1, false, reply);
+        let flags = XattrFlags::empty();
+        adapter.setxattr(request, INodeNo(2), name, b"a part", flags, 1, false, reply);
 
         // What is sent starts with fuse_out_header, which is a length and an error
         let error = i32::from_ne_bytes(sent.lock().unwrap()[4..8].try_into().unwrap());
