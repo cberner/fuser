@@ -3,75 +3,54 @@
 ## Unreleased
 
 Breaking changes:
-* `Filesystem::copy_file_range()` takes a `ReplyCopyFileRange` instead of a `ReplyWrite`, and
-  answers with `copied()`, which takes the number of bytes copied as a `u64`
-* `Filesystem::setxattr()` and `AsyncFilesystem::setxattr()` take a `kill_sgid` argument, which
-  asks the filesystem to clear the sgid bit of the file as it sets its access ACL. The kernel
-  sets it once `FUSE_POSIX_ACL` and `FUSE_SETXATTR_EXT` are negotiated, where such a request used
-  to be answered `ENOTSUP`
-* `Owner` has a new field, `supplementary_gid`
-* `mknod()`, `mkdir()`, `symlink()`, `create()` and `tmpfile()` take a `security_contexts`
-  argument, in `Filesystem` and in `AsyncFilesystem`
-* `ReplyDirectoryPlus::add()` and `add_with_ttls()` no longer take an `ino` argument, which was
-  ignored: the entry leads to `attr.ino`
-* On Linux fuser asks for `FUSE_ASYNC_DIO` by default. `O_DIRECT` I/O submitted through AIO or
-  io_uring no longer waits for the reply, and the requests of one large direct read or write are
-  sent together, so that a session with several threads can get them at once and out of order.
-  A direct write that the filesystem answers with fewer bytes than it was given fails with
-  `EIO`, where the kernel sent the rest or returned the bytes written.
-  `KernelConfig::remove_capabilities(InitFlags::FUSE_ASYNC_DIO)` in `init()` brings back the
-  earlier behavior
-* Remove the libfuse mount backends, and with them the `libfuse`, `libfuse2` and `libfuse3`
-  features. fuser always mounts by itself, as it did without the `libfuse` feature, and building
-  it no longer needs libfuse or `pkg-config`
+* `Filesystem::copy_file_range()` takes a `ReplyCopyFileRange` instead of a `ReplyWrite`. Reply
+  with `copied()`, which takes a `u64`
+* Add a `kill_sgid` argument to `setxattr()`, for `FUSE_SETXATTR_EXT`
+* Add a `security_contexts` argument to `mknod()`, `mkdir()`, `symlink()`, `create()` and
+  `tmpfile()`, for `FUSE_SECURITY_CTX`
+* Add a `supplementary_gid` field to `Owner`, for `FUSE_CREATE_SUPP_GROUP`
+* Remove the `ino` argument of `ReplyDirectoryPlus::add()` and `add_with_ttls()`, which was
+  ignored
+* Linux: request `FUSE_ASYNC_DIO` by default. A direct write that the filesystem answers with
+  fewer bytes than it was given fails with `EIO`, and the requests of one large direct read or
+  write can arrive at once and out of order. `KernelConfig::remove_capabilities()` restores the
+  previous behavior
+* Remove the `libfuse`, `libfuse2` and `libfuse3` feature flags, and the libfuse mount backends.
+  Building fuser no longer needs libfuse or `pkg-config`
 
 New features:
-* A single `copy_file_range(2)` can copy 4 GiB or more, on kernels with ABI 7.45 or later. Each
-  copy used to be cut to just under 4 GiB
-* Add `Notifier::prune()`, which asks the kernel to drop inodes that nothing uses from its cache,
-  so that it forgets them and the filesystem can free what it keeps for them. It needs ABI 7.45,
-  which fuser now declares
-* Add `InitFlags::FUSE_HAS_SYNCFS`, which a filesystem can add in `init()` so that `syncfs(2)` and
-  `sync(2)` reach `syncfs()`. The kernel offers it from ABI 7.47, which fuser now declares, and
-  only to a server that opened `/dev/fuse` with `CAP_SYS_ADMIN`
-* Add `InitFlags::FUSE_HAS_IO_URING_BUFPOOL` and `InitFlags::FUSE_PASSTHROUGH_V2`, which
-  `add_capabilities()` refuses since fuser does not implement them
-* Add `Notifier::resend()`, which asks the kernel to send again every request that the filesystem
-  has not answered, for a filesystem that lost some. It needs a kernel that advertises
-  `FUSE_HAS_RESEND`, which `add_capabilities()` no longer refuses
-* fuser reads the extensions the kernel appends to requests from ABI 7.38, and
-  `add_capabilities()` no longer refuses `FUSE_CREATE_SUPP_GROUP`. With it, the requests that
-  create an inode report in `Owner::supplementary_gid` the group of the parent directory, where
-  the caller is a member of it through a supplementary group
-* `add_capabilities()` no longer refuses `FUSE_SECURITY_CTX` from kernels with ABI 7.38 or later.
-  With it, the requests that create an inode carry the labels that a security module such as
-  SELinux gives the inode, as `SecurityContext`s for the filesystem to store as extended
-  attributes
+* Support `copy_file_range()` lengths of 4 GiB or more (ABI 7.45)
+* Add `Notifier::prune()` to drop unused inodes from the kernel's cache (ABI 7.45)
+* Add `Notifier::resend()` to have the kernel resend unanswered requests, and support
+  `InitFlags::FUSE_HAS_RESEND`
+* Add `InitFlags::FUSE_HAS_SYNCFS`, with which `syncfs(2)` and `sync(2)` reach
+  `Filesystem::syncfs()` (ABI 7.47). The kernel offers it only to a filesystem that opened
+  `/dev/fuse` with `CAP_SYS_ADMIN`
+* Support `InitFlags::FUSE_SECURITY_CTX` (ABI 7.38), which passes the labels of security modules
+  such as SELinux to the operations that create an inode
+* Support `InitFlags::FUSE_CREATE_SUPP_GROUP`, which reports the group of the parent directory in
+  `Owner::supplementary_gid`
 * Add `ReplyDirectoryPlus::add_without_attr()` and `DirEntPlusListBuilder::add_without_attr()`,
-  which add an entry to a readdirplus reply without the attributes of its inode, as readdir would.
-  The kernel lists it without looking it up, so it does not count as a lookup, and it keeps its
-  inode number, which programs such as Go's `os.ReadDir` need to be other than 0
-* On Linux fuser asks for `FUSE_SETXATTR_EXT` by default. With it, a filesystem that negotiates
-  `FUSE_POSIX_ACL` is told of `kill_sgid` without asking for anything more
-* Add `KernelConfig::remove_capabilities()`, which takes back capabilities that fuser asks for by
-  default, or that were added earlier
+  which add an entry without its attributes, as `readdir()` would
+* Add `KernelConfig::remove_capabilities()`
+* Linux: request `FUSE_SETXATTR_EXT` by default
+* Add `InitFlags::FUSE_HAS_IO_URING_BUFPOOL` and `InitFlags::FUSE_PASSTHROUGH_V2`, which
+  `KernelConfig::add_capabilities()` refuses, since fuser does not support them yet
+* Report ABI 7.47 to the kernel on non-macOS platforms, up from 7.44
 
 Bug fixes:
-* Fix `close()` failing with `EACCES`, and `flush()` not being called, when a process of another
-  user closes a file that it inherited from the session's owner. Under `SessionACL::Owner` and
-  `RootAndOwner`, every request on an open handle now reaches the filesystem whoever sends it, as
-  does the `syncfs()` of `sync(2)`
-* Linux: fix `MountOption::Subtype` being left out of the filesystem type of a mount made by root,
-  which was `fuse` instead of `fuse.<subtype>`, as it is for mounts made through fusermount
-* Fix every mount with `MountOption::AutoUnmount` leaving a zombie `fusermount` process behind
-  once unmounted, until the process exited
+* Fix `close()` failing with `EACCES` when another user's process closes a file inherited from
+  the session's owner. `SessionACL::Owner` and `SessionACL::RootAndOwner` now allow requests on
+  an open handle from any user
+* Linux: fix mounts made by root with `MountOption::Subtype` having the filesystem type `fuse`
+  instead of `fuse.<subtype>`
+* Fix a zombie `fusermount` process left behind by every mount with `MountOption::AutoUnmount`
 * Fix `SessionUnmounter::unmount()` doing nothing when the `SessionUnmounter` was taken before
-  `Session::spawn()`: it unmounts the spawned session, which then ends
-* `Errno::from()` an `io::ErrorKind`, or an `io::Error` with no OS error number, such as one that
-  a library made from a kind, gives the error number that the kind stands for, such as `ENOENT`
-  for `NotFound`. Both were always `EIO`
-* Leave the examples out of the published crate: some are translated from libfuse's, under the
-  GPL, while the crate is MIT licensed
+  `Session::spawn()`
+* Fix `Errno::from()` returning `EIO` for every `io::ErrorKind`, and for an `io::Error` without
+  an OS error number. It now returns the matching error number, such as `ENOENT` for `NotFound`
+* Exclude the examples from the published crate. Some are translated from libfuse's, which is
+  GPL licensed
 
 ## 0.21.0 - 2026-12-18
 
