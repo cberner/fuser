@@ -63,6 +63,8 @@ Bug fixes:
 * `Errno::from()` an `io::ErrorKind`, or an `io::Error` with no OS error number, such as one that
   a library made from a kind, gives the error number that the kind stands for, such as `ENOENT`
   for `NotFound`. Both were always `EIO`
+* Leave the examples out of the published crate: some are translated from libfuse's, under the
+  GPL, while the crate is MIT licensed
 
 ## 0.21.0 - 2026-12-18
 
