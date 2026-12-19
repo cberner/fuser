@@ -1,19 +1,18 @@
-use ref_cast::RefCastCustom;
-use ref_cast::ref_cast_custom;
-
 use crate::ll;
 use crate::ll::fuse_abi::fuse_in_header;
 
 /// FUSE request parameters.
-#[derive(Debug, RefCastCustom)]
+#[derive(Debug)]
 #[repr(transparent)]
 pub struct Request {
     header: fuse_in_header,
 }
 
 impl Request {
-    #[ref_cast_custom]
-    pub(crate) fn ref_cast(header: &fuse_in_header) -> &Request;
+    pub(crate) fn ref_cast(header: &fuse_in_header) -> &Request {
+        // SAFETY: Request is a repr(transparent) wrapper of fuse_in_header
+        unsafe { &*std::ptr::from_ref(header).cast::<Request>() }
+    }
 
     /// Returns the unique identifier of this request
     #[inline]
