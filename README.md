@@ -51,10 +51,10 @@ FUSE must be installed to run programs that use FUSE-Rust: the kernel driver and
 sudo apt-get install fuse3
 ```
 
-Install on CentOS:
+Install on Fedora or RHEL:
 
 ```sh
-sudo yum install fuse3
+sudo dnf install fuse3
 ```
 
 ### macOS
@@ -139,16 +139,16 @@ or put this in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fuser = "0.15"
+fuser = "0.21"
 ```
 
-To create a new filesystem, implement the trait `fuser::Filesystem`. See the [documentation] for details or the `examples` directory for some basic examples.
+To create a new filesystem, implement the trait `fuser::Filesystem`. See the [documentation] for details or the [examples] directory for some basic examples.
 
-A filesystem can also be written with `async fn`: implement the trait `fuser::asynchronous::AsyncFilesystem`, and mount it through `fuser::asynchronous::AsyncAdapter`. `AsyncAdapter::on_session_threads()` handles each request on the session thread that read it. With the `tokio` feature, `AsyncAdapter::with_own_runtime()` and `with_runtime()` run the filesystem on a [tokio] runtime instead. Without the feature, fuser does not depend on tokio. `examples/async_hello.rs` is a basic example of it.
+A filesystem can also be written with `async fn`: implement the trait `fuser::asynchronous::AsyncFilesystem`, and mount it through `fuser::asynchronous::AsyncAdapter`. `AsyncAdapter::on_session_threads()` handles each request on the session thread that read it. With the `tokio` feature, `AsyncAdapter::with_own_runtime()` and `with_runtime()` run the filesystem on a [tokio] runtime instead. Without the feature, fuser does not depend on tokio. [`examples/async_hello.rs`][async_hello] is a basic example of it.
 
 ## To Do
 
-Most features of libfuse up to 3.10.3 are implemented. Feel free to contribute. See the [list of issues][issues] on GitHub and search the source files for comments containing "`TODO`" or "`FIXME`" to see what's still missing.
+On Linux, fuser speaks FUSE protocol 7.47, and implements all of it apart from FUSE over io_uring, passthrough with backing files registered by `FUSE_DEV_IOC_BACKING_CREATE`, and what only virtiofs uses, such as DAX and submounts. See the [list of issues][issues] on GitHub for what is still missing.
 
 ## Compatibility
 
@@ -167,11 +167,13 @@ Fork, hack, ~~submit pull request~~. Make sure to make it useful for the target 
 [Rust]: https://rust-lang.org
 [tokio]: https://tokio.rs
 [Homebrew]: https://brew.sh
-[Changelog]: https://keepachangelog.com/en/1.0.0/
+[Changelog]: CHANGELOG.md
 
 [FUSE-Rust]: https://github.com/cberner/fuser
 [issues]: https://github.com/cberner/fuser/issues
 [Documentation]: https://docs.rs/fuser
+[examples]: https://github.com/cberner/fuser/tree/master/examples
+[async_hello]: https://github.com/cberner/fuser/blob/master/examples/async_hello.rs
 
 [FUSE for Linux]: https://github.com/libfuse/libfuse/
 [FUSE for macOS]: https://macfuse.github.io
