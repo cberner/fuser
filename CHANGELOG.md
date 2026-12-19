@@ -2,21 +2,25 @@
 
 ## Unreleased
 
+## Typed arguments
+
+This release replaces the integer arguments of `Filesystem` with the types of `AsyncFilesystem`
+
 Breaking changes:
-* `Filesystem::setattr()` takes the attributes to change as one `SetAttr`. Its mode no longer
-  holds the file type bits
-* `mknod()`, `mkdir()`, `create()` and `tmpfile()` take `mode` and `umask` as `Mode`, which holds
-  the permission bits only. `mknod()` gets the file type as a new `kind` argument
-* `create()` and `tmpfile()` take `OpenFlags`, `setxattr()` takes `XattrFlags` and `fallocate()`
-  takes `FallocateFlags`
-* `getlk()`, `setlk()`, `flock()` and `ReplyLock::locked()` take a `LockType` instead of `typ`
-* `poll()` takes an `Option<PollNotifier>` instead of a `PollNotifier` and `PollFlags`. It is set
-  when the kernel asks to be notified
+* `Filesystem::setattr()` takes a `SetAttr` instead of one argument per attribute. `SetAttr::mode`
+  is a `Mode`, without the file type bits
+* `mknod()`, `mkdir()`, `create()` and `tmpfile()` take `mode` and `umask` as a `Mode`, which
+  holds only the permission bits. `mknod()` takes the file type as a new `kind` argument
+* `create()` and `tmpfile()` take `OpenFlags`, `setxattr()` takes `XattrFlags`, and `fallocate()`
+  takes `FallocateFlags`, instead of an `i32`
+* `getlk()`, `setlk()`, `flock()` and `ReplyLock::locked()` take a `LockType` instead of an `i32`
+* `poll()` takes an `Option<PollNotifier>` instead of a `PollNotifier` and `PollFlags`. It is
+  `Some` when the kernel asks to be notified
 * `lseek()` takes a `u64` offset and a `Whence`, and `ReplyLseek::offset()` takes a `u64`
 * Remove the `flags` argument of `statx()` and the `pid` argument of `getlk()`, which were
   always 0
-* Requests with an unknown lock type, file type or `lseek()` whence fail with `EINVAL` without
-  reaching the filesystem
+* Requests with an unknown lock type, file type or `lseek()` whence fail with `EINVAL`, and an
+  `lseek()` to a negative offset with `ENXIO`, without reaching the filesystem
 
 Minor changes:
 * Remove the `num_enum`, `ref-cast`, `memchr` and `page_size` dependencies
