@@ -29,7 +29,10 @@ mount | grep fuser
 
 set +e
 cd ${DIR}
-# TODO: fix the skipped tests
+# So that the status is prove's, not that of the find at the head of the pipeline
+set -o pipefail
+# TODO: fix the skipped tests. chmod/00, chmod/11, chown/00 and rename/15 stop partway
+# through their plan; the other four run to the end with failures
 find /tmp/pjdfstest/tests -name '*.t' \
 | grep -v 'utimensat/08.t' \
 | grep -v 'utimensat/03.t' \
@@ -40,7 +43,7 @@ find /tmp/pjdfstest/tests -name '*.t' \
 | grep -v 'chmod/00.t' \
 | grep -v 'rename/15.t' \
 | xargs prove -f  | tee /tmp/pjdfs.log
-export PJDFS_EXIT_STATUS=${PIPESTATUS[0]}
+export PJDFS_EXIT_STATUS=$?
 echo "Total failed:"
 cat /tmp/pjdfs.log | egrep -o 'Failed: [0-9]+' | egrep -o '[0-9]+' | paste -s -d+ - | bc
 
