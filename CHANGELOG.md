@@ -56,6 +56,8 @@ Bug fixes:
   does the `syncfs()` of `sync(2)`
 * Linux: fix `MountOption::Subtype` being left out of the filesystem type of a mount made by root,
   which was `fuse` instead of `fuse.<subtype>`, as it is for mounts made through fusermount
+* Fix every mount with `MountOption::AutoUnmount` leaving a zombie `fusermount` process behind
+  once unmounted, until the process exited
 
 ## 0.21.0 - 2026-12-18
 

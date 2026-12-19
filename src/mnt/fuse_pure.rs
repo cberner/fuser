@@ -11,7 +11,6 @@ use std::io::Error;
 use std::io::ErrorKind;
 use std::io::IoSliceMut;
 use std::io::Read;
-use std::mem;
 use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
@@ -21,11 +20,13 @@ use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use log::debug;
+use log::warn;
 use nix::fcntl::FcntlArg;
 use nix::fcntl::FdFlag;
 use nix::fcntl::OFlag;
@@ -54,7 +55,32 @@ const MOUNT_FUSEFS_BIN: &str = "mount_fusefs";
 #[derive(Debug)]
 pub(crate) struct MountImpl {
     mountpoint: CString,
-    auto_unmount_socket: Option<UnixStream>,
+    auto_unmount: Option<AutoUnmountWatcher>,
+}
+
+/// The fusermount process that `auto_unmount` leaves running: it unmounts, if this process has
+/// not, once the socket closes, and then exits
+#[derive(Debug)]
+struct AutoUnmountWatcher {
+    socket: Option<UnixStream>,
+    process: Option<Child>,
+}
+
+impl Drop for AutoUnmountWatcher {
+    fn drop(&mut self) {
+        drop(self.socket.take());
+        // Until it is waited for, the exited helper stays a zombie for the rest of this
+        // process's life. It may take a while to exit, as it opens the mountpoint if that is
+        // still mounted, so it is waited for on a thread of its own
+        if let Some(mut process) = self.process.take() {
+            let reaper = std::thread::Builder::new()
+                .name("fuser-fusermount".to_string())
+                .spawn(move || process.wait());
+            if let Err(err) = reaper {
+                warn!("Leaving fusermount unreaped: {err}");
+            }
+        }
+    }
 }
 impl MountImpl {
     pub(crate) fn new(
@@ -65,13 +91,13 @@ impl MountImpl {
         let mountpoint = mountpoint
             .canonicalize()
             .map_err(|err| crate::mnt::context(format_args!("{}", mountpoint.display()), err))?;
-        let (file, sock) = fuse_mount_pure(mountpoint.as_os_str(), options, acl)?;
+        let (file, auto_unmount) = fuse_mount_pure(mountpoint.as_os_str(), options, acl)?;
         let file = Arc::new(file);
         Ok((
             file,
             MountImpl {
                 mountpoint: CString::new(mountpoint.as_os_str().as_bytes())?,
-                auto_unmount_socket: sock,
+                auto_unmount,
             },
         ))
     }
@@ -82,8 +108,15 @@ impl MountImpl {
         // process's life. Unmount here, as libfuse does, and close the socket afterwards
         // so the watcher exits without a mount left to clean up (issue #407)
         let result = self.umount_now();
-        drop(mem::take(&mut self.auto_unmount_socket));
+        drop(self.auto_unmount.take());
         result
+    }
+
+    /// The auto_unmount helper's process id, while it runs
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn auto_unmount_pid(&self) -> Option<u32> {
+        let watcher = self.auto_unmount.as_ref()?;
+        watcher.process.as_ref().map(Child::id)
     }
 
     fn umount_now(&self) -> io::Result<()> {
@@ -105,7 +138,7 @@ fn fuse_mount_pure(
     mountpoint: &OsStr,
     options: &[MountOption],
     acl: SessionACL,
-) -> Result<(DevFuse, Option<UnixStream>), io::Error> {
+) -> Result<(DevFuse, Option<AutoUnmountWatcher>), io::Error> {
     if options.contains(&MountOption::AutoUnmount) {
         // Auto unmount is only supported via fusermount. A plain mount may not need a helper at
         // all, so say which option required one
@@ -256,7 +289,7 @@ fn fuse_mount_fusermount(
     mountpoint: &OsStr,
     options: &[MountOption],
     acl: SessionACL,
-) -> Result<(DevFuse, Option<UnixStream>), Error> {
+) -> Result<(DevFuse, Option<AutoUnmountWatcher>), Error> {
     let fusermount_bin = detect_fusermount_bin()?;
 
     if fusermount_bin.ends_with(MOUNT_FUSEFS_BIN) {
@@ -282,7 +315,7 @@ fn fuse_mount_fusermount(
         clear_cloexec_in_pre_exec(&mut builder, child_socket.as_fd());
     }
 
-    let fusermount_child = builder
+    let mut fusermount_child = builder
         .spawn()
         .map_err(|err| crate::mnt::context(format_args!("spawning {fusermount_bin}"), err))?;
 
@@ -302,17 +335,16 @@ fn fuse_mount_fusermount(
             };
         }
     };
-    let mut receive_socket = Some(receive_socket);
-
-    if !options.contains(&MountOption::AutoUnmount) {
+    let auto_unmount = if !options.contains(&MountOption::AutoUnmount) {
         // Only close the socket, if auto unmount is not set.
         // fusermount will keep running until the socket is closed, if auto unmount is set
-        drop(mem::take(&mut receive_socket));
+        drop(receive_socket);
         let output = fusermount_child.wait_with_output()?;
         debug!("fusermount: {}", String::from_utf8_lossy(&output.stdout));
         debug!("fusermount: {}", String::from_utf8_lossy(&output.stderr));
+        None
     } else {
-        if let Some(mut stdout) = fusermount_child.stdout {
+        if let Some(mut stdout) = fusermount_child.stdout.take() {
             // TODO: do not ignore error.
             if let Ok(flags) = fcntl(&stdout, FcntlArg::F_GETFL) {
                 let new_flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
@@ -323,7 +355,7 @@ fn fuse_mount_fusermount(
                 debug!("fusermount: {}", String::from_utf8_lossy(&buf[..len]));
             }
         }
-        if let Some(mut stderr) = fusermount_child.stderr {
+        if let Some(mut stderr) = fusermount_child.stderr.take() {
             // TODO: do not ignore error.
             if let Ok(flags) = fcntl(&stderr, FcntlArg::F_GETFL) {
                 let new_flags = OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK;
@@ -334,12 +366,16 @@ fn fuse_mount_fusermount(
                 debug!("fusermount: {}", String::from_utf8_lossy(&buf[..len]));
             }
         }
-    }
+        Some(AutoUnmountWatcher {
+            socket: Some(receive_socket),
+            process: Some(fusermount_child),
+        })
+    };
 
     // TODO: do not ignore error.
     let _ = fcntl(&file, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
 
-    Ok((file, receive_socket))
+    Ok((file, auto_unmount))
 }
 
 fn fuse_mount_mount_fusefs(
@@ -347,7 +383,7 @@ fn fuse_mount_mount_fusefs(
     mountpoint: &OsStr,
     options: &[MountOption],
     acl: SessionACL,
-) -> Result<(DevFuse, Option<UnixStream>), Error> {
+) -> Result<(DevFuse, Option<AutoUnmountWatcher>), Error> {
     let fuse_device = DevFuse::open()?;
 
     let fuse_fd = fuse_device.as_raw_fd();
