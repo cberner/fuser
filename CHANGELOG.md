@@ -46,6 +46,12 @@ New features:
   of one large direct read or write are sent together. With the second, a filesystem that
   negotiates `FUSE_POSIX_ACL` is told of `kill_sgid` without asking for anything more
 
+Bug fixes:
+* Fix `close()` failing with `EACCES`, and `flush()` not being called, when a process of another
+  user closes a file that it inherited from the session's owner. Under `SessionACL::Owner` and
+  `RootAndOwner`, every request on an open handle now reaches the filesystem whoever sends it, as
+  does the `syncfs()` of `sync(2)`
+
 ## 0.21.0 - 2026-12-18
 
 ## Async API
