@@ -9,7 +9,6 @@
 
 mod common;
 
-use std::convert::TryInto;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;

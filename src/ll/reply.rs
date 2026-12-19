@@ -265,7 +265,7 @@ pub(crate) struct ResponseIoctl<'a> {
 }
 
 impl<'a> ResponseIoctl<'a> {
-    // TODO: Are you allowed to send data while result != 0?
+    // The kernel copies the data out whatever `result` is, and returns `result` from ioctl(2)
     pub(crate) fn new_ioctl(result: i32, iovs: &'a [IoSlice<'a>]) -> Self {
         let out = abi::fuse_ioctl_out {
             result,
@@ -435,7 +435,6 @@ pub(crate) fn fuse_statx_from_attr(attr: &crate::StatxAttr) -> abi::fuse_statx {
     }
 }
 
-// TODO: Add methods for creating this without making a `FileAttr` first.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Attr {
     pub(crate) attr: abi::fuse_attr,

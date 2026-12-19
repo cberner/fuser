@@ -1,7 +1,6 @@
 //! FUSE flag types.
 
 pub(crate) mod copy_file_range_flags;
-pub(crate) mod cuse_init_flags;
 pub(crate) mod fattr_flags;
 pub(crate) mod fopen_flags;
 pub(crate) mod fsync_flags;

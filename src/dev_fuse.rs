@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
@@ -89,11 +88,12 @@ impl DevFuse {
         Ok(device)
     }
 
+    #[cfg(fuser_mount_impl = "pure-rust")]
     pub(crate) const PATH: &'static str = "/dev/fuse";
 
-    #[allow(dead_code)] // Not used with every feature.
+    #[cfg(fuser_mount_impl = "pure-rust")]
     pub(crate) fn open() -> io::Result<Self> {
-        OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(Self::PATH)
@@ -107,11 +107,14 @@ impl DevFuse {
 const MISSING_HINT: &str = ", try 'modprobe fuse'";
 #[cfg(target_os = "freebsd")]
 const MISSING_HINT: &str = ", try 'kldload fusefs'";
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(all(
+    fuser_mount_impl = "pure-rust",
+    not(any(target_os = "linux", target_os = "freebsd"))
+))]
 const MISSING_HINT: &str = "";
 
 /// Name the device, so that "No such file or directory" says which file
-#[allow(dead_code)] // Not used with every feature.
+#[cfg(fuser_mount_impl = "pure-rust")]
 fn open_error(err: io::Error) -> io::Error {
     let message = if err.kind() == io::ErrorKind::NotFound {
         format!("{} not found{MISSING_HINT}", DevFuse::PATH)
@@ -121,7 +124,7 @@ fn open_error(err: io::Error) -> io::Error {
     crate::mnt::with_message(err, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, fuser_mount_impl = "pure-rust"))]
 mod test {
     use super::*;
 
@@ -132,8 +135,8 @@ mod test {
         let err = open_error(io::ErrorKind::NotFound.into());
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains(DevFuse::PATH), "{err}");
-        // The BSDs load a differently named module, and macOS none at all, so advice
-        // for one target must not reach another
+        // The BSDs load a differently named module, so advice for one target must not
+        // reach another
         #[cfg(target_os = "linux")]
         assert!(err.to_string().contains("modprobe fuse"), "{err}");
         #[cfg(not(target_os = "linux"))]

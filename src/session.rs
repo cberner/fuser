@@ -137,7 +137,7 @@ impl SessionACL {
     /// Returns the mount option string for the kernel, fusermount and MFMount().
     /// Both `All` and `RootAndOwner` map to `allow_other` - the kernel only
     /// understands `allow_other`, and fuser enforces the root-only restriction internally.
-    #[allow(dead_code)]
+    #[cfg(any(fuser_mount_impl = "pure-rust", fuser_mount_impl = "fskit"))]
     pub(crate) fn to_mount_option(self) -> Option<&'static str> {
         match self {
             SessionACL::All | SessionACL::RootAndOwner => Some("allow_other"),

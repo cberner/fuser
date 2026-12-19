@@ -2,11 +2,8 @@
 //!
 //! A request represents information about a filesystem operation the kernel driver wants us to
 //! perform.
-//!
-//! TODO: This module is meant to go away soon in favor of `ll::Request`.
 
 use std::cell::RefCell;
-use std::convert::TryFrom;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -504,7 +501,7 @@ impl<'a> RequestWithSender<'a> {
                     self.request_header(),
                     self.request.nodeid(),
                     x.name(),
-                    x.size_u32(),
+                    x.size(),
                     self.reply(),
                 );
             }
@@ -629,7 +626,7 @@ impl<'a> RequestWithSender<'a> {
                 );
             }
             ll::Operation::NotifyReply(_) => {
-                // TODO: handle FUSE_NOTIFY_REPLY
+                // Answers FUSE_NOTIFY_RETRIEVE, which fuser never sends
                 return Err(Errno::ENOSYS);
             }
             ll::Operation::BatchForget(x) => {
@@ -732,11 +729,6 @@ impl<'a> RequestWithSender<'a> {
             #[cfg(target_os = "macos")]
             ll::Operation::SetVolName(x) => {
                 filesystem.setvolname(self.request_header(), x.name(), self.reply());
-            }
-
-            ll::Operation::CuseInit(_) => {
-                // TODO: handle CUSE_INIT
-                return Err(Errno::ENOSYS);
             }
         }
         Ok(None)

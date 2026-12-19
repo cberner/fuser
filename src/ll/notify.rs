@@ -1,9 +1,6 @@
-use std::convert::TryInto;
-#[allow(unused)]
 use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::num::TryFromIntError;
-#[allow(unused)]
 use std::os::unix::ffi::OsStrExt;
 
 use smallvec::SmallVec;
@@ -24,12 +21,10 @@ pub(crate) enum Notification<'a> {
     Bare(NotificationBuf),
 
     /// For notifications that include a buffer of arbitrary data
-    #[allow(dead_code)]
     WithData(NotificationBuf, &'a [u8]),
 
     /// For notifications that include a NUL-terminated name
     /// (directory entry)
-    #[allow(unused)]
     WithName(NotificationBuf, &'a [u8]),
 }
 
@@ -150,12 +145,10 @@ impl<'a> Notification<'a> {
         Self::Bare(data.as_bytes().into())
     }
 
-    #[allow(unused)]
     fn from_struct_with_name<T: IntoBytes + Immutable + ?Sized>(buf: &T, name: &'a [u8]) -> Self {
         Self::WithName(buf.as_bytes().into(), name)
     }
 
-    #[allow(dead_code)]
     fn from_struct_with_data<T: IntoBytes + Immutable + ?Sized>(buf: &T, data: &'a [u8]) -> Self {
         Self::WithData(buf.as_bytes().into(), data)
     }

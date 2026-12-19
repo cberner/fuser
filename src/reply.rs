@@ -410,7 +410,7 @@ impl ReplyOpen {
     /// you can pass it as the 3rd parameter of [`ReplyOpen::opened_passthrough()`]. This is done in
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
-        // TODO: assert passthrough capability is enabled.
+        // The kernel refuses it unless passthrough was negotiated
         self.channel().open_backing(fd.as_fd())
     }
 
@@ -427,7 +427,6 @@ impl ReplyOpen {
     /// The given ID must be open and belong to this FUSE session, and may not be closed while the
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        // TODO: assert passthrough capability is enabled.
         unsafe { self.channel().wrap_backing(id) }
     }
 
@@ -442,7 +441,6 @@ impl ReplyOpen {
     /// example to fill the page cache for `readahead(2)`. Keep enough to answer those, such as
     /// the backing file itself, while the handle is open.
     pub fn opened_passthrough(self, fh: ll::FileHandle, flags: FopenFlags, backing_id: &BackingId) {
-        // TODO: assert passthrough capability is enabled.
         let flags = flags | FopenFlags::FOPEN_PASSTHROUGH;
         self.opened_raw(fh, flags, backing_id.backing_id);
     }
@@ -671,7 +669,6 @@ impl ReplyCreate {
     /// The given ID must be open and belong to this FUSE session, and may not be closed while the
     /// returned `BackingId` instance is still live.
     pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
-        // TODO: assert passthrough capability is enabled.
         unsafe { self.channel().wrap_backing(id) }
     }
 
