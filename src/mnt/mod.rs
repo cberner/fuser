@@ -287,6 +287,13 @@ impl Mount {
         true
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    fn auto_unmount_pid(&self) -> Option<u32> {
+        match self.mount_impl.as_ref()? {
+            MountImpl::Pure(mount) => mount.auto_unmount_pid(),
+        }
+    }
+
     /// Unmounts, and gives up the mount whether or not that unmounted it
     pub(crate) fn umount(mut self, how: Unmount) -> io::Result<()> {
         match self.mount_impl.take() {
@@ -710,6 +717,36 @@ mod test {
             "auto_unmount must not defer the unmount to process exit. Our mountpoint: \
              {mountpoint:?}\nfuse mounts:\n{mnt}"
         );
+        ManuallyDrop::into_inner(tmp);
+    }
+
+    /// The auto_unmount helper exits once the mount is given up, and must then be waited for,
+    /// or it stays a zombie for the rest of the process's life
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mount_unmount_auto_unmount_reaps_helper() {
+        use std::mem::ManuallyDrop;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let options = [MountOption::AutoUnmount];
+        let (file, mount) = Mount::new(tmp.path(), &options, SessionACL::default()).unwrap();
+        assert!(is_mounted(&file));
+        let pid = mount
+            .auto_unmount_pid()
+            .expect("auto_unmount runs fusermount");
+
+        mount.umount(Unmount::Final).expect("unmount must succeed");
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Ok(state) = std::fs::read_to_string(&stat) {
+            assert!(
+                Instant::now() < deadline,
+                "fusermount was left unreaped: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         ManuallyDrop::into_inner(tmp);
     }
 
