@@ -31,7 +31,7 @@ pub(crate) async fn run_bsd_mount_tests() -> anyhow::Result<()> {
         .context("Failed to read hello.txt")?;
 
     if content == "Hello World!\n" {
-        green!("OK without libfuse");
+        green!("OK");
     } else {
         bail!(
             "hello.txt content mismatch: expected 'Hello World!', got '{}'",

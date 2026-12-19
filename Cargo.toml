@@ -49,17 +49,11 @@ nix = { version = "0.32.0", features = ["poll", "fs", "ioctl"] }
 # The locks of the examples and of the tests of the async API, which need no runtime
 tokio = { version = "1.54.1", features = ["sync"] }
 
-[build-dependencies]
-pkg-config = "0.3.34"
-
 [features]
 default = []
 # Experimental, macOS only: mount through macOS's own NFS client instead of macFUSE, by serving
 # NFSv4.1 on a Unix-domain socket from within the process. Elsewhere it does nothing
 experimental-macos-nfs = []
-libfuse = []
-libfuse2 = ["libfuse"]
-libfuse3 = ["libfuse"]
 serializable = ["serde"]
 # Adds `AsyncAdapter::with_own_runtime()` and `with_runtime()`, which run the methods of an
 # `AsyncFilesystem` as tasks of a tokio runtime

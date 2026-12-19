@@ -13,7 +13,7 @@ use std::os::fd::BorrowedFd;
 pub(crate) struct DevFuse {
     /// For a connection without an fd, a placeholder that is not connected to it
     file: File,
-    #[cfg(fuser_macfuse_fskit)]
+    #[cfg(fuser_mount_impl = "fskit")]
     pub(crate) mf_channel: Option<crate::mnt::mfmount::MfChannel>,
     #[cfg(any(fuser_mount_impl = "nfs", test))]
     pub(crate) transport: Option<std::sync::Arc<crate::mnt::nfs::transport::Transport>>,
@@ -46,7 +46,7 @@ impl DevFuse {
     /// fails rather than wait for replies that never come. The kernel's stays as it is: it
     /// is closed with its last holder
     pub(crate) fn readers_gone(&self) {
-        #[cfg(fuser_macfuse_fskit)]
+        #[cfg(fuser_mount_impl = "fskit")]
         if let Some(channel) = &self.mf_channel {
             channel.close();
         }
@@ -59,7 +59,7 @@ impl DevFuse {
     pub(crate) fn new(file: File) -> Self {
         Self {
             file,
-            #[cfg(fuser_macfuse_fskit)]
+            #[cfg(fuser_mount_impl = "fskit")]
             mf_channel: None,
             #[cfg(any(fuser_mount_impl = "nfs", test))]
             transport: None,
@@ -82,7 +82,7 @@ impl DevFuse {
     }
 
     /// A connection over macFUSE's FSKit backend
-    #[cfg(fuser_macfuse_fskit)]
+    #[cfg(fuser_mount_impl = "fskit")]
     pub(crate) fn from_mf_channel(channel: crate::mnt::mfmount::MfChannel) -> io::Result<Self> {
         let mut device = Self::new(File::open("/dev/null")?);
         device.mf_channel = Some(channel);

@@ -15,7 +15,6 @@ use crate::features::features_to_flags;
 use crate::fuse_conf::fuse_conf_remove_user_allow_other;
 use crate::fuse_conf::fuse_conf_write_user_allow_other;
 use crate::fusermount::Fusermount;
-use crate::libfuse::Libfuse;
 use crate::mount_util::assert_all_threads_handle_requests;
 use crate::mount_util::assert_no_fuse_mount;
 use crate::mount_util::wait_for_fuse_mount;
@@ -25,43 +24,27 @@ use crate::users::assert_can_read_as_user;
 use crate::users::assert_cannot_read_as_user;
 use crate::users::run_as_user_status;
 
-pub(crate) async fn run_mount_tests(libfuse: Libfuse) -> anyhow::Result<()> {
-    run_mount_tests_inner(libfuse)
+/// Runs the mount tests with `fusermount` as the mount helper, which is the one that the
+/// image they run in has.
+pub(crate) async fn run_mount_tests(fusermount: Fusermount) -> anyhow::Result<()> {
+    run_mount_tests_inner(fusermount)
         .await
-        .with_context(|| format!("Tests with {libfuse} failed"))
+        .with_context(|| format!("Tests with {fusermount} failed"))
 }
 
-async fn run_mount_tests_inner(libfuse: Libfuse) -> anyhow::Result<()> {
+async fn run_mount_tests_inner(fusermount: Fusermount) -> anyhow::Result<()> {
     fuse_conf_write_user_allow_other().await?;
 
-    // Tests without libfuse feature (pure Rust implementation)
+    // Mounted by root with mount(2), which must not need the helper
     run_test(&[], Unmount::Manual, Fusermount::False, 1, false).await?;
-    run_test(&[], Unmount::Auto, libfuse.fusermount(), 1, false).await?;
-    test_no_user_allow_other(&[], &libfuse).await?;
-
-    // Tests with libfuse
-    run_test(
-        &[libfuse.feature()],
-        Unmount::Manual,
-        Fusermount::False,
-        1,
-        false,
-    )
-    .await?;
-    run_test(
-        &[libfuse.feature()],
-        Unmount::Auto,
-        libfuse.fusermount(),
-        1,
-        false,
-    )
-    .await?;
+    run_test(&[], Unmount::Auto, fusermount, 1, false).await?;
+    test_no_user_allow_other(&[], fusermount).await?;
 
     // Multi-threaded tests
-    run_test(&[], Unmount::Auto, libfuse.fusermount(), 2, false).await?;
-    run_test(&[], Unmount::Auto, libfuse.fusermount(), 2, true).await?;
+    run_test(&[], Unmount::Auto, fusermount, 2, false).await?;
+    run_test(&[], Unmount::Auto, fusermount, 2, true).await?;
 
-    if let Libfuse::Libfuse3 = libfuse {
+    if fusermount == Fusermount::Fusermount3 {
         run_allow_root_test()
             .await
             .context("allow_root tests failed")?;
@@ -69,7 +52,7 @@ async fn run_mount_tests_inner(libfuse: Libfuse) -> anyhow::Result<()> {
 
     green!("All mount tests passed!");
 
-    run_async_tests(libfuse)
+    run_async_tests(fusermount)
         .await
         .context("mount tests of the async API failed")?;
 
@@ -174,16 +157,16 @@ async fn run_test_inner(
     Ok(())
 }
 
-async fn test_no_user_allow_other(features: &[Feature], libfuse: &Libfuse) -> anyhow::Result<()> {
-    let description = if features.is_empty() {
-        format!("without libfuse, with {}", libfuse.fusermount())
-    } else {
-        features
-            .iter()
-            .map(|f| format!("with {}", f))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+async fn test_no_user_allow_other(
+    features: &[Feature],
+    fusermount: Fusermount,
+) -> anyhow::Result<()> {
+    let description = format!(
+        "{}, with {fusermount}",
+        features_to_flags(features)
+            .as_deref()
+            .unwrap_or("default features")
+    );
     eprintln!(
         "\n=== Running test_no_user_allow_other: {} ===",
         description
@@ -230,7 +213,7 @@ async fn run_allow_root_test() -> anyhow::Result<()> {
     let mount_dir = CanonicalTempDir::for_user("fusertest1").await?;
     eprintln!("Mount dir: {}", mount_dir.path().display());
 
-    let hello_exe = cargo_build_example("hello", &[Feature::Libfuse3]).await?;
+    let hello_exe = cargo_build_example("hello", &[]).await?;
 
     // Run the hello example as fusertest1 with --allow-root
     let run_command = format!(

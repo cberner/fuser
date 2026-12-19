@@ -154,12 +154,11 @@ pub(crate) fn check_option_conflicts(options: &Config) -> Result<(), io::Error> 
     }
 }
 
-/// Option values reach the kernel, libfuse, or a fusermount helper inside a comma
+/// Option values reach the kernel, a fusermount helper or MFMount() inside a comma
 /// separated list, so an unescaped comma in a value is read as the start of the next
-/// option. libfuse and fusermount decode backslash escapes, but of the values fuser sends
-/// them only `fsname` is re-escaped by libfuse when it forwards options to fusermount, so
-/// every other value must be free of both characters. NUL terminates the list and can
-/// never be represented.
+/// option. fusermount decodes backslash escapes in `fsname` and `subtype`, and fuser
+/// escapes `fsname` alone, so every other value must be free of both characters. NUL
+/// terminates the list and can never be represented.
 pub(crate) fn check_option_values(options: &[MountOption]) -> Result<(), io::Error> {
     for option in options {
         match option {
@@ -217,7 +216,7 @@ fn conflicts_with(option: &MountOption) -> Vec<MountOption> {
     }
 }
 
-// Format option to be passed to libfuse or kernel
+// Format option to be passed to the kernel
 #[allow(dead_code)]
 pub(crate) fn option_to_string(option: &MountOption) -> String {
     match option {
@@ -242,9 +241,9 @@ pub(crate) fn option_to_string(option: &MountOption) -> String {
     }
 }
 
-// Format option to be passed to libfuse or a fusermount helper, both of which split the
-// option list on commas and decode backslash escapes, unlike the kernel, which takes
-// option values verbatim
+// Format option to be passed to a fusermount helper or MFMount(), which split the option
+// list on commas and decode backslash escapes, unlike the kernel, which takes option
+// values verbatim
 #[allow(dead_code)]
 pub(crate) fn option_to_escaped_string(option: &MountOption) -> String {
     match option {
@@ -401,7 +400,7 @@ mod test {
     }
 
     /// A comma in an option value must not be read as the start of another option by
-    /// libfuse or fusermount
+    /// fusermount
     #[test]
     fn option_escaping() {
         use crate::mnt::mount_options::MountOption::*;
@@ -414,8 +413,7 @@ mod test {
             option_to_escaped_string(&FSName("back\\slash".to_owned())),
             "fsname=back\\\\slash"
         );
-        // A backslash escape must survive libfuse's octal decoding: "\\123" decodes to
-        // a literal backslash followed by "123", not to the byte 0o123
+        // A backslash is escaped whatever follows it, so that it never starts an escape
         assert_eq!(
             option_to_escaped_string(&FSName("\\123".to_owned())),
             "fsname=\\\\123"

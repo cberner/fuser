@@ -1,9 +1,7 @@
 //! FUSE userspace library implementation
 //!
 //! This is an improved rewrite of the FUSE userspace library (lowlevel interface) to fully take
-//! advantage of Rust's architecture. libfuse is used at most to mount and unmount, which
-//! connects to the kernel driver: optionally on Linux and the BSDs, with the `libfuse` feature,
-//! and not at all on macOS.
+//! advantage of Rust's architecture. libfuse is not used, to mount and unmount either.
 //!
 //! A filesystem implements [`Filesystem`]. To write its methods as `async fn`, it implements
 //! [`asynchronous::AsyncFilesystem`] instead: see the [`asynchronous`] module.

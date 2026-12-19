@@ -45,7 +45,7 @@ impl Channel {
     /// Receives data up to the capacity of the given buffer (can block).
     fn receive(&self, buffer: &mut [u8]) -> nix::Result<usize> {
         let device = self.device_ref();
-        #[cfg(fuser_macfuse_fskit)]
+        #[cfg(fuser_mount_impl = "fskit")]
         if let Some(channel) = &device.mf_channel {
             return channel.receive(buffer);
         }
@@ -114,7 +114,7 @@ pub(crate) struct ChannelSender(Arc<DevFuse>);
 
 impl ChannelSender {
     pub(crate) fn send(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<()> {
-        #[cfg(fuser_macfuse_fskit)]
+        #[cfg(fuser_mount_impl = "fskit")]
         if let Some(channel) = &self.0.mf_channel {
             channel.send(bufs)?;
             return Ok(());

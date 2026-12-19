@@ -569,7 +569,13 @@ pub(crate) fn fskit_options(
         _ => true,
     };
     let options: Vec<MountOption> = options.iter().filter(passed_on).cloned().collect();
-    let mut args = crate::mnt::fuse_args_options(&options, acl);
+    let mut args: Vec<String> = options
+        .iter()
+        .map(crate::mnt::mount_options::option_to_escaped_string)
+        .collect();
+    if let Some(acl) = acl.to_mount_option() {
+        args.push(acl.to_owned());
+    }
     if let Some(other) = args
         .iter()
         .find(|arg| arg.starts_with("backend=") && *arg != FSKIT_BACKEND_OPTION)
