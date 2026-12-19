@@ -609,6 +609,30 @@ mod test {
         ManuallyDrop::into_inner(tmp);
     }
 
+    /// The subtype is part of the filesystem type, as `fuse.<subtype>`, whether the mount is
+    /// made with mount(2), as here when run by root, or through fusermount. The first left it
+    /// out
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mount_unmount_subtype() {
+        use std::mem::ManuallyDrop;
+
+        let tmp = ManuallyDrop::new(tempfile::tempdir().unwrap());
+        let options = [MountOption::Subtype("fusertest".to_owned())];
+        let (_file, mount) = Mount::new(tmp.path(), &options, SessionACL::default()).unwrap();
+
+        let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
+        let fields: Vec<&str> = mounts
+            .lines()
+            .map(|line| line.split(' ').collect::<Vec<_>>())
+            .find(|fields| fields[1] == tmp.path().to_str().unwrap())
+            .unwrap_or_else(|| panic!("{:?} not found in:\n{}", tmp.path(), mounts));
+        assert_eq!(fields[2], "fuse.fusertest");
+
+        mount.umount(Unmount::Final).unwrap();
+        ManuallyDrop::into_inner(tmp);
+    }
+
     /// A NUL in an option value must be reported as an error, rather than panicking
     #[test]
     fn mount_option_with_nul() {
