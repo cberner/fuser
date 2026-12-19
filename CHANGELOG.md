@@ -1,6 +1,10 @@
 # FUSE for Rust - Changelog
 
-## Unreleased
+## 0.22.0 - 2026-12-19
+
+## ABI features
+
+This release completes support up to FUSE ABI 7.45 (except for IO uring)
 
 Breaking changes:
 * `Filesystem::copy_file_range()` takes a `ReplyCopyFileRange` instead of a `ReplyWrite`. Reply
