@@ -50,7 +50,18 @@ bitflags! {
         ///
         /// `O_DIRECT` I/O submitted through AIO or io_uring no longer waits for the
         /// filesystem's reply, and one that takes several requests has them sent together
-        /// rather than one after another. Requested by default
+        /// rather than one after another: a session with several threads can get them at
+        /// once and out of order, and a signal does not interrupt them.
+        ///
+        /// A direct write that the filesystem answers with fewer bytes than it was given
+        /// fails with `EIO`: an `O_DIRECT` one, of which the kernel otherwise sends the rest,
+        /// and one submitted through AIO or io_uring to a file opened with
+        /// `FOPEN_DIRECT_IO`, which otherwise returns the bytes written. A `write(2)` to
+        /// such a file still does.
+        ///
+        /// Requested by default.
+        /// [`KernelConfig::remove_capabilities`](crate::KernelConfig::remove_capabilities)
+        /// takes it back
         #[cfg(not(target_os = "macos"))]
         const FUSE_ASYNC_DIO = 1 << 15;
         /// use writeback cache for buffered writes

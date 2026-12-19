@@ -120,8 +120,9 @@ mod time;
 mod whence;
 mod xattr_flags;
 
-/// What every mount asks for. A default may change how the kernel submits requests, never
-/// what a filesystem has to do with them: a capability that hands it a duty
+/// What every mount asks for, unless the filesystem takes it back with
+/// [`KernelConfig::remove_capabilities`]. A default may change how the kernel submits
+/// requests, never hand a filesystem a new duty: a capability that does
 /// (`FUSE_ATOMIC_O_TRUNC` truncating in `open()`, `FUSE_EXPORT_SUPPORT` looking up "." and
 /// "..") or that needs a method fuser cannot see is implemented (locks, readdirplus) is for
 /// the filesystem to add.
@@ -636,8 +637,9 @@ impl KernelConfig {
     /// Add a set of capabilities.
     ///
     /// On Linux fuser asks for `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, `FUSE_MAX_PAGES`,
-    /// `FUSE_ASYNC_DIO` and `FUSE_SETXATTR_EXT` itself, none of which changes what a
-    /// filesystem has to do. Every other capability is negotiated only once added here.
+    /// `FUSE_ASYNC_DIO` and `FUSE_SETXATTR_EXT` itself, which change how the kernel submits
+    /// requests, and which [`remove_capabilities()`](Self::remove_capabilities) takes back.
+    /// Every other capability is negotiated only once added here.
     ///
     /// `InitFlags::FUSE_ALLOW_IDMAP` is accepted only where it can be honored: the session
     /// must allow other users, and `default_permissions` must be in force, whether from
@@ -673,6 +675,29 @@ impl KernelConfig {
         }
         self.requested |= capabilities_to_add;
         Ok(())
+    }
+
+    /// Remove a set of capabilities: ones that fuser asks for by default (see
+    /// [`add_capabilities()`](Self::add_capabilities)), or ones added earlier. Those that
+    /// were not going to be asked for are ignored.
+    ///
+    /// A filesystem that relies on how the kernel submitted direct I/O before fuser asked for
+    /// `InitFlags::FUSE_ASYNC_DIO` removes that one: see its documentation for what it changes.
+    ///
+    /// Removing `InitFlags::FUSE_REQUEST_TIMEOUT` sets no request timeout. Removing
+    /// `InitFlags::FUSE_POSIX_ACL` removes `InitFlags::FUSE_ALLOW_IDMAP` too where that rested
+    /// on it, since the kernel refuses the connection otherwise.
+    pub fn remove_capabilities(&mut self, capabilities_to_remove: InitFlags) {
+        self.requested.remove(capabilities_to_remove);
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !self.requested.contains(InitFlags::FUSE_REQUEST_TIMEOUT) {
+                self.request_timeout = 0;
+            }
+            if !self.idmap_available(InitFlags::empty()) {
+                self.requested.remove(InitFlags::FUSE_ALLOW_IDMAP);
+            }
+        }
     }
 
     /// Set the maximum number of pending background requests. Such as readahead requests.
@@ -1059,8 +1084,11 @@ pub trait Filesystem: Send + Sync + 'static {
     /// Write should return exactly the number of bytes requested except on error. An
     /// exception to this is when the file has been opened in `direct_io` mode, in
     /// which case the return value of the write system call will reflect the return
-    /// value of this operation. fh will contain the value set by the open method, or
-    /// will be undefined if the open method didn't set any value.
+    /// value of this operation. With `InitFlags::FUSE_ASYNC_DIO` negotiated, as it is by
+    /// default, a write to such a file submitted through AIO or io_uring, and any write to a
+    /// file opened with `O_DIRECT`, fails with `EIO` instead when this returns fewer bytes.
+    /// fh will contain the value set by the open method, or will be undefined if the open
+    /// method didn't set any value.
     ///
     /// `write_flags`: will contain `FUSE_WRITE_CACHE`, if this write is from the page cache. If set,
     /// the pid, uid, gid, and fh may not match the value that would have been sent if write cachin
@@ -1678,12 +1706,10 @@ mod tests {
         assert!(!config.requested.contains(InitFlags::FUSE_REQUEST_TIMEOUT));
     }
 
-    /// The INIT reply carries the timeout, and the capability that tells the kernel to read it.
-    /// Not on macOS, where fuser speaks protocol 7.19, whose `fuse_init_out` has neither
-    /// `flags2` nor `request_timeout`
-    #[test]
+    /// The reply to an INIT request of a kernel that offers `offered`, header included, with
+    /// the configuration that `config` makes of the capabilities
     #[cfg(not(target_os = "macos"))]
-    fn init_reply_carries_request_timeout() {
+    fn init_reply(offered: InitFlags, config: impl FnOnce(InitFlags) -> KernelConfig) -> Vec<u8> {
         use crate::ll::reply::Response;
 
         #[repr(C, align(8))]
@@ -1693,20 +1719,31 @@ mod tests {
         request.0[4..8].copy_from_slice(&26u32.to_ne_bytes()); // FUSE_INIT
         request.0[40..44].copy_from_slice(&7u32.to_ne_bytes()); // major
         request.0[44..48].copy_from_slice(&44u32.to_ne_bytes()); // minor
-        let offered = InitFlags::FUSE_INIT_EXT | InitFlags::FUSE_REQUEST_TIMEOUT;
         request.0[52..56].copy_from_slice(&offered.pair().0.to_ne_bytes());
         request.0[56..60].copy_from_slice(&offered.pair().1.to_ne_bytes());
         let request = ll::AnyRequest::try_from(&request.0[..]).unwrap();
         let ll::Operation::Init(init) = request.operation().unwrap() else {
             panic!("not an INIT request");
         };
+        init.reply(&config(init.capabilities()))
+            .with_iovec(ll::RequestId(0), |iov| {
+                iov.iter()
+                    .flat_map(|x| x.iter().copied())
+                    .collect::<Vec<u8>>()
+            })
+    }
 
-        let mut config = request_timeout_config(init.capabilities());
-        config.set_request_timeout(Duration::from_secs(30)).unwrap();
-        let reply = init.reply(&config).with_iovec(ll::RequestId(0), |iov| {
-            iov.iter()
-                .flat_map(|x| x.iter().copied())
-                .collect::<Vec<u8>>()
+    /// The INIT reply carries the timeout, and the capability that tells the kernel to read it.
+    /// Not on macOS, where fuser speaks protocol 7.19, whose `fuse_init_out` has neither
+    /// `flags2` nor `request_timeout`
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn init_reply_carries_request_timeout() {
+        let offered = InitFlags::FUSE_INIT_EXT | InitFlags::FUSE_REQUEST_TIMEOUT;
+        let reply = init_reply(offered, |capabilities| {
+            let mut config = request_timeout_config(capabilities);
+            config.set_request_timeout(Duration::from_secs(30)).unwrap();
+            config
         });
         // The 16-byte fuse_out_header comes first; flags2 is at 32 and request_timeout at 40
         // of fuse_init_out
@@ -2279,6 +2316,101 @@ mod tests {
             config.add_capabilities(InitFlags::FUSE_ALLOW_IDMAP),
             Err(InitFlags::FUSE_ALLOW_IDMAP)
         );
+    }
+
+    #[test]
+    fn remove_capabilities_takes_back_defaults_and_additions() {
+        let mut config = KernelConfig::new(
+            InitFlags::all(),
+            65536,
+            Version(7, 43),
+            true,
+            SessionACL::All,
+        );
+        let defaults = config.requested;
+        assert!(defaults.contains(InitFlags::FUSE_ASYNC_READ));
+
+        // One that was never going to be asked for
+        config.remove_capabilities(InitFlags::FUSE_DONT_MASK);
+        assert_eq!(config.requested, defaults);
+
+        config.add_capabilities(InitFlags::FUSE_DONT_MASK).unwrap();
+        config.remove_capabilities(InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_DONT_MASK);
+        assert_eq!(config.requested, defaults - InitFlags::FUSE_ASYNC_READ);
+
+        // And it can be added again
+        config.add_capabilities(InitFlags::FUSE_ASYNC_READ).unwrap();
+        assert_eq!(config.requested, defaults);
+    }
+
+    /// The kernel is not told of a default that the filesystem removed
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn init_reply_leaves_out_removed_default() {
+        let offered = InitFlags::FUSE_ASYNC_DIO | InitFlags::FUSE_BIG_WRITES;
+        let flags = |remove: InitFlags| {
+            let reply = init_reply(offered, |capabilities| {
+                let mut config = KernelConfig::new(
+                    capabilities,
+                    65536,
+                    Version(7, 44),
+                    false,
+                    SessionACL::Owner,
+                );
+                config.remove_capabilities(remove);
+                config
+            });
+            // flags is at 12 of fuse_init_out, after the 16-byte fuse_out_header
+            u32::from_ne_bytes(reply[16 + 12..16 + 16].try_into().unwrap())
+        };
+        assert_eq!(flags(InitFlags::empty()), offered.pair().0);
+        assert_eq!(
+            flags(InitFlags::FUSE_ASYNC_DIO),
+            InitFlags::FUSE_BIG_WRITES.pair().0
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn remove_capabilities_clears_request_timeout() {
+        let mut config = request_timeout_config(InitFlags::FUSE_REQUEST_TIMEOUT);
+        config.set_request_timeout(Duration::from_secs(5)).unwrap();
+        config.remove_capabilities(InitFlags::FUSE_REQUEST_TIMEOUT);
+        assert!(!config.requested.contains(InitFlags::FUSE_REQUEST_TIMEOUT));
+        assert_eq!(
+            config.set_request_timeout(Duration::from_secs(7)),
+            Ok(Duration::ZERO)
+        );
+        // Removing something else leaves the timeout alone
+        config.remove_capabilities(InitFlags::FUSE_ASYNC_DIO);
+        assert_eq!(
+            config.set_request_timeout(Duration::ZERO),
+            Ok(Duration::from_secs(7))
+        );
+    }
+
+    /// `FUSE_ALLOW_IDMAP` without `default_permissions` makes the kernel refuse the connection
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn remove_capabilities_takes_idmap_with_posix_acl() {
+        let config = |default_permissions| {
+            let mut config = KernelConfig::new(
+                InitFlags::all(),
+                65536,
+                Version(7, 43),
+                default_permissions,
+                SessionACL::All,
+            );
+            config
+                .add_capabilities(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_ALLOW_IDMAP)
+                .unwrap();
+            config.remove_capabilities(InitFlags::FUSE_POSIX_ACL);
+            assert!(!config.requested.contains(InitFlags::FUSE_POSIX_ACL));
+            config.requested.contains(InitFlags::FUSE_ALLOW_IDMAP)
+        };
+        assert!(!config(false));
+        // The mount option keeps it in force
+        assert!(config(true));
     }
 
     #[test]
