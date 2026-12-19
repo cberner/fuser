@@ -18,6 +18,7 @@ use log::warn;
 use crate::Errno;
 use crate::FileAttr;
 use crate::FileType;
+use crate::LockType;
 use crate::PollEvents;
 use crate::StatxAttr;
 use crate::channel::ChannelSender;
@@ -711,11 +712,13 @@ impl Reply for ReplyLock {
 }
 
 impl ReplyLock {
-    /// Reply to a request with a file lock
-    pub fn locked(self, start: u64, end: u64, typ: i32, pid: u32) {
+    /// Reply to a request with a file lock: one that conflicts with the lock that
+    /// [`getlk`](crate::Filesystem::getlk) asked about, or one of [`LockType::Unlock`] if
+    /// nothing conflicts
+    pub fn locked(self, start: u64, end: u64, lock_type: LockType, pid: u32) {
         self.reply.send_ll(&ll::ResponseStruct::new_lock(&ll::Lock {
             range: (start, end),
-            typ,
+            typ: lock_type.to_raw(),
             pid,
         }));
     }
@@ -1051,8 +1054,12 @@ impl Reply for ReplyLseek {
 
 impl ReplyLseek {
     /// Reply to a request with seeked offset
-    pub fn offset(self, offset: i64) {
-        self.reply.send_ll(&ll::ResponseStruct::new_lseek(offset));
+    pub fn offset(self, offset: u64) {
+        // The kernel reads the offset as signed, and takes a negative one for an error
+        match i64::try_from(offset) {
+            Ok(offset) => self.reply.send_ll(&ll::ResponseStruct::new_lseek(offset)),
+            Err(_) => self.reply.error(Errno::EOVERFLOW),
+        }
     }
 
     /// Reply to a request with the given error code
@@ -1523,15 +1530,18 @@ mod test {
 
     #[test]
     fn reply_lock() {
-        let sender = ReplySender::Assert(AssertSender {
-            expected: vec![
-                0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
-                0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00,
-            ],
-        });
+        let mut expected = vec![
+            0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+            0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        // The type of lock is the constant of the platform
+        #[allow(clippy::unnecessary_cast)]
+        expected.extend_from_slice(&(libc::F_WRLCK as u32).to_ne_bytes());
+        expected.extend_from_slice(&[0x44, 0x00, 0x00, 0x00]);
+        let sender = ReplySender::Assert(AssertSender { expected });
         let reply: ReplyLock = Reply::new(ll::RequestId(0xdeadbeef), sender);
-        reply.locked(0x11, 0x22, 0x33, 0x44);
+        reply.locked(0x11, 0x22, LockType::Write, 0x44);
     }
 
     #[test]

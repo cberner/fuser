@@ -1,5 +1,8 @@
 use bitflags::bitflags;
 
+use crate::FileType;
+use crate::ll::reply::mode_from_kind_and_perm;
+
 bitflags! {
     /// The permission bits of a file's mode, as `chmod(2)` takes them. The type of the file,
     /// which a mode holds too, is not among them: that is a [`FileType`](crate::FileType).
@@ -39,6 +42,34 @@ bitflags! {
         /// Execute by others, or search for a directory.
         const S_IXOTH = 0o0001;
     }
+}
+
+impl Mode {
+    /// The permission bits of `mode`, without the type of file that a mode holds too
+    pub(crate) fn permissions_of(mode: u32) -> Self {
+        Mode::from_bits_truncate(mode as u16)
+    }
+}
+
+/// The type of file that `mode` is of, or `None` if it is of no type there is. A mode of no
+/// type at all is a regular file's, as it is for `mknod(2)`
+pub(crate) fn file_type_of(mode: u32) -> Option<FileType> {
+    // What is left of a mode without its permissions is its type
+    let kind = mode & !u32::from(Mode::all().bits());
+    if kind == 0 {
+        return Some(FileType::RegularFile);
+    }
+    let kinds = [
+        FileType::NamedPipe,
+        FileType::CharDevice,
+        FileType::BlockDevice,
+        FileType::Directory,
+        FileType::RegularFile,
+        FileType::Symlink,
+        FileType::Socket,
+    ];
+    let is_kind = |of: &FileType| mode_from_kind_and_perm(*of, 0) == kind;
+    kinds.into_iter().find(is_kind)
 }
 
 #[cfg(test)]

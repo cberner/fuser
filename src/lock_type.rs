@@ -20,3 +20,29 @@ pub enum LockType {
     /// In a request to set a lock, this releases what the owner holds.
     Unlock,
 }
+
+impl LockType {
+    /// The type of lock that a request names with a constant of `fcntl(2)`, or `None` if it
+    /// names none
+    pub(crate) fn from_raw(raw: i32) -> Option<Self> {
+        // The constants are of another type on macOS and FreeBSD
+        #[allow(clippy::unnecessary_cast)]
+        const TYPES: [(i32, LockType); 3] = [
+            (libc::F_RDLCK as i32, LockType::Read),
+            (libc::F_WRLCK as i32, LockType::Write),
+            (libc::F_UNLCK as i32, LockType::Unlock),
+        ];
+        let named = TYPES.iter().find(|(constant, _)| *constant == raw);
+        named.map(|(_, lock_type)| *lock_type)
+    }
+
+    /// The constant of `fcntl(2)` that a reply names this type of lock with
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn to_raw(self) -> i32 {
+        match self {
+            LockType::Read => libc::F_RDLCK as i32,
+            LockType::Write => libc::F_WRLCK as i32,
+            LockType::Unlock => libc::F_UNLCK as i32,
+        }
+    }
+}

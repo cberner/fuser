@@ -91,6 +91,7 @@ use crate::session::MIN_WRITE_SIZE;
 pub use crate::session::Session;
 pub use crate::session::SessionACL;
 pub use crate::session::SessionUnmounter;
+pub use crate::set_attr::SetAttr;
 pub use crate::whence::Whence;
 pub use crate::xattr_flags::XattrFlags;
 
@@ -116,6 +117,7 @@ mod reply;
 mod request;
 mod request_param;
 mod session;
+mod set_attr;
 mod time;
 mod whence;
 mod xattr_flags;
@@ -857,18 +859,18 @@ pub trait Filesystem: Send + Sync + 'static {
         _req: &Request,
         ino: INodeNo,
         fh: Option<FileHandle>,
-        flags: u32,
         mask: StatxMask,
         reply: ReplyStatx,
     ) {
-        warn!(
-            "[Not Implemented] statx(ino: {ino:#x?}, fh: {fh:#x?}, flags: {flags:#x?}, \
-            mask: {mask:?})"
-        );
+        warn!("[Not Implemented] statx(ino: {ino:#x?}, fh: {fh:#x?}, mask: {mask:?})");
         reply.error(Errno::ENOSYS);
     }
 
     /// Set file attributes.
+    ///
+    /// `changes` holds the attributes to change: each one that is set, and no other. `fh` is
+    /// the open file that the change was asked of, where there is one, as with
+    /// `ftruncate(2)`.
     ///
     /// `kill_suid_gid` asks the filesystem to clear the suid and sgid bits of the file as part
     /// of this request, because the caller lacks `CAP_FSETID`. It is only ever set once
@@ -882,24 +884,13 @@ pub trait Filesystem: Send + Sync + 'static {
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: SetAttr,
         fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        flags: Option<BsdFileFlags>,
         kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         warn!(
-            "[Not Implemented] setattr(ino: {ino:#x?}, mode: {mode:?}, uid: {uid:?}, \
-            gid: {gid:?}, size: {size:?}, fh: {fh:?}, flags: {flags:?}, \
+            "[Not Implemented] setattr(ino: {ino:#x?}, changes: {changes:?}, fh: {fh:?}, \
             kill_suid_gid: {kill_suid_gid})"
         );
         reply.error(Errno::ENOSYS);
@@ -914,6 +905,12 @@ pub trait Filesystem: Send + Sync + 'static {
     /// Create file node.
     /// Create a regular file, character device, block device, fifo or socket node.
     ///
+    /// `kind` is the type of file to make, and `rdev` the device number of a character or
+    /// block device. `mode` holds the permissions that were asked for, and `umask` those
+    /// that the caller's umask takes away again. The kernel has applied the umask already,
+    /// unless `InitFlags::FUSE_DONT_MASK` is negotiated. The same goes for the other
+    /// requests that create an inode.
+    ///
     /// `security_contexts` are the labels the new inode is to have, as extended attributes;
     /// see [`SecurityContext`]. The same goes for the other requests that create an inode.
     fn mknod(
@@ -921,16 +918,17 @@ pub trait Filesystem: Send + Sync + 'static {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        kind: FileType,
+        mode: Mode,
+        umask: Mode,
         rdev: u32,
         _owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         warn!(
-            "[Not Implemented] mknod(parent: {parent:#x?}, name: {name:?}, \
-            mode: {mode}, umask: {umask:#x?}, rdev: {rdev})"
+            "[Not Implemented] mknod(parent: {parent:#x?}, name: {name:?}, kind: {kind:?}, \
+            mode: {mode:?}, umask: {umask:?}, rdev: {rdev})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -941,14 +939,15 @@ pub trait Filesystem: Send + Sync + 'static {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        mode: Mode,
+        umask: Mode,
         _owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         warn!(
-            "[Not Implemented] mkdir(parent: {parent:#x?}, name: {name:?}, mode: {mode}, umask: {umask:#x?})"
+            "[Not Implemented] mkdir(parent: {parent:#x?}, name: {name:?}, mode: {mode:?}, \
+            umask: {umask:?})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -1265,6 +1264,9 @@ pub trait Filesystem: Send + Sync + 'static {
 
     /// Set an extended attribute.
     ///
+    /// `position` is the offset in the attribute at which `_value` is to be written. Only
+    /// macOS sends one other than 0, to write a resource fork in parts.
+    ///
     /// `kill_sgid` asks the filesystem to clear the sgid bit of the file as it sets
     /// `system.posix_acl_access`, because the caller is neither in the file's group nor has
     /// `CAP_FSETID`, as `chmod(2)` would. It is only ever set once
@@ -1276,14 +1278,14 @@ pub trait Filesystem: Send + Sync + 'static {
         ino: INodeNo,
         name: &OsStr,
         _value: &[u8],
-        flags: i32,
+        flags: XattrFlags,
         position: u32,
         kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
         warn!(
             "[Not Implemented] setxattr(ino: {ino:#x?}, name: {name:?}, \
-            flags: {flags:#x?}, position: {position}, kill_sgid: {kill_sgid})"
+            flags: {flags:?}, position: {position}, kill_sgid: {kill_sgid})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -1345,22 +1347,25 @@ pub trait Filesystem: Send + Sync + 'static {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
-        flags: i32,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
         kill_suid_gid: bool,
         _owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         warn!(
-            "[Not Implemented] create(parent: {parent:#x?}, name: {name:?}, mode: {mode}, \
-            umask: {umask:#x?}, flags: {flags:#x?}, kill_suid_gid: {kill_suid_gid})"
+            "[Not Implemented] create(parent: {parent:#x?}, name: {name:?}, mode: {mode:?}, \
+            umask: {umask:?}, flags: {flags:#x?}, kill_suid_gid: {kill_suid_gid})"
         );
         reply.error(Errno::ENOSYS);
     }
 
     /// Test for a POSIX file lock.
+    ///
+    /// Reply with a lock of another owner that conflicts with a lock of `lock_type` on the
+    /// bytes from `start` to `end`, or with a lock of [`LockType::Unlock`] if there is none.
     fn getlk(
         &self,
         _req: &Request,
@@ -1369,13 +1374,12 @@ pub trait Filesystem: Send + Sync + 'static {
         lock_owner: LockOwner,
         start: u64,
         end: u64,
-        typ: i32,
-        pid: u32,
+        lock_type: LockType,
         reply: ReplyLock,
     ) {
         warn!(
             "[Not Implemented] getlk(ino: {ino:#x?}, fh: {fh}, lock_owner: {lock_owner}, \
-            start: {start}, end: {end}, typ: {typ}, pid: {pid})"
+            start: {start}, end: {end}, lock_type: {lock_type:?})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -1398,14 +1402,14 @@ pub trait Filesystem: Send + Sync + 'static {
         lock_owner: LockOwner,
         start: u64,
         end: u64,
-        typ: i32,
+        lock_type: LockType,
         pid: u32,
         sleep: bool,
         reply: ReplyEmpty,
     ) {
         warn!(
             "[Not Implemented] setlk(ino: {ino:#x?}, fh: {fh}, lock_owner: {lock_owner}, \
-            start: {start}, end: {end}, typ: {typ}, pid: {pid}, sleep: {sleep})"
+            start: {start}, end: {end}, lock_type: {lock_type:?}, pid: {pid}, sleep: {sleep})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -1420,14 +1424,16 @@ pub trait Filesystem: Send + Sync + 'static {
     /// A `flock()` lock differs from a POSIX one. It always covers the whole file. It belongs to
     /// the open file description that `lock_owner` identifies, so it is shared by duplicated and
     /// inherited descriptors, and is not released when some other descriptor for the file is
-    /// closed. It is released by an `F_UNLCK` here, or when the last descriptor of that open
-    /// file is closed, which arrives as [`release()`](Self::release) with the same `lock_owner`.
+    /// closed. It is released by a [`LockType::Unlock`] here, or when the last descriptor of that
+    /// open file is closed, which arrives as [`release()`](Self::release) with the same
+    /// `lock_owner`.
     /// On Linux the two kinds of lock do not conflict with each other.
     ///
-    /// `typ` is `F_RDLCK` for a shared lock, `F_WRLCK` for an exclusive one, or `F_UNLCK`. A
-    /// lock already held by `lock_owner` is converted to the new type. With `sleep`, wait until
-    /// the lock can be taken; without it (`LOCK_NB`), reply `EWOULDBLOCK` if it cannot be taken
-    /// at once. `pid` is that of the calling process, and 0 for `F_UNLCK`.
+    /// `lock_type` is [`LockType::Read`] for a shared lock, [`LockType::Write`] for an
+    /// exclusive one, or [`LockType::Unlock`]. A lock already held by `lock_owner` is converted
+    /// to the new type. With `sleep`, wait until the lock can be taken; without it (`LOCK_NB`),
+    /// reply `EWOULDBLOCK` if it cannot be taken at once. `pid` is that of the calling process,
+    /// and 0 for [`LockType::Unlock`].
     ///
     /// The default implementation forwards to [`setlk()`](Self::setlk) as a lock over the
     /// whole file, which is how these requests reached a filesystem before this method existed.
@@ -1437,7 +1443,7 @@ pub trait Filesystem: Send + Sync + 'static {
         ino: INodeNo,
         fh: FileHandle,
         lock_owner: LockOwner,
-        typ: i32,
+        lock_type: LockType,
         pid: u32,
         sleep: bool,
         reply: ReplyEmpty,
@@ -1449,7 +1455,7 @@ pub trait Filesystem: Send + Sync + 'static {
             lock_owner,
             0,
             i64::MAX as u64,
-            typ,
+            lock_type,
             pid,
             sleep,
             reply,
@@ -1485,19 +1491,22 @@ pub trait Filesystem: Send + Sync + 'static {
     }
 
     /// Poll for events
+    ///
+    /// Reply with those of `events` that the file is ready for now. `notifier` is given when
+    /// something waits for the file: keep it, and call [`PollNotifier::notify`] once the file
+    /// becomes ready for more.
     fn poll(
         &self,
         _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        ph: PollNotifier,
         events: PollEvents,
-        flags: PollFlags,
+        notifier: Option<PollNotifier>,
         reply: ReplyPoll,
     ) {
         warn!(
             "[Not Implemented] poll(ino: {ino:#x?}, fh: {fh}, \
-            ph: {ph:?}, events: {events}, flags: {flags})"
+            events: {events}, notifier: {notifier:?})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -1510,29 +1519,33 @@ pub trait Filesystem: Send + Sync + 'static {
         fh: FileHandle,
         offset: u64,
         length: u64,
-        mode: i32,
+        mode: FallocateFlags,
         reply: ReplyEmpty,
     ) {
         warn!(
             "[Not Implemented] fallocate(ino: {ino:#x?}, fh: {fh}, \
-            offset: {offset}, length: {length}, mode: {mode})"
+            offset: {offset}, length: {length}, mode: {mode:?})"
         );
         reply.error(Errno::ENOSYS);
     }
 
-    /// Reposition read/write file offset
+    /// Find the next data or the next hole of a file, for `lseek(2)` with `SEEK_DATA` or
+    /// `SEEK_HOLE`.
+    ///
+    /// Reply with the first offset at or after `offset` that is of the kind that `whence`
+    /// names. The kernel answers every other kind of `lseek(2)` itself.
     fn lseek(
         &self,
         _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        offset: i64,
-        whence: i32,
+        offset: u64,
+        whence: Whence,
         reply: ReplyLseek,
     ) {
         warn!(
             "[Not Implemented] lseek(ino: {ino:#x?}, fh: {fh}, \
-            offset: {offset}, whence: {whence})"
+            offset: {offset}, whence: {whence:?})"
         );
         reply.error(Errno::ENOSYS);
     }
@@ -1580,16 +1593,16 @@ pub trait Filesystem: Send + Sync + 'static {
         &self,
         _req: &Request,
         parent: INodeNo,
-        mode: u32,
-        umask: u32,
-        flags: i32,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
         kill_suid_gid: bool,
         _owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         warn!(
-            "[Not Implemented] tmpfile(parent: {parent:#x?}, mode: {mode}, umask: {umask:#x?}, \
+            "[Not Implemented] tmpfile(parent: {parent:#x?}, mode: {mode:?}, umask: {umask:?}, \
             flags: {flags:#x?}, kill_suid_gid: {kill_suid_gid})"
         );
         reply.error(Errno::ENOSYS);
@@ -1758,7 +1771,7 @@ mod tests {
     const F_WRLCK: i32 = libc::F_WRLCK as i32;
 
     /// What reached the filesystem: which method, the lock range, type, pid and sleep
-    type LockCall = (&'static str, u64, u64, i32, u32, bool);
+    type LockCall = (&'static str, u64, u64, LockType, u32, bool);
 
     /// Dispatches a SETLKW for the whole file, as `flock(2)` or a POSIX lock, to `fs`
     fn dispatch_setlk<FS: Filesystem>(fs: FS, flock: bool) -> FS {
@@ -1826,7 +1839,7 @@ mod tests {
             _: INodeNo,
             name: &OsStr,
             value: &[u8],
-            _: i32,
+            _: XattrFlags,
             _: u32,
             kill_sgid: bool,
             reply: ReplyEmpty,
@@ -1890,8 +1903,8 @@ mod tests {
             _: &Request,
             _: INodeNo,
             _: &OsStr,
-            _: u32,
-            _: u32,
+            _: Mode,
+            _: Mode,
             owner: Owner,
             security_contexts: &[SecurityContext<'_>],
             reply: ReplyEntry,
@@ -2009,7 +2022,7 @@ mod tests {
             _: LockOwner,
             start: u64,
             end: u64,
-            typ: i32,
+            typ: LockType,
             pid: u32,
             sleep: bool,
             reply: ReplyEmpty,
@@ -2035,7 +2048,7 @@ mod tests {
             owner: LockOwner,
             start: u64,
             end: u64,
-            typ: i32,
+            typ: LockType,
             pid: u32,
             sleep: bool,
             reply: ReplyEmpty,
@@ -2049,7 +2062,7 @@ mod tests {
             _: INodeNo,
             _: FileHandle,
             _: LockOwner,
-            typ: i32,
+            typ: LockType,
             pid: u32,
             sleep: bool,
             reply: ReplyEmpty,
@@ -2068,12 +2081,12 @@ mod tests {
         let posix = dispatch_setlk(FlockRecorder::default(), false);
         assert_eq!(
             *posix.0.0.lock().unwrap(),
-            [("setlk", 0, i64::MAX as u64, F_WRLCK, 1234, true)]
+            [("setlk", 0, i64::MAX as u64, LockType::Write, 1234, true)]
         );
         let flock = dispatch_setlk(FlockRecorder::default(), true);
         assert_eq!(
             *flock.0.0.lock().unwrap(),
-            [("flock", 0, 0, F_WRLCK, 1234, true)]
+            [("flock", 0, 0, LockType::Write, 1234, true)]
         );
     }
 
@@ -2084,7 +2097,7 @@ mod tests {
         let fs = dispatch_setlk(LockRecorder::default(), true);
         assert_eq!(
             *fs.0.lock().unwrap(),
-            [("setlk", 0, i64::MAX as u64, F_WRLCK, 1234, true)]
+            [("setlk", 0, i64::MAX as u64, LockType::Write, 1234, true)]
         );
     }
 

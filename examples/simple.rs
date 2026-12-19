@@ -33,11 +33,11 @@ use std::time::UNIX_EPOCH;
 
 use clap::Parser;
 use fuser::AccessFlags;
-use fuser::BsdFileFlags;
 use fuser::Config;
 use fuser::Errno;
 use fuser::FileAttr;
 use fuser::FileHandle;
+use fuser::FileType;
 use fuser::Filesystem;
 use fuser::FopenFlags;
 use fuser::Generation;
@@ -46,6 +46,7 @@ use fuser::INodeNo;
 use fuser::InitFlags;
 use fuser::KernelConfig;
 use fuser::LockOwner;
+use fuser::Mode;
 use fuser::MountOption;
 use fuser::OpenAccMode;
 use fuser::OpenFlags;
@@ -65,9 +66,11 @@ use fuser::ReplyXattr;
 use fuser::Request;
 use fuser::SecurityContext;
 use fuser::SessionACL;
+use fuser::SetAttr;
 use fuser::TimeOrNow;
 use fuser::TimeOrNow::Now;
 use fuser::WriteFlags;
+use fuser::XattrFlags;
 use log::LevelFilter;
 use log::debug;
 use log::error;
@@ -256,16 +259,16 @@ enum FileKind {
     Socket,
 }
 
-impl From<FileKind> for fuser::FileType {
+impl From<FileKind> for FileType {
     fn from(kind: FileKind) -> Self {
         match kind {
-            FileKind::File => fuser::FileType::RegularFile,
-            FileKind::Directory => fuser::FileType::Directory,
-            FileKind::Symlink => fuser::FileType::Symlink,
-            FileKind::CharDevice => fuser::FileType::CharDevice,
-            FileKind::BlockDevice => fuser::FileType::BlockDevice,
-            FileKind::NamedPipe => fuser::FileType::NamedPipe,
-            FileKind::Socket => fuser::FileType::Socket,
+            FileKind::File => FileType::RegularFile,
+            FileKind::Directory => FileType::Directory,
+            FileKind::Symlink => FileType::Symlink,
+            FileKind::CharDevice => FileType::CharDevice,
+            FileKind::BlockDevice => FileType::BlockDevice,
+            FileKind::NamedPipe => FileType::NamedPipe,
+            FileKind::Socket => FileType::Socket,
         }
     }
 }
@@ -805,16 +808,6 @@ fn write_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
     } else {
         Err(error)
     }
-}
-
-/// What a `setattr()` asks to change, of the attributes that this filesystem changes
-struct AttrChanges {
-    mode: Option<u32>,
-    uid: Option<u32>,
-    gid: Option<u32>,
-    size: Option<u64>,
-    atime: Option<TimeOrNow>,
-    mtime: Option<TimeOrNow>,
 }
 
 /// A file or a directory that has been opened: the handle to it, and how the kernel is to treat
@@ -1396,18 +1389,21 @@ impl SimpleFS {
         &self,
         caller: &Caller,
         ino: INodeNo,
-        changes: AttrChanges,
+        changes: SetAttr,
         fh: Option<FileHandle>,
         kill_suid_gid: bool,
     ) -> Result<FileAttr, Errno> {
-        let AttrChanges {
+        // The other attributes are ones this filesystem does not keep
+        let SetAttr {
             mode,
             uid,
             gid,
             size,
             atime,
             mtime,
+            ..
         } = changes;
+        let mode = mode.map(|mode| u32::from(mode.bits()));
         let mut attrs = self.get_inode(ino)?;
 
         // An immutable inode takes no attribute change at all. An append-only one takes only
@@ -2426,7 +2422,7 @@ impl SimpleFS {
         &self,
         ino: INodeNo,
         offset: u64,
-        mut add: impl FnMut(INodeNo, u64, fuser::FileType, &OsStr) -> bool,
+        mut add: impl FnMut(INodeNo, u64, FileType, &OsStr) -> bool,
     ) -> Result<(), Errno> {
         debug!("readdir() called with {ino:?}");
         let entries = self.get_directory_content(ino)?;
@@ -2993,6 +2989,21 @@ const TTL: Duration = Duration::ZERO;
 /// answer the request, and replies with what the operation answers
 struct SyncSimpleFS(SimpleFS);
 
+/// The mode of an inode of `kind` with `permissions`. fuser gives the two apart, and the
+/// operations here take them as `mknod(2)` does: as one number
+fn mode_of(kind: FileType, permissions: Mode) -> u32 {
+    let kind = match kind {
+        FileType::NamedPipe => libc::S_IFIFO,
+        FileType::CharDevice => libc::S_IFCHR,
+        FileType::BlockDevice => libc::S_IFBLK,
+        FileType::Directory => libc::S_IFDIR,
+        FileType::RegularFile => libc::S_IFREG,
+        FileType::Symlink => libc::S_IFLNK,
+        FileType::Socket => libc::S_IFSOCK,
+    };
+    kind as u32 | u32::from(permissions.bits())
+}
+
 fn reply_entry(reply: ReplyEntry, result: Result<FileAttr, Errno>) {
     match result {
         Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
@@ -3075,29 +3086,11 @@ impl Filesystem for SyncSimpleFS {
         &self,
         req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        changes: SetAttr,
         fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
         kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let changes = AttrChanges {
-            mode,
-            uid,
-            gid,
-            size,
-            atime,
-            mtime,
-        };
         reply_attr(
             reply,
             self.0.setattr(&req.into(), ino, changes, fh, kill_suid_gid),
@@ -3113,8 +3106,9 @@ impl Filesystem for SyncSimpleFS {
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        kind: FileType,
+        mode: Mode,
+        umask: Mode,
         rdev: u32,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
@@ -3122,8 +3116,15 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_entry(
             reply,
-            self.0
-                .mknod(&req.into(), parent, name, mode, umask, rdev, owner),
+            self.0.mknod(
+                &req.into(),
+                parent,
+                name,
+                mode_of(kind, mode),
+                umask.bits().into(),
+                rdev,
+                owner,
+            ),
         );
     }
 
@@ -3132,15 +3133,22 @@ impl Filesystem for SyncSimpleFS {
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        mode: Mode,
+        umask: Mode,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         reply_entry(
             reply,
-            self.0.mkdir(&req.into(), parent, name, mode, umask, owner),
+            self.0.mkdir(
+                &req.into(),
+                parent,
+                name,
+                mode.bits().into(),
+                umask.bits().into(),
+                owner,
+            ),
         );
     }
 
@@ -3311,7 +3319,7 @@ impl Filesystem for SyncSimpleFS {
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
-        _flags: i32,
+        _flags: XattrFlags,
         _position: u32,
         kill_sgid: bool,
         reply: ReplyEmpty,
@@ -3352,9 +3360,9 @@ impl Filesystem for SyncSimpleFS {
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
-        flags: i32,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
@@ -3362,8 +3370,15 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_created(
             reply,
-            self.0
-                .create(&req.into(), parent, name, mode, umask, flags, owner),
+            self.0.create(
+                &req.into(),
+                parent,
+                name,
+                mode_of(FileType::RegularFile, mode),
+                umask.bits().into(),
+                flags.0,
+                owner,
+            ),
         );
     }
 
@@ -3373,7 +3388,6 @@ impl Filesystem for SyncSimpleFS {
         _req: &Request,
         ino: INodeNo,
         _fh: Option<FileHandle>,
-        _flags: u32,
         _mask: fuser::StatxMask,
         reply: fuser::ReplyStatx,
     ) {
@@ -3405,9 +3419,9 @@ impl Filesystem for SyncSimpleFS {
         &self,
         req: &Request,
         parent: INodeNo,
-        mode: u32,
-        umask: u32,
-        flags: i32,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
         _kill_suid_gid: bool,
         owner: Owner,
         _security_contexts: &[SecurityContext<'_>],
@@ -3415,8 +3429,14 @@ impl Filesystem for SyncSimpleFS {
     ) {
         reply_created(
             reply,
-            self.0
-                .tmpfile(&req.into(), parent, mode, umask, flags, owner),
+            self.0.tmpfile(
+                &req.into(),
+                parent,
+                mode_of(FileType::RegularFile, mode),
+                umask.bits().into(),
+                flags.0,
+                owner,
+            ),
         );
     }
 
@@ -3428,12 +3448,13 @@ impl Filesystem for SyncSimpleFS {
         _fh: FileHandle,
         offset: u64,
         length: u64,
-        mode: i32,
+        mode: fuser::FallocateFlags,
         reply: ReplyEmpty,
     ) {
         reply_empty(
             reply,
-            self.0.fallocate(&req.into(), ino, offset, length, mode),
+            self.0
+                .fallocate(&req.into(), ino, offset, length, mode.bits()),
         );
     }
 
@@ -3505,18 +3526,19 @@ mod async_api {
     use fuser::asynchronous::ReadResponse;
     use fuser::asynchronous::RequestContext;
     use fuser::asynchronous::Result;
-    use fuser::asynchronous::SetAttr;
     use fuser::asynchronous::StatfsResponse;
     use fuser::asynchronous::WriteData;
     use tokio::sync::Mutex;
 
-    use super::AttrChanges;
     use super::BLOCK_SIZE;
     use super::Caller;
     use super::MAX_NAME_LENGTH;
+    use super::Mode;
     use super::Opened;
+    use super::SetAttr;
     use super::SimpleFS;
     use super::TTL;
+    use super::mode_of;
 
     pub(crate) struct AsyncSimpleFS(Mutex<SimpleFS>);
 
@@ -3546,22 +3568,6 @@ mod async_api {
 
     fn create_response((attr, opened): (FileAttr, Opened)) -> (EntryResponse, OpenResponse) {
         (entry_response(attr), open_response(opened))
-    }
-
-    /// The mode of an inode of `kind` with `permissions`. The async API gives the two apart, and
-    /// the operations take them as `Filesystem` gives them: as the one number that `mknod(2)`
-    /// takes
-    fn mode_of(kind: FileType, permissions: fuser::Mode) -> u32 {
-        let kind = match kind {
-            FileType::NamedPipe => libc::S_IFIFO,
-            FileType::CharDevice => libc::S_IFCHR,
-            FileType::BlockDevice => libc::S_IFBLK,
-            FileType::Directory => libc::S_IFDIR,
-            FileType::RegularFile => libc::S_IFREG,
-            FileType::Symlink => libc::S_IFLNK,
-            FileType::Socket => libc::S_IFSOCK,
-        };
-        kind as u32 | u32::from(permissions.bits())
     }
 
     impl AsyncFilesystem for AsyncSimpleFS {
@@ -3610,14 +3616,6 @@ mod async_api {
             file_handle: Option<FileHandle>,
             kill_suid_gid: bool,
         ) -> Result<AttrResponse> {
-            let changes = AttrChanges {
-                mode: changes.mode.map(|mode| u32::from(mode.bits())),
-                uid: changes.uid,
-                gid: changes.gid,
-                size: changes.size,
-                atime: changes.atime,
-                mtime: changes.mtime,
-            };
             let fs = self.0.lock().await;
             fs.setattr(&context.into(), ino, changes, file_handle, kill_suid_gid)
                 .map(attr_response)
@@ -3635,8 +3633,8 @@ mod async_api {
             parent: INodeNo,
             name: &OsStr,
             kind: FileType,
-            mode: fuser::Mode,
-            umask: fuser::Mode,
+            mode: Mode,
+            umask: Mode,
             rdev: u32,
             owner: Owner,
             _security_contexts: &[SecurityContext<'_>],
@@ -3659,13 +3657,12 @@ mod async_api {
             context: &RequestContext,
             parent: INodeNo,
             name: &OsStr,
-            mode: fuser::Mode,
-            umask: fuser::Mode,
+            mode: Mode,
+            umask: Mode,
             owner: Owner,
             _security_contexts: &[SecurityContext<'_>],
         ) -> Result<EntryResponse> {
             let fs = self.0.lock().await;
-            // The kernel names no type for a directory to make, so `Filesystem` gives none
             fs.mkdir(
                 &context.into(),
                 parent,
@@ -3696,8 +3693,8 @@ mod async_api {
             context: &RequestContext,
             parent: INodeNo,
             name: &OsStr,
-            mode: fuser::Mode,
-            umask: fuser::Mode,
+            mode: Mode,
+            umask: Mode,
             flags: OpenFlags,
             _kill_suid_gid: bool,
             owner: Owner,
@@ -3720,8 +3717,8 @@ mod async_api {
             &self,
             context: &RequestContext,
             parent: INodeNo,
-            mode: fuser::Mode,
-            umask: fuser::Mode,
+            mode: Mode,
+            umask: Mode,
             flags: OpenFlags,
             _kill_suid_gid: bool,
             owner: Owner,

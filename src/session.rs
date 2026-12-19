@@ -1296,8 +1296,8 @@ mod test {
                 _req: &Request,
                 _parent: INodeNo,
                 _name: &std::ffi::OsStr,
-                _mode: u32,
-                _umask: u32,
+                _mode: crate::Mode,
+                _umask: crate::Mode,
                 owner: crate::Owner,
                 _security_contexts: &[crate::SecurityContext<'_>],
                 reply: crate::ReplyEntry,
@@ -1471,7 +1471,6 @@ mod test {
                 _req: &Request,
                 ino: INodeNo,
                 _fh: Option<crate::FileHandle>,
-                _flags: u32,
                 mask: StatxMask,
                 reply: ReplyStatx,
             ) {
@@ -1592,7 +1591,7 @@ mod test {
         const TMPFILE_INO: INodeNo = INodeNo(2);
 
         struct TmpFileFs {
-            seen: Arc<Mutex<Option<(u32, i32)>>>,
+            seen: Arc<Mutex<Option<(crate::Mode, crate::OpenFlags)>>>,
             linked: Arc<Mutex<Option<INodeNo>>>,
         }
         impl TmpFileFs {
@@ -1661,9 +1660,9 @@ mod test {
                 &self,
                 _req: &Request,
                 _parent: INodeNo,
-                mode: u32,
-                _umask: u32,
-                flags: i32,
+                mode: crate::Mode,
+                _umask: crate::Mode,
+                flags: crate::OpenFlags,
                 _kill_suid_gid: bool,
                 _owner: crate::Owner,
                 _security_contexts: &[crate::SecurityContext<'_>],
@@ -1737,12 +1736,12 @@ mod test {
             "the link must name the inode tmpfile() replied with"
         );
         let (mode, flags) = seen.expect("O_TMPFILE must reach Filesystem::tmpfile");
-        // The kernel insists on S_IFREG for these, and applies the umask itself
-        assert_eq!(mode & libc::S_IFMT, libc::S_IFREG);
+        // The kernel applies the umask itself, and the file type is not part of a Mode
+        assert_eq!(mode, crate::Mode::from_bits_retain(0o600));
         assert_eq!(
-            flags & libc::O_TMPFILE,
+            flags.0 & libc::O_TMPFILE,
             libc::O_TMPFILE,
-            "flags {flags:#x} must carry O_TMPFILE"
+            "flags {flags:?} must carry O_TMPFILE"
         );
     }
 

@@ -364,12 +364,6 @@ mod op {
             }
         }
 
-        /// The `AT_STATX_*` sync flags the caller passed. The kernel sends zero for now,
-        /// having no way to act on them yet
-        pub(crate) fn flags(&self) -> u32 {
-            self.arg.sx_flags
-        }
-
         /// What the caller asked for, which is a request rather than an obligation: answering
         /// with more than this costs nothing, and answering with less is what
         /// `StatxAttr`'s own mask reports
@@ -3215,7 +3209,6 @@ mod tests {
         match req.operation().unwrap() {
             Operation::StatX(x) => {
                 assert_eq!(x.file_handle(), Some(FileHandle(0x4455_6677_8899_aabb)));
-                assert_eq!(x.flags(), 0);
                 // What the kernel asks for: STATX_BASIC_STATS | STATX_BTIME
                 assert_eq!(x.mask(), StatxMask::BASIC_STATS | StatxMask::BTIME);
             }
