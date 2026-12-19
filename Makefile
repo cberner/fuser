@@ -24,7 +24,7 @@ xfstests:
 	# also unblocks swapon, and swap is a global resource rather than a per-container one
 	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --cap-add IPC_OWNER --cap-add SYS_PACCT \
 	 --cap-add LINUX_IMMUTABLE --device /dev/fuse --security-opt apparmor:unconfined \
-	 --memory=2g --kernel-memory=200m \
+	 --memory=2g \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests bash -c "cd /code/fuser && ./xfstests.sh"
 
 # The same suite and the same image, with the filesystem served through the async API. Built
@@ -34,7 +34,7 @@ xfstests_async:
 	# The permissions are those of xfstests, for the same reasons
 	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --cap-add IPC_OWNER --cap-add SYS_PACCT \
 	 --cap-add LINUX_IMMUTABLE --device /dev/fuse --security-opt apparmor:unconfined \
-	 --memory=2g --kernel-memory=200m -e FUSER_API_OPTIONS=--async \
+	 --memory=2g -e FUSER_API_OPTIONS=--async \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests bash -c "cd /code/fuser && ./xfstests.sh"
 
 # The same suite through the async API, built with the tokio feature: the methods of the
@@ -44,7 +44,7 @@ xfstests_tokio:
 	# The permissions are those of xfstests, for the same reasons
 	docker run --rm -$(INTERACTIVE)t --cap-add SYS_ADMIN --cap-add IPC_OWNER --cap-add SYS_PACCT \
 	 --cap-add LINUX_IMMUTABLE --device /dev/fuse --security-opt apparmor:unconfined \
-	 --memory=2g --kernel-memory=200m -e FUSER_API_OPTIONS=--async \
+	 --memory=2g -e FUSER_API_OPTIONS=--async \
 	 -v "$(shell pwd)/logs:/code/logs" fuser:xfstests-tokio bash -c "cd /code/fuser && ./xfstests.sh"
 
 pjdfs_tests: pjdfs_tests_pure pjdfs_tests_async pjdfs_tests_tokio
