@@ -23,6 +23,9 @@ authors.workspace = true
 keywords = ["fuse", "filesystem", "system", "bindings"]
 categories = ["external-ffi-bindings", "api-bindings", "filesystem", "os::unix-apis"]
 build = "build.rs"
+# Some examples are translated from libfuse's, under the GPL: they stay out of the published
+# crate, which is MIT licensed
+exclude = ["examples/"]
 
 [dependencies]
 bitflags = "2.13.2"
