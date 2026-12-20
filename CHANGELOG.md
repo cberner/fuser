@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.23.0 - 2026-12-20
+
 ## Typed arguments
 
 This release replaces the integer arguments of `Filesystem` with the types of `AsyncFilesystem`
