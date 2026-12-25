@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* FreeBSD: fix a panic in debug builds when `Notifier::inval_entry()` succeeds
+
 ## 0.23.0 - 2026-12-20
 
 ## Typed arguments

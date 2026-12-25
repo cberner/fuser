@@ -124,13 +124,14 @@ impl ChannelSender {
             return transport.send(bufs);
         }
         #[cfg(not(target_os = "netbsd"))]
-        let rc = nix::sys::uio::writev(&self.0, bufs)?;
+        nix::sys::uio::writev(&self.0, bufs)?;
         #[cfg(target_os = "netbsd")]
-        let rc = retry_on_emsgsize(bufs, || nix::sys::uio::writev(&self.0, bufs))?;
+        retry_on_emsgsize(bufs, || nix::sys::uio::writev(&self.0, bufs))?;
         // writev is atomic, so do not need to check how many bytes are written.
         // libfuse does not do it either
         // https://github.com/libfuse/libfuse/blob/6278995cca991978abd25ebb2c20ebd3fc9e8a13/lib/fuse_lowlevel.c#L267
-        debug_assert_eq!(bufs.iter().map(|b| b.len()).sum::<usize>(), rc);
+        // The count can be short although the whole message was handled: FreeBSD does not count
+        // the NUL that ends the name in a notification
         Ok(())
     }
 

@@ -159,7 +159,7 @@ struct Options {
     no_notify: bool,
 
     /// Expire entries instead of invalidating them
-    #[clap(short, long)]
+    #[clap(long)]
     only_expire: bool,
 }
 
